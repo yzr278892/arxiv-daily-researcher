@@ -559,6 +559,40 @@ class ConfigIOReliabilityTests(unittest.TestCase):
             with self.assertRaisesRegex(ConfigurationLoadError, "非负整数"):
                 Settings().load_from_search_config(path)
 
+    def test_runtime_rejects_invalid_arxiv_contact_email(self):
+        for invalid in ("not-an-email", "has space@example.org", 123):
+            with self.subTest(invalid=invalid):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    path = Path(temp_dir) / "config.json"
+                    path.write_text(
+                        json.dumps(
+                            {"data_sources": {"arxiv": {"contact_email": invalid}}}
+                        ),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(
+                        ConfigurationLoadError, "contact_email"
+                    ):
+                        Settings().load_from_search_config(path)
+
+    def test_runtime_trims_arxiv_contact_email(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "config.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "data_sources": {
+                            "arxiv": {"contact_email": "  someone@example.org  "}
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            settings = Settings()
+            settings.load_from_search_config(path)
+
+            self.assertEqual(settings.ARXIV_CONTACT_EMAIL, "someone@example.org")
+
     def test_explicit_empty_source_or_domain_lists_are_not_replaced_by_defaults(self):
         config = build_config_dict(enabled_sources=[], domains=[])
         self.assertEqual(config["data_sources"]["enabled"], [])
@@ -576,6 +610,22 @@ class ConfigIOReliabilityTests(unittest.TestCase):
 
         flat = flatten_config_dict(config)
         self.assertEqual(flat["arxiv_announcement_lookback_grace_days"], 4)
+
+    def test_arxiv_contact_email_round_trips_through_config_io(self):
+        config = build_config_dict(arxiv_contact_email="someone@example.org")
+        self.assertEqual(
+            config["data_sources"]["arxiv"]["contact_email"], "someone@example.org"
+        )
+
+        flat = flatten_config_dict(config)
+        self.assertEqual(flat["arxiv_contact_email"], "someone@example.org")
+
+    def test_arxiv_contact_email_defaults_to_empty_without_leaking_a_person(self):
+        config = build_config_dict()
+
+        self.assertEqual(config["data_sources"]["arxiv"]["contact_email"], "")
+        flat = flatten_config_dict(config)
+        self.assertEqual(flat["arxiv_contact_email"], "")
 
     def test_pdf_download_limit_round_trips_through_config_io(self):
         config = build_config_dict(pdf_download_max_bytes=12 * 1024 * 1024)

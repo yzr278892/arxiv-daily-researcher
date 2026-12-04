@@ -28,6 +28,7 @@ from utils.llm_endpoint_capabilities import (
 )
 from utils.llm_health import LLMHealthRecorder
 from utils.llm_usage import record_token_usage as record_llm_token_usage
+from utils.request_identity import configured_user_agent
 from utils.safe_download import download_external_bytes
 from utils.text_language import has_chinese_text
 from utils.deep_analysis_contract import (
@@ -710,8 +711,10 @@ class AnalysisAgent:
             reraise=True,
         )
         def _do_download():
+            # Share one request identity (with the configured contact email)
+            # across every outbound client.
             headers = {
-                "User-Agent": "ArxivDailyResearcher/2.0 (https://github.com/yzr278892/arxiv-daily-researcher; yzr278892@gmail.com)"
+                "User-Agent": configured_user_agent()
             }
             return download_external_bytes(
                 pdf_url,

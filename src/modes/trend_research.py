@@ -122,6 +122,7 @@ class TrendResearchPipeline:
                 # v3.2 JSON files are import-only input.  Trend runs must use
                 # the same SQLite-only history semantics as daily research.
                 load_legacy_history=False,
+                contact_email=getattr(self.settings, "ARXIV_CONTACT_EMAIL", ""),
             )
 
             try:

@@ -220,6 +220,7 @@ class SearchAgent:
                 "announcement_lookback_grace_days": getattr(
                     _settings, "ARXIV_ANNOUNCEMENT_LOOKBACK_GRACE_DAYS", 2
                 ),
+                "contact_email": getattr(_settings, "ARXIV_CONTACT_EMAIL", ""),
             }
             if not self.use_legacy_history_filter:
                 arxiv_kwargs["load_legacy_history"] = False

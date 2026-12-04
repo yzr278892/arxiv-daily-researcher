@@ -14,6 +14,7 @@ from typing import Any, List, Dict, Optional
 from tenacity import retry, stop_after_attempt, wait_exponential, before_sleep_log
 
 from .base_source import BasePaperSource, PaperMetadata
+from utils.request_identity import configured_user_agent
 from utils.source_registry import OPENALEX_JOURNAL_CATALOG
 
 logger = logging.getLogger(__name__)
@@ -83,9 +84,11 @@ class OpenAlexSource(BasePaperSource):
         self.journal_catalog = journal_catalog or OPENALEX_JOURNAL_CATALOG
 
         self.session = requests.Session()
+        # 统一走共享请求标识：版本 + 仓库地址 + 配置的联系邮箱，
+        # 不再硬编码他人邮箱。
         self.session.headers.update(
             {
-                "User-Agent": "ArxivDailyResearcher/2.0 (https://github.com/yzr278892/arxiv-daily-researcher; yzr278892@gmail.com)"
+                "User-Agent": configured_user_agent(),
             }
         )
         if api_key:
@@ -292,7 +295,15 @@ class OpenAlexSource(BasePaperSource):
         if source is None:
             from .arxiv_source import ArxivSource
 
-            source = ArxivSource(history_dir=self.history_dir, load_legacy_history=False)
+            # 与 SearchAgent 一致：把联系邮箱传给内部 arXiv 客户端，
+            # 否则期刊补全请求会以匿名身份被 arXiv 限流。
+            from config import settings as _settings
+
+            source = ArxivSource(
+                history_dir=self.history_dir,
+                load_legacy_history=False,
+                contact_email=getattr(_settings, "ARXIV_CONTACT_EMAIL", ""),
+            )
             self._arxiv_lookup = source
         return source
 

@@ -801,6 +801,7 @@ def _load_supplement_candidates(
                         history_dir=settings.HISTORY_DIR,
                         proxy_dict=settings.get_proxy_dict("arxiv"),
                         load_legacy_history=False,
+                        contact_email=settings.ARXIV_CONTACT_EMAIL,
                     )
                 fetched = arxiv_source.fetch_papers_by_ids(need_fetch_ids)
                 try:

@@ -10,7 +10,12 @@ import arxiv
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from sources.arxiv_source import ArxivSource, normalize_arxiv_domains  # noqa: E402
+from sources.arxiv_source import (  # noqa: E402
+    ArxivSource,
+    _ArxivIdentitySession,
+    build_arxiv_user_agent,
+    normalize_arxiv_domains,
+)
 from sources.search_agent import SearchAgent, SourceScanReceiptError  # noqa: E402
 
 
@@ -359,6 +364,63 @@ class ArxivFetchTests(unittest.TestCase):
             history_dir=Path(temp_dir),
             proxy_dict=None,
             announcement_lookback_grace_days=4,
+            contact_email="",
+        )
+
+    def test_arxiv_user_agent_identifies_project_without_personal_email(self):
+        agent = build_arxiv_user_agent("")
+
+        self.assertTrue(agent.startswith("ArxivDailyResearcher/"))
+        self.assertIn("github.com/Link-Z-233/arxiv-daily-researcher", agent)
+        self.assertNotIn("@", agent)
+
+    def test_arxiv_user_agent_appends_contact_email(self):
+        agent = build_arxiv_user_agent("  someone@example.org  ")
+
+        self.assertIn("ArxivDailyResearcher/", agent)
+        self.assertTrue(agent.endswith("mailto:someone@example.org"))
+
+    def test_arxiv_session_replaces_package_hardcoded_user_agent(self):
+        """The arxiv package sends its own per-request agent; ours must win."""
+        expected = "ArxivDailyResearcher/4.4 (+https://example.invalid) mailto:someone@example.org"
+        session = _ArxivIdentitySession(expected)
+        captured = []
+
+        def fake_request(self, method, url, **kwargs):
+            captured.append(kwargs.get("headers") or {})
+            return object()
+
+        with patch("requests.Session.request", fake_request):
+            session.request("GET", "https://export.arxiv.org/api/query")
+            session.get(
+                "https://export.arxiv.org/api/query",
+                headers={"user-agent": "arxiv.py/2.3.2"},
+            )
+
+        for headers in captured:
+            agents = [key for key in headers if key.lower() == "user-agent"]
+            self.assertEqual(len(agents), 1)
+            self.assertEqual(headers["User-Agent"], expected)
+
+    @patch("sources.search_agent.ArxivSource")
+    def test_search_agent_passes_contact_email_to_arxiv_source(self, arxiv_source_cls):
+        fake_settings = SimpleNamespace(
+            ARXIV_ANNOUNCEMENT_LOOKBACK_GRACE_DAYS=2,
+            ARXIV_CONTACT_EMAIL="someone@example.org",
+            get_proxy_dict=lambda _source: None,
+        )
+        with tempfile.TemporaryDirectory() as temp_dir, patch("config.settings", fake_settings):
+            SearchAgent(
+                history_dir=Path(temp_dir),
+                enabled_sources=["arxiv"],
+                enable_semantic_scholar=False,
+            )
+
+        arxiv_source_cls.assert_called_once_with(
+            history_dir=Path(temp_dir),
+            proxy_dict=None,
+            announcement_lookback_grace_days=2,
+            contact_email="someone@example.org",
         )
 
     @patch("sources.search_agent.ArxivSource")

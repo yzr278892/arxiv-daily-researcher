@@ -12,6 +12,7 @@ from typing import Callable, Dict, List, Optional
 from tenacity import retry, stop_after_attempt, wait_exponential, before_sleep_log
 
 from .base_source import normalize_arxiv_identifier
+from utils.request_identity import configured_user_agent
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +59,10 @@ class SemanticScholarEnricher:
             if api_key
             else self.ANONYMOUS_MIN_REQUEST_INTERVAL_SECONDS
         )
+        # Share one request identity (with the configured contact email)
+        # across every outbound client.
         self.session.headers.update({
-            "User-Agent": "ArxivDailyResearcher/2.0 (https://github.com/yzr278892/arxiv-daily-researcher; yzr278892@gmail.com)"
+            "User-Agent": configured_user_agent()
         })
 
         if api_key:

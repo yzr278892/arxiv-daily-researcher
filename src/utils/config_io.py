@@ -14,6 +14,7 @@ import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from utils.request_identity import configured_user_agent
 from utils.source_registry import (
     CORE_SOURCE_CODES,
     definitions_for_builtin_codes,
@@ -833,6 +834,7 @@ def build_config_dict(
     reports_by_source: bool = True,
     arxiv_fetch_timeout_seconds: int = 180,
     arxiv_announcement_lookback_grace_days: int = 2,
+    arxiv_contact_email: str = "",
     huggingface_papers_availability_lag_days: int = 2,
     huggingface_papers_lookback_grace_days: int = 2,
     huggingface_papers_request_timeout_seconds: int = 30,
@@ -1132,6 +1134,7 @@ def build_config_dict(
             "arxiv": {
                 "fetch_timeout_seconds": arxiv_fetch_timeout_seconds,
                 "announcement_lookback_grace_days": arxiv_announcement_lookback_grace_days,
+                "contact_email": arxiv_contact_email,
             },
             # Hugging Face Papers is an optional curated supplementary feed,
             # never a replacement for arXiv category completeness.
@@ -1444,6 +1447,7 @@ def flatten_config_dict(config: Dict[str, Any]) -> Dict[str, Any]:
     flat["arxiv_announcement_lookback_grace_days"] = ds.get("arxiv", {}).get(
         "announcement_lookback_grace_days", 2
     )
+    flat["arxiv_contact_email"] = ds.get("arxiv", {}).get("contact_email", "")
     hf_papers = ds.get("huggingface_papers", {})
     if not isinstance(hf_papers, dict):
         hf_papers = {}
@@ -1950,7 +1954,8 @@ def validate_openalex_connection(api_key: str) -> Tuple[bool, str]:
         "https://api.openalex.org/works?" + urlparse.urlencode(params),
         headers={
             "Accept": "application/json",
-            "User-Agent": "ArxivDailyResearcher/2.0",
+            # 配置探测同样携带项目标识与联系邮箱，与正式抓取保持一致。
+            "User-Agent": configured_user_agent(),
             **({"Authorization": f"Bearer {clean_key}"} if clean_key else {}),
         },
     )
@@ -1986,7 +1991,7 @@ def validate_semantic_scholar_connection(api_key: str) -> Tuple[bool, str]:
         "https://api.semanticscholar.org/graph/v1/paper/ARXIV:1706.03762?fields=title",
         headers={
             "Accept": "application/json",
-            "User-Agent": "ArxivDailyResearcher/2.0",
+            "User-Agent": configured_user_agent(),
             **({"x-api-key": clean_key} if clean_key else {}),
         },
     )
