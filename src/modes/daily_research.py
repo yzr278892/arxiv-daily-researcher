@@ -1530,9 +1530,12 @@ class DailyResearchPipeline:
                         try:
                             NotifierAgent().notify(receipt_fail_result)
                             NotifierAgent().notify_error(
-                                "source_scan_receipt",
-                                "数据源扫描收据持久化失败；本次日报已终止，"
+                                "error_generic",
+                                error_type="source_scan_receipt",
+                                error_detail="数据源扫描收据持久化失败；本次日报已终止，"
                                 "以避免将无完整扫描证据的结果标记为成功。",
+                                suggestion="检查磁盘空间与数据目录写权限，"
+                                "查看 logs/system.log 中 receipt 相关错误。",
                             )
                         except Exception as ne:
                             logger.warning("发送扫描收据错误通知失败: %s", ne)
@@ -1552,8 +1555,11 @@ class DailyResearchPipeline:
                         try:
                             NotifierAgent().notify(fetch_fail_result)
                             NotifierAgent().notify_error(
-                                "arxiv_fetch",
-                                f"ArXiv 论文抓取失败\n\n错误详情：{error_detail}\n\n建议检查网络连接及 ArXiv 服务状态。",
+                                "error_generic",
+                                error_type="arxiv_fetch",
+                                error_detail=error_detail,
+                                suggestion="检查网络连接及 ArXiv 服务状态；"
+                                "频繁限流时请确认已配置联系邮箱。",
                             )
                         except Exception as ne:
                             logger.warning(f"发送错误通知失败: {ne}")
@@ -1576,10 +1582,10 @@ class DailyResearchPipeline:
                         try:
                             NotifierAgent().notify(fetch_fail_result)
                             NotifierAgent().notify_error(
-                                "huggingface_papers_fetch",
-                                "Hugging Face Papers 抓取失败\n\n"
-                                f"错误详情：{error_detail}\n\n"
-                                "已终止本次日报，以避免产生不完整的数据源结果。",
+                                "error_generic",
+                                error_type="huggingface_papers_fetch",
+                                error_detail=error_detail,
+                                suggestion="可暂时在配置中禁用 Hugging Face Papers 来源。",
                             )
                         except Exception as ne:
                             logger.warning("发送错误通知失败: %s", ne)
@@ -1603,10 +1609,11 @@ class DailyResearchPipeline:
                         try:
                             NotifierAgent().notify(fetch_fail_result)
                             NotifierAgent().notify_error(
-                                "openalex_fetch",
-                                "OpenAlex 期刊论文抓取失败\n\n"
-                                f"错误详情：{error_detail}\n\n"
-                                "已终止本次日报，以避免产生不完整的期刊数据源结果。",
+                                "error_generic",
+                                error_type="openalex_fetch",
+                                error_detail=error_detail,
+                                suggestion="检查网络连接与 OpenAlex 服务状态；"
+                                "个别期刊元数据不完整导致的跳过属正常现象。",
                             )
                         except Exception as ne:
                             logger.warning("发送错误通知失败: %s", ne)
