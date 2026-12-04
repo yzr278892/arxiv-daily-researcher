@@ -195,6 +195,9 @@ class Settings(BaseSettings):
     # arXiv 公告和 API 索引偶尔会晚于论文的 submittedDate。日报在正常
     # 扫描窗口之外额外回看这段时间；精确版本交付账本会去除重叠结果。
     ARXIV_ANNOUNCEMENT_LOOKBACK_GRACE_DAYS: int = 2
+    # arXiv 建议 API 调用方在 User-Agent 中提供可识别的项目与联系方式。
+    # 留空时仍发送项目标识，只是不带联系邮箱。
+    ARXIV_CONTACT_EMAIL: str = ""
 
     # Hugging Face Papers 配置。该日榜是可选的补充发现源，不是 arXiv
     # 分类的全量替代；默认延迟读取已形成的榜单，并对近期日期重扫以抵御
@@ -646,6 +649,22 @@ class Settings(BaseSettings):
                             "announcement_lookback_grace_days",
                             self.ARXIV_ANNOUNCEMENT_LOOKBACK_GRACE_DAYS,
                         )
+                        contact_email = arxiv_cfg.get(
+                            "contact_email", self.ARXIV_CONTACT_EMAIL
+                        )
+                        if not isinstance(contact_email, str):
+                            raise ValueError(
+                                "data_sources.arxiv.contact_email 必须是字符串"
+                            )
+                        contact_email = contact_email.strip()
+                        if contact_email and (
+                            "@" not in contact_email
+                            or any(char.isspace() for char in contact_email)
+                        ):
+                            raise ValueError(
+                                "data_sources.arxiv.contact_email 不是有效的邮箱地址"
+                            )
+                        self.ARXIV_CONTACT_EMAIL = contact_email
                 if "huggingface_papers" in ds_config:
                     hf_cfg = ds_config["huggingface_papers"]
                     if isinstance(hf_cfg, dict):

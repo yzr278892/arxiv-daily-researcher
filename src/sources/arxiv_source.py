@@ -10,6 +10,7 @@ ArXiv 论文数据源
 import arxiv
 import logging
 import re
+import requests
 import signal
 import time
 from datetime import datetime, date, timedelta, timezone
@@ -22,6 +23,37 @@ logger = logging.getLogger(__name__)
 
 
 _ARXIV_CATEGORY_PATTERN = re.compile(r"^[A-Za-z0-9]+(?:[.-][A-Za-z0-9-]+)*$")
+
+# arXiv asks API clients to identify themselves instead of arriving as
+# anonymous traffic.  The arxiv package sends a generic ``arxiv.py/<version>``
+# agent, so every request is stamped with this project's identity instead.
+# The identity builder is shared with every other outbound client; keep the
+# arxiv-facing alias so existing callers and tests stay unchanged.
+from utils.request_identity import build_project_user_agent as build_arxiv_user_agent
+
+
+class _ArxivIdentitySession(requests.Session):
+    """Requests session that replaces the arxiv package's User-Agent.
+
+    ``arxiv==2.4.0`` passes ``headers={"user-agent": "arxiv.py/<version>"}`` on
+    every request, and requests gives request-level headers precedence over
+    session headers, so assigning ``session.headers`` alone would be ignored.
+    Rewriting the per-request header is what actually takes effect.
+    """
+
+    def __init__(self, user_agent: str):
+        super().__init__()
+        self._adr_user_agent = user_agent
+
+    def request(self, method, url, **kwargs):
+        headers = {
+            key: value
+            for key, value in (kwargs.pop("headers", None) or {}).items()
+            if key.lower() != "user-agent"
+        }
+        headers["User-Agent"] = self._adr_user_agent
+        kwargs["headers"] = headers
+        return super().request(method, url, **kwargs)
 
 
 def normalize_arxiv_domains(domains: Optional[List[str]]) -> List[str]:
@@ -227,6 +259,7 @@ class ArxivSource(BasePaperSource):
         max_results: int = 100,
         proxy_dict: dict = None,
         announcement_lookback_grace_days: int = 2,
+        contact_email: str = "",
         load_legacy_history: bool = True,
     ):
         """
@@ -237,6 +270,7 @@ class ArxivSource(BasePaperSource):
             max_results: 兼容旧配置的参数。日报抓取不再按数量截断，始终扫描时间窗口内的全部结果。
             proxy_dict: 代理配置字典，如 {"http": "...", "https": "..."}
             announcement_lookback_grace_days: 为公告/API 索引延迟额外回看的天数。
+            contact_email: 可选的 arXiv 联系邮箱，会加入请求 User-Agent，便于 arXiv 识别调用方。
         """
         super().__init__(
             "arxiv", history_dir, load_legacy_history=load_legacy_history
@@ -245,9 +279,20 @@ class ArxivSource(BasePaperSource):
         self.announcement_lookback_grace_days = max(
             0, int(announcement_lookback_grace_days)
         )
+        self.contact_email = str(contact_email or "").strip()
         # arXiv API 对分页请求有严格的速率要求。max_results 只保留用于兼容旧配置，
         # 日报查询使用 max_results=None，不能因为候选数量达到配置值而漏掉论文。
         self.client = arxiv.Client(page_size=100, delay_seconds=6.0, num_retries=3)
+
+        # 用带项目标识的会话替换官方库的通用 UA；日志只记录标识本身，
+        # 不记录联系邮箱，避免个人联系方式进入日志文件。
+        self.user_agent = build_arxiv_user_agent(self.contact_email)
+        self.client._session = _ArxivIdentitySession(self.user_agent)
+        logger.info(
+            "[ArXiv] 请求标识: %s%s",
+            build_arxiv_user_agent(""),
+            "（含联系邮箱）" if self.contact_email else "",
+        )
 
         # 注入代理配置到 arxiv.Client 的内部 requests.Session
         if proxy_dict:

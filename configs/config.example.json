@@ -18,7 +18,9 @@
     "reports_by_source": true,
     "arxiv": {
       "fetch_timeout_seconds": 180,
-      "announcement_lookback_grace_days": 2
+      "announcement_lookback_grace_days": 2,
+      // arXiv 建议 API 调用方在 User-Agent 中提供联系方式；留空时只发送项目标识
+      "contact_email": ""
     },
     // Optional curated supplementary feed; it does not replace arXiv's
     // complete category scan and remains disabled in "enabled" by default.

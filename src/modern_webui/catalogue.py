@@ -726,6 +726,14 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "zh": "额外回看可能因周末公告或 API 索引延迟而晚出现的论文。已交付的同一版本会自动去重，不会重复推送。",
         "en": "Rescan this many extra days for papers delayed by announcements or API indexing. Delivered exact versions are deduplicated.",
     },
+    "arxiv_contact_email_label": {
+        "zh": "arXiv 联系邮箱（可选）",
+        "en": "arXiv contact email (optional)",
+    },
+    "arxiv_contact_email_help": {
+        "zh": "arXiv 建议 API 调用方提供联系方式；填写后会加入请求 User-Agent，不会写入日志或报告",
+        "en": "arXiv asks API clients to provide a contact address. It is appended to the request User-Agent and never written to logs or reports.",
+    },
     "huggingface_papers_source_notice": {
         "zh": "Hugging Face Papers 是可选的精选补充流，不是 arXiv 全量来源。启用后会完整分页；与本次 arXiv 扫描或已交付 arXiv 镜像重复的条目会自动跳过。",
         "en": "Hugging Face Papers is an optional curated supplementary feed, not a complete arXiv source. When enabled, all pages are fetched; mirrors already found or delivered through arXiv are skipped.",
