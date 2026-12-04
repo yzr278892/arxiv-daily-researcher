@@ -384,8 +384,8 @@ class TrendResearchPipeline:
             notifier.notify_error(
                 "error_generic",
                 error_type="研究趋势分析错误",
-                error_message=error_msg,
-                context=f"关键词: {', '.join(self.keywords)}, 时间: {self.date_from}~{self.date_to}",
+                error_detail=error_msg,
+                suggestion=f"关键词: {', '.join(self.keywords)}, 时间: {self.date_from}~{self.date_to}",
             )
         except Exception:
             pass
