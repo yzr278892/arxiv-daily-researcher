@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, time as clock_time
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 
 HISTORY_MAINTENANCE_RUN_MODES = frozenset({"idle", "time_window"})
@@ -12,6 +12,68 @@ DEFAULT_HISTORY_MAINTENANCE_RUN_MODE = "idle"
 DEFAULT_HISTORY_MAINTENANCE_TIME_WINDOW_START = "00:00"
 DEFAULT_HISTORY_MAINTENANCE_TIME_WINDOW_END = "06:00"
 _CLOCK_TIME_RE = re.compile(r"\d{1,2}:\d{2}")
+
+HISTORY_MAINTENANCE_MODE = "history_maintenance"
+HISTORY_MAINTENANCE_PARTIAL_EXIT_CODE = 10
+HISTORY_MAINTENANCE_STEPS = {
+    "legacy_import": "读取旧历史",
+    "history_data_repair": "补全历史数据",
+    "legacy_supplement": "生成旧历史补充报告",
+    "history_omission_scan": "扫描历史遗漏",
+    "history_url_repair": "修复历史链接",
+    "supplement_report_migration": "迁移已有补充报告",
+    "history_html_template_convert": "转换 HTML 报告模板",
+}
+HISTORY_MAINTENANCE_LIMIT_STEPS = frozenset(
+    {"history_data_repair", "legacy_supplement", "history_omission_scan"}
+)
+_MAX_TASK_PAPER_LIMIT = 2**53 - 1
+
+
+def normalize_history_maintenance_task(args: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate the selected steps and snapshot only parameters they use."""
+    values = args.get("steps")
+    if (
+        not isinstance(values, list)
+        or not values
+        or any(not isinstance(step, str) or step not in HISTORY_MAINTENANCE_STEPS for step in values)
+        or len(set(values)) != len(values)
+    ):
+        raise ValueError("请选择有效的历史维护项目。")
+    selected = set(values)
+    task: dict[str, Any] = {
+        "steps": [step for step in HISTORY_MAINTENANCE_STEPS if step in selected],
+        "run_mode": normalize_history_maintenance_run_mode(
+            args.get("run_mode", DEFAULT_HISTORY_MAINTENANCE_RUN_MODE)
+        ),
+    }
+    if task["run_mode"] == "time_window":
+        _, start, end = resolve_history_maintenance_schedule(
+            task["run_mode"], args.get("time_window_start"), args.get("time_window_end")
+        )
+        task.update(time_window_start=start, time_window_end=end)
+    if selected & HISTORY_MAINTENANCE_LIMIT_STEPS:
+        limit = args.get("max_papers_per_step")
+        if type(limit) is not int:
+            raise ValueError("历史维护每次处理论文数必须是非负整数（0 表示不限）")
+        if limit > _MAX_TASK_PAPER_LIMIT:
+            raise ValueError("每步论文上限超出有效范围。")
+        task["max_papers_per_step"] = resolve_history_maintenance_paper_limit(limit)
+    if "legacy_import" in selected:
+        scope = args.get("import_scope")
+        if scope not in ("html", "all"):
+            raise ValueError("请选择旧历史导入范围。")
+        task["import_scope"] = scope
+    if "legacy_supplement" in selected and task.get("import_scope") != "all":
+        raise ValueError("生成旧历史补充报告需要导入 HTML、JSON 和关键词。")
+    if "history_html_template_convert" in selected:
+        target = args.get("target_version")
+        if target not in ("v1", "v2"):
+            raise ValueError("请选择目标 HTML 模板 v1 或 v2。")
+        task["target_version"] = target
+    if set(args) - task.keys():
+        raise ValueError("历史维护任务包含不适用的参数。")
+    return task
 
 
 def normalize_history_maintenance_run_mode(value: object) -> str:

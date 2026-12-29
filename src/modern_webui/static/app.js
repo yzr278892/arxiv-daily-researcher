@@ -1,870 +1,108 @@
 const NAVIGATION = [
   { id: "run", label: "运行", pages: [
-    ["daily_research", "🚀 每日研究"],
-    ["past_daily", "🗓 过去日报"],
-    ["trend_tasks", "📈 趋势任务"],
+    ["daily_research", "每日研究"],
+    ["past_daily", "过去日报"],
+    ["trend_tasks", "趋势任务"],
+    ["keyword_tracker", "关键词趋势追踪"],
   ] },
   { id: "content", label: "内容", pages: [
-    ["reports", "📄 报告"],
-    ["favorites", "⭐ 收藏"],
-    ["paper_search", "🔎 检索"],
+    ["reports", "报告"],
+    ["favorites", "收藏"],
+    ["paper_search", "检索"],
   ] },
   { id: "configuration", label: "配置", pages: [
-    ["keywords", "🔑 关键词"],
-    ["data_sources", "🧭 数据源"],
-    ["scoring", "⚖️ 评分"],
-    ["api", "🔌 API"],
-    ["notifications", "🔔 通知"],
-    ["advanced", "⚙️ 高级设置"],
-    ["accounts", "👤 账户"],
+    ["keywords", "关键词"],
+    ["data_sources", "数据源"],
+    ["scoring", "评分"],
+    ["zotero", "Zotero"],
+    ["api", "API"],
+    ["notifications", "通知"],
+    ["advanced", "高级设置"],
+    ["accounts", "账户"],
   ] },
   { id: "system", label: "系统", pages: [
-    ["backup_sync", "☁️ 备份与同步"],
-    ["history_tasks", "🗂 历史维护"],
-    ["diagnostics", "🩺 运行诊断"],
-    ["analytics", "📊 用量统计"],
-    ["logs", "📜 日志"],
+    ["backup_sync", "备份与同步"],
+    ["history_tasks", "历史维护"],
+    ["diagnostics", "运行诊断"],
+    ["analytics", "用量统计"],
+    ["mcp", "MCP"],
+    ["logs", "日志"],
   ] },
 ];
 
-const PAGE_META = {
-  daily_research: ["运行 / 每日研究", "每日研究", "扫描、筛选、分析并生成报告。"],
-  past_daily: ["运行 / 过去日报", "过去日报", "按日期补跑日报。"],
-  trend_tasks: ["运行 / 趋势任务", "趋势任务", "按关键词和时间段生成趋势报告。"],
-  reports: ["内容 / 报告查看", "报告查看", "查看日报、趋势与其他报告。"],
-  favorites: ["内容 / 收藏", "收藏", "管理收藏论文与偏好。"],
-  paper_search: ["内容 / 论文检索", "论文检索", "检索已处理论文。"],
-  keywords: ["配置 / 关键词", "关键词", "设置研究背景、关键词与参考文献提取。"],
-  data_sources: ["配置 / 数据源", "数据源", "管理 arXiv 和其他数据源。"],
-  scoring: ["配置 / 评分", "评分", "设置资格判定、排序和作者偏好。"],
-  api: ["配置 / API", "API 配置", "配置 LLM、PDF 解析和第三方服务。"],
-  notifications: ["配置 / 通知", "通知", "配置任务通知。"],
-  advanced: ["配置 / 高级设置", "高级设置", "配置解析、并发、重试、代理和持久化。"],
-  accounts: ["配置 / 账户", "账户管理", "管理面板账户。"],
-  backup_sync: ["系统 / 备份与同步", "备份与同步", "配置备份和 WebDAV 同步。"],
-  history_tasks: ["系统 / 历史维护", "历史维护", "导入、补全和扫描历史数据。"],
-  diagnostics: ["系统 / 运行诊断", "运行诊断", "查看任务、LLM 与数据源健康状态。"],
-  analytics: ["系统 / 用量统计", "用量统计", "查看 LLM Token 用量。"],
-  logs: ["系统 / 日志", "运行日志", "查看本地运行日志。"],
+const GROUP_ICONS = Object.freeze({
+  run: '<circle cx="12" cy="12" r="8.5"></circle><path d="m10 8.8 5 3.2-5 3.2Z"></path>',
+  content: '<path d="M7 3.5h7l4 4V20H7Z"></path><path d="M14 3.5V8h4M10 12h5M10 15.5h5"></path>',
+  configuration: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10M14 4v6M6 14v6"></path>',
+  system: '<rect x="4" y="4" width="16" height="6" rx="2"></rect><rect x="4" y="14" width="16" height="6" rx="2"></rect><path d="M8 7h.01M8 17h.01M12 7h5M12 17h5"></path>',
+});
+
+function navigationIcon(group) {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${GROUP_ICONS[group] || GROUP_ICONS.run}</svg>`;
+}
+
+const PAGE_HEADERS = {
+  daily_research: { title: "每日研究", description: "扫描、筛选、分析并生成报告。" },
+  past_daily: { title: "过去日报", description: "按日期范围排队，逐日生成报告。" },
+  trend_tasks: { title: "趋势任务", description: "对指定关键词和时间段执行独立趋势研究。" },
+  keyword_tracker: { title: "关键词趋势追踪", description: "配置关键词归一化、趋势图和报告频率。" },
+  reports: { title: "报告查看", description: "浏览日报、趋势研究报告、关键词趋势报告和补充报告。" },
+  favorites: { title: "收藏", description: "查看已标记论文、作者偏好和关键词偏好。" },
+  paper_search: { title: "论文检索", description: "检索已处理的论文及其来源变体。" },
+  keywords: { title: "关键词", description: "设置研究背景、主关键词和参考文献关键词提取。" },
+  data_sources: { title: "数据源", description: "管理内置 arXiv 与额外数据来源。" },
+  scoring: { title: "评分", description: "控制论文资格判定、排序与作者偏好。" },
+  zotero: { title: "Zotero", description: "同步 Zotero 关键词并选择论文保存的目标文件夹。" },
+  api: { title: "API 配置", description: "配置 LLM、PDF 解析和第三方数据服务。" },
+  notifications: { title: "通知", description: "配置任务完成和阶段级异常通知。" },
+  advanced: { title: "高级设置", description: "调整解析、并发、重试、代理和持久化行为。" },
+  accounts: { title: "账户管理", description: "管理本地面板账户、角色与密码。" },
+  backup_sync: { title: "备份与同步", description: "导出配置、设置 WebDAV 同步并管理本地 SQLite 备份。" },
+  history_tasks: { title: "历史维护", description: "导入旧版本历史、补全缺失字段并扫描遗漏论文。" },
+  diagnostics: { title: "运行诊断", description: "查看研究任务的运行记录和 LLM、数据源健康状态。" },
+  analytics: { title: "用量统计", description: "查看已记录的 LLM Token 使用情况。" },
+  mcp: { title: "MCP", description: "管理 MCP 客户端对研究数据和工具的访问。" },
+  logs: { title: "运行日志", description: "按任务类型查看运行日志。" },
 };
-
-// Most wording comes from the compatibility panel's shared i18n catalogue.
-// These entries are unique to the modern presentation layer, so they live
-// beside that layer rather than duplicating an otherwise shared translation.
-const MODERN_EN_TRANSLATIONS = Object.freeze({
-  "现代管理面板": "Modern management panel",
-  "正在读取配置文件…": "Loading configuration files…",
-  "重新加载配置": "Reload configuration",
-  "重启研究容器": "Restart research container",
-  "已发送研究容器重启请求，正在刷新面板状态。": "Restart requested; refreshing panel status.",
-  "状态自动刷新": "Auto refresh status",
-  "显示非 arXiv 来源报告": "Show non-arXiv source reports",
-  "每行一个关键词": "One keyword per line",
-  "深色模式": "Dark mode",
-  "浅色模式": "Light mode",
-  "绿色主题": "Green theme",
-  "浅蓝主题": "Blue theme",
-  "当前 SQLite 大小：": "Current SQLite size: ",
-  "尚未创建": "not created yet",
-  "有未保存修改": "Unsaved changes",
-  "关键词": "Keyword",
-  "权重（0–1）": "Weight (0–1)",
-  "添加关键词": "Add keyword",
-  "关键词尚未添加": "No keywords added",
-  "作者": "Author",
-  "加分": "Bonus points",
-  "添加作者": "Add author",
-  "作者尚未添加": "No authors added",
-  "主关键词参与资格判定与排序；每个关键词可设置 0–1 的独立权重。": "Primary keywords determine qualification and ranking; set an individual 0–1 weight for each keyword.",
-  "为指定作者设置独立加分；核心相关性 V2 仅在论文已经合格后用于排序。": "Set an individual bonus for each author. In Core Relevance V2, it ranks papers only after they qualify.",
-  "最多关键词数量": "Maximum keyword count",
-  "启动 arXiv 来源": "Enable arXiv source",
-  "启动额外数据源": "Enable extra data sources",
-  "请求超时（秒）": "Request timeout (seconds)",
-  "公告回看宽限（天）": "Announcement lookback grace (days)",
-  "基础通过分": "Base passing score",
-  "单关键词最高分": "Maximum score per keyword",
-  "输出 Markdown": "Markdown report",
-  "输出 HTML": "HTML report",
-  "综合分析": "Comprehensive analysis",
-  "研究关键词": "Research keywords",
-  "已保存提示词模板": "Saved prompt template",
-  "不使用模板": "No template",
-  "查看范围": "View range",
-  "每页": "Rows per page",
-  "上一页": "Previous",
-  "下一页": "Next",
-  "运行": "Run",
-  "内容": "Content",
-  "配置": "Configuration",
-  "系统": "System",
-  "运行 / 每日研究": "Run / Daily Research",
-  "每日研究": "Daily Research",
-  "扫描、筛选、分析与报告生成。任务仍由现有 Worker 队列安全执行。": "Scan, filter, analyse, and generate reports. Existing worker queues continue to execute tasks safely.",
-  "运行 / 过去日报": "Run / Past Daily Reports",
-  "过去日报": "Past Daily Reports",
-  "按自然日将指定时间段加入队列，逐日生成与当日一致的报告。": "Queue a date range by calendar day and generate the same report format used on each day.",
-  "运行 / 趋势任务": "Run / Trend Research",
-  "趋势任务": "Trend Research",
-  "对指定关键词和时间段执行独立趋势研究。": "Run independent trend research for selected keywords and a date range.",
-  "内容 / 报告查看": "Content / Reports",
-  "报告查看": "Reports",
-  "查看日报、趋势与其他报告。": "Browse daily, trend, and other reports.",
-  "浏览日报、趋势研究和关键词趋势报告。": "Browse daily, trend-research, and keyword-trend reports.",
-  "内容 / 收藏": "Content / Favorites",
-  "收藏": "Favorites",
-  "查看已标记论文、作者偏好和关键词偏好。": "Review marked papers, author preferences, and keyword preferences.",
-  "内容 / 论文检索": "Content / Paper Search",
-  "论文检索": "Paper Search",
-  "从 SQLite 多维论文历史库检索已处理论文及其来源变体。": "Search processed papers and source variants in the SQLite research history.",
-  "配置 / 关键词": "Configuration / Keywords",
-  "关键词": "Keywords",
-  "设置研究背景、主关键词和参考文献关键词提取。": "Set research context, primary keywords, and reference-keyword extraction.",
-  "配置 / 数据源": "Configuration / Data Sources",
-  "数据源": "Data Sources",
-  "管理内置 arXiv 与额外数据来源。": "Manage the built-in arXiv source and additional data sources.",
-  "配置 / 评分": "Configuration / Scoring",
-  "评分": "Scoring",
-  "控制论文资格判定、排序与作者偏好。": "Control paper qualification, ranking, and author preferences.",
-  "配置 / API": "Configuration / API",
-  "API 配置": "API Configuration",
-  "配置 LLM、PDF 解析和第三方数据服务。": "Configure LLMs, PDF parsing, and third-party data services.",
-  "配置 / 通知": "Configuration / Notifications",
-  "通知": "Notifications",
-  "配置任务完成和阶段级异常通知。": "Configure completion and stage-level issue notifications.",
-  "配置 / 高级设置": "Configuration / Advanced",
-  "高级设置": "Advanced",
-  "调整解析、并发、重试、代理和持久化行为。": "Adjust parsing, concurrency, retries, proxy, and persistence behaviour.",
-  "配置 / 账户": "Configuration / Accounts",
-  "账户管理": "Account Management",
-  "管理本地面板账户与密码。": "Manage local panel accounts and passwords.",
-  "系统 / 备份与同步": "System / Backup & Sync",
-  "备份与同步": "Backup & Sync",
-  "导出配置、配置 WebDAV 和管理 SQLite 本地备份。": "Export configuration, configure WebDAV, and manage local SQLite backups.",
-  "系统 / 历史维护": "System / History Maintenance",
-  "历史维护": "History Maintenance",
-  "导入旧版本历史、补全缺失字段并扫描遗漏论文。": "Import legacy history, repair missing fields, and scan for omitted papers.",
-  "系统 / 运行诊断": "System / Run Diagnostics",
-  "运行诊断": "Run Diagnostics",
-  "查看正常每日研究、过去日报，以及所有任务的 LLM 与数据源健康记录。": "Review daily and past-report runs, plus LLM and data-source health from every task.",
-  "系统 / 用量统计": "System / Usage Statistics",
-  "用量统计": "Usage Statistics",
-  "查看已记录的 LLM Token 使用情况。": "Review recorded LLM token usage.",
-  "系统 / 日志": "System / Logs",
-  "运行日志": "Run Logs",
-  "按任务分组读取最近的本地运行日志。": "Read recent local run logs grouped by task.",
-  "开始每日研究": "Start Daily Research",
-  "状态面板": "Status Panel",
-  "当前任务": "Current Task",
-  "空闲": "Idle",
-  "可以开始任务": "Ready to start",
-  "待处理论文": "Pending Papers",
-  "会在后续每日研究中处理": "Will be processed in a future daily research run",
-  "待重试论文": "Papers Awaiting Retry",
-  "保留阶段状态与问题摘要": "Stage state and issue summary are retained",
-  "每日研究队列": "Daily Research Queue",
-  "每日研究设置": "Daily Research Settings",
-  "生成 HTML 报告": "Generate HTML reports",
-  "生成 Markdown 报告": "Generate Markdown reports",
-  "报告包含全部论文": "Include all papers in reports",
-  "本次最多处理论文数（0 不限）": "Maximum papers this run (0 = unlimited)",
-  "每日运行时间": "Daily run time",
-  "历史维护每次最多处理论文数（0 不限）": "Maximum papers per history-maintenance task (0 = unlimited)",
-  "历史维护运行方式": "History maintenance schedule",
-  "闲时运行": "Run when idle",
-  "指定时间段运行": "Run in a time window",
-  "指定时段开始": "Window start",
-  "指定时段结束": "Window end",
-  "迁移已有补充报告": "Migrate Existing Supplement Reports",
-  "选择过去日期范围后开始运行。系统会按天把任务写入持久化队列，并与其他研究任务安全互斥。": "Choose a past date range and start the run. Jobs are stored in a durable per-day queue and safely interlocked with other research tasks.",
-  "开始日期": "Start date",
-  "结束日期": "End date",
-  "开始运行": "Start Run",
-  "刷新状态": "Refresh Status",
-  "过去日报队列": "Past Daily Report Queue",
-  "等待中": "Pending",
-  "暂无待处理日期": "No pending dates",
-  "已生成历史日期报告": "Past-date reports generated",
-  "失败任务可在日志中查看": "See logs for failed tasks",
-  "趋势研究": "Trend Research",
-  "分析参数": "Analysis Parameters",
-  "趋势研究配置": "Trend Research Settings",
-  "输出格式会在保存时转换为兼容配置。": "Output formats are converted to the compatible saved configuration.",
-  "研究关键词": "Research keywords",
-  "arXiv 分类（可选）": "arXiv categories (optional)",
-  "排序": "Sort order",
-  "由早到晚": "Oldest first",
-  "由晚到早": "Newest first",
-  "最多结果数": "Maximum results",
-  "报告位置": "Report placement",
-  "报告开头": "Beginning of report",
-  "报告末尾": "End of report",
-  "为每篇趋势论文生成 TL;DR": "Generate a TL;DR for each trend paper",
-  "用简短文字概括每篇入选论文的研究问题、方法和结论；关闭后趋势报告只保留标题、摘要和综合分析。": "Create a short summary of each selected paper's question, method, and findings. When disabled, trend reports keep titles, abstracts, and the overall analysis only.",
-  "TL;DR 批大小": "TL;DR batch size",
-  "输出格式": "Output Formats",
-  "分析技能": "Analysis Skills",
-  "综合分析": "Comprehensive analysis",
-  "综合分析模板": "Comprehensive Analysis Template",
-  "每次趋势研究都会运行综合分析；默认使用内置模板，可在此查看、编辑、保存或恢复。": "Every trend run performs comprehensive analysis. The built-in template is used by default and can be viewed, edited, saved, or restored here.",
-  "模板操作": "Template Actions",
-  "删除当前模板": "Delete Current Template",
-  "选择模板后，模板内容会作为本次趋势研究的深度分析提示词；不选择时使用默认分析流程。": "A selected template is used as the deep-analysis prompt for this run; otherwise the default analysis flow is used.",
-  "保存新的提示词模板": "Save a New Prompt Template",
-  "提示词模板": "Prompt template",
-  "新建或自定义模板": "New or custom template",
-  "新建模板": "New template",
-  "恢复内置模板": "Restore built-in template",
-  "填写趋势研究的深度分析要求": "Describe the deep-analysis requirements for trend research",
-  "模板会作为本次趋势研究的深度分析要求。编辑内置模板后保存即可覆盖本机副本；恢复会重新使用内置内容。": "The template supplies the deep-analysis requirements for this trend run. Saving an edited built-in template overrides its local copy; restoring it uses the built-in text again.",
-  "研究脉络综述": "Research Landscape Review",
-  "方法与证据比较": "Methods and Evidence Comparison",
-  "前沿机会与风险": "Frontier Opportunities and Risks",
-  "已恢复内置提示词模板。": "Built-in prompt template restored.",
-  "模板名称": "Template name",
-  "模板内容": "Template content",
-  "保存模板": "Save Template",
-  "报告浏览": "Report Browser",
-  "刷新列表": "Refresh List",
-  "预览": "Preview",
-  "报告预览": "Report Preview",
-  "修改时间：": "Modified:",
-  "显示非 arXiv 来源报告": "Show reports from non-arXiv sources",
-  "收藏的论文": "Favorite Papers",
-  "收藏画像": "Preference Profile",
-  "收藏设置": "Favorite Settings",
-  "自动收藏及格论文": "Automatically favorite qualifying papers",
-  "正向偏好": "Positive preference",
-  "负向偏好": "Negative preference",
-  "按标记时间倒序展示；点击标题可打开论文页面。": "Newest marks first; select a title to open the paper page.",
-  "收藏时间": "Marked at",
-  "论文": "Paper",
-  "论文标识": "Paper ID",
-  "暂无 👍 收藏论文。": "No liked papers yet.",
-  "权重": "Weight",
-  "收藏次数": "Favorites",
-  "收藏关键词": "Favorite Keywords",
-  "次数": "Count",
-  "暂无收藏关键词统计": "No favorite keyword statistics",
-  "检索条件": "Search Filters",
-  "来源": "Source",
-  "全部来源": "All sources",
-  "完成日期开始": "Completed from",
-  "完成日期结束": "Completed to",
-  "最低分数": "Minimum score",
-  "仅收藏论文": "Favorites only",
-  "搜索": "Search",
-  "研究背景会用于评分和参考文献关键词提取。": "Research context is used for scoring and reference-keyword extraction.",
-  "主关键词": "Primary Keywords",
-  "主关键词参与资格判定与排序。": "Primary keywords take part in qualification and ranking.",
-  "不关注关键词": "Downweighted Keywords",
-  "扣分权重（0–1）": "Penalty weight (0–1)",
-  "添加不关注关键词": "Add downweighted keyword",
-  "相关度越高，扣分越多；不计入及格线。": "Higher relevance produces a larger penalty. These terms do not raise the passing threshold.",
-  "仅在“加权关键词＋扣分”策略下使用；相关度越高，扣分越多。不关注关键词不计入及格线。": "Used only by the Weighted Keywords + Penalties strategy. Higher relevance produces a larger penalty. These terms do not raise the passing threshold.",
-  "加权关键词＋扣分 V1": "Weighted Keywords + Penalties V1",
-  "按加权关键词 V1 计算主关键词、参考关键词与作者加分，再按相关度和独立权重扣除不关注关键词。及格线仅由加分关键词权重决定。": "Adds primary and reference keyword scores plus author bonuses as in Weighted Keywords V1, then subtracts each downweighted term's relevance times its weight. Only positive keyword weights determine the passing threshold.",
-  "参考文献 PDF 关键词提取": "Reference PDF Keyword Extraction",
-  "高重要度": "High importance",
-  "中重要度": "Medium importance",
-  "低重要度": "Low importance",
-  "尚未提取关键词。": "No keywords have been extracted yet.",
-  "选择需要扫描的 arXiv 分类。": "Choose arXiv categories to scan.",
-  "开启后可选择内置来源或添加 ISSN 期刊来源。": "Enable this to choose built-in sources or add ISSN journal sources.",
-  "评价策略": "Scoring Strategy",
-  "作者加分": "Author Bonus",
-  "低成本 LLM": "Low-cost LLM",
-  "高性能 LLM": "High-capability LLM",
-  "测试连接": "Test Connection",
-  "自定义": "Custom",
-  "归一化使用的 LLM": "LLM for normalization",
-  "该选择会用于每日关键词标准化，并同步记录到 LLM 健康统计。": "This model is used for daily keyword normalization and recorded in LLM health statistics.",
-  "自定义趋势视图天数": "Custom trend view days",
-  "关闭后不会请求 OpenAlex。开启后，还需在“数据源 → 额外数据源”中选择期刊来源。": "When disabled, OpenAlex is never requested. When enabled, choose journal sources under Data Sources → Additional Data Sources.",
-  "通知设置": "Notification Settings",
-  "任务成功通知": "Task success notifications",
-  "任务失败通知": "Task failure notifications",
-  "通知中展示论文数量": "Papers shown in notifications",
-  "附加报告文件": "Attach report files",
-  "通知渠道": "Notification Channels",
-  "邮件": "Email",
-  "SMTP 主机": "SMTP host",
-  "端口": "Port",
-  "发件人": "Sender",
-  "收件人（逗号分隔）": "Recipients (comma-separated)",
-  "当前已跳过登录，仅建议在可信内网使用。可在 .env 设置 WEBUI_AUTH_ENABLED=true 后重新启用账户验证。": "Login is currently skipped. Use this mode only on a trusted LAN; set WEBUI_AUTH_ENABLED=true in .env to enable account protection again.",
-  "配置导出": "Configuration Export",
-  "导出当前 config.json 与 .env。导出文件含凭据，请妥善保存。": "Export the current config.json and .env. The exported file contains credentials; store it securely.",
-  "导出配置": "Export Configuration",
-  "按需同步配置、SQLite 历史、关键词和报告文件。": "Synchronize configuration, SQLite history, keywords, and report files as needed.",
-  "上传": "Upload",
-  "下载": "Download",
-  "远程目录": "Remote directory",
-  "同步时机": "Sync timing",
-  "手动": "Manual",
-  "定时": "Scheduled",
-  "报告完成后": "After report completion",
-  "配置文件": "Configuration files",
-  "关键词数据": "Keyword data",
-  "报告文件": "Report files",
-  "本地备份": "Local Backup",
-  "本地备份按保留策略自动整理；启用 WebDAV 后会在本地快照成功后增量镜像到远端。": "Local backups are cleaned up by the retention policy; with WebDAV enabled, successful snapshots are incrementally mirrored remotely.",
-  "本地保存天数（0 永久保存）": "Local retention days (0 = keep forever)",
-  "当天最多数量（0 不限）": "Maximum same-day copies (0 = unlimited)",
-  "生成本地备份": "Create Local Backup",
-  "导出备份": "Export Backup",
-  "导入备份": "Import Backup",
-  "上传并恢复": "Upload and Restore",
-  "暂无本地备份": "No local backups",
-  "旧版本历史导入": "Legacy History Import",
-  "启用完整补全流程": "Enable Full Repair Flow",
-  "关闭后仅导入 HTML 已包含的论文，避免新的每日研究重复处理。": "When disabled, import only papers already present in HTML to prevent future daily research from reprocessing them.",
-  "读取旧历史": "Import Legacy History",
-  "补全历史数据": "Repair Historical Data",
-  "扫描历史遗漏": "Scan Historical Omissions",
-  "操作": "Actions",
-  "没有未完成的历史维护任务。": "There are no unfinished history-maintenance tasks.",
-  "LLM 健康": "LLM Health",
-  "数据源健康": "Data Source Health",
-  "汇总所有真实任务（含历史维护）的 LLM 调用；查看不会发送探针请求，也不会额外消耗 Token。": "Aggregates LLM calls from all real tasks, including history maintenance. Viewing does not send probes or consume additional tokens.",
-  "所选范围内没有 LLM 调用记录。": "No LLM calls in the selected range.",
-  "汇总所有真实任务（含历史维护）的数据源请求；查看不会发送探针请求。": "Aggregates data-source requests from all real tasks, including history maintenance. Viewing does not send probes.",
-  "所选范围内没有数据源请求记录。": "No data-source requests in the selected range.",
-  "周一": "Mon",
-  "周三": "Wed",
-  "周五": "Fri",
-  "周日": "Sun",
-  "近 90 天": "Last 90 days",
-  "近 365 天": "Last 365 days",
-  "输入 Token": "Input Tokens",
-  "输出 Token": "Output Tokens",
-  "刷新最新日志": "Refresh Latest Log",
-  "开启后，仅在任务运行或刚提交等待接手时每 5 秒刷新状态、队列和日志尾部。": "When enabled, refresh status, queue, and the live-log tail every 5 seconds only while a task is running or waiting for worker hand-off.",
-  "开启后，在历史任务运行或等待工作进程接手时每 5 秒刷新状态、进度和日志尾部。": "When enabled, refresh status, progress, and the live-log tail every 5 seconds only while a history task is running or waiting for worker hand-off.",
-  "Ollama（本地）": "Ollama (Local)",
-  "智谱 AI": "Zhipu AI",
-  "启用Telegram": "Enable Telegram",
-  "启用Slack": "Enable Slack",
-  "mineru：云端 API（质量更高）｜pymupdf：本地（无需网络）。": "mineru: cloud API (higher fidelity) | pymupdf: local (no network required).",
-  "推荐：3–5，过高可能触发速率限制。": "Recommended: 3–5. Higher values may trigger rate limits.",
-  "扫描报告": "Scan Reports",
-  "导入论文卡": "Import Paper Cards",
-  "写入投递记录": "Write Delivery Records",
-  "补充任务": "Supplement Tasks",
-  "暂无用量记录": "No usage recorded",
-  "报告元数据": "Report Metadata",
-  "时间范围": "Date Range",
-  "论文数量": "Paper Count",
-  "上一份报告": "Previous Report",
-  "下一份报告": "Next Report",
-  "输入": "Input",
-  "输出": "Output",
-  "合计": "Total",
-  "扫描、筛选、分析并生成报告。": "Scan, filter, analyse, and generate reports.",
-  "按日期补跑日报。": "Run daily reports for selected past dates.",
-  "按关键词和时间段生成趋势报告。": "Generate trend reports for selected keywords and dates.",
-  "查看日报与趋势报告。": "View daily and trend reports.",
-  "管理收藏论文与偏好。": "Manage favorite papers and preferences.",
-  "检索已处理论文。": "Search processed papers.",
-  "设置研究背景、关键词与参考文献提取。": "Set research context, keywords, and reference extraction.",
-  "管理 arXiv 和其他数据源。": "Manage arXiv and other sources.",
-  "设置资格判定、排序和作者偏好。": "Set qualification, ranking, and author preferences.",
-  "配置 LLM、PDF 解析和第三方服务。": "Configure LLMs, PDF parsing, and third-party services.",
-  "配置任务通知。": "Configure task notifications.",
-  "配置解析、并发、重试、代理和持久化。": "Configure parsing, concurrency, retries, proxy, and persistence.",
-  "管理面板账户。": "Manage dashboard accounts.",
-  "配置备份和 WebDAV 同步。": "Configure backups and WebDAV sync.",
-  "导入、补全和扫描历史数据。": "Import, repair, and scan historical data.",
-  "查看任务、LLM 与数据源健康状态。": "View task, LLM, and data-source health.",
-  "查看 LLM Token 用量。": "View LLM token usage.",
-  "查看本地运行日志。": "View local run logs.",
-  "收藏所有通过论文": "Favorite All Qualifying Papers",
-  "正在扫描…": "Scanning…",
-  "发送测试通知": "Send Test Notification",
-  "正在发送…": "Sending…",
-  "测试通知已发送。": "Test notification sent.",
-  "历史维护任务已加入队列。": "History maintenance task queued.",
-  "历史维护任务已重新加入队列。": "History maintenance task queued again.",
-  "请先保存历史维护设置。": "Save history maintenance settings first.",
-  "导入后补全缺失数据并扫描遗漏。": "Repair missing data and scan omissions after import.",
-  "仅导入 HTML 中已有的论文。": "Import only papers already in HTML.",
-  "运行设置": "Run Settings",
-  "任务完成后显示最近导入结果。": "The latest import result appears when the task finishes.",
-  "运行中每 5 秒更新。": "Updates every 5 seconds while running.",
-  "代理范围": "Proxy Scope",
-  "支持 HTTP 和 SOCKS5 代理。": "Supports HTTP and SOCKS5 proxies.",
-  "期刊论文数据源": "Journal paper source",
-  "可选补充论文流": "Optional supplementary paper feed",
-  "TL;DR 增强": "TL;DR enrichment",
-  "评分和分析": "Scoring and analysis",
-  "通知推送": "Notification delivery",
-  "备份和恢复": "Backup and restore",
-  "登录管理面板": "Sign in to dashboard",
-  "正在读取账户设置…": "Loading account settings…",
-  "管理员用户名": "Administrator username",
-  "密码（至少 6 个字符）": "Password (at least 6 characters)",
-  "内网模式": "Private-network mode",
-  "登录验证已关闭，正在进入面板。": "Sign-in is disabled; opening the dashboard.",
-  "初始化管理员账户": "Set up administrator account",
-  "创建本地管理员账户，或在可信内网中跳过登录。": "Create a local administrator account, or skip sign-in on a trusted private network.",
-  "使用本机配置的管理员账户登录。": "Sign in with the local administrator account.",
-  "已配置；留空则保持不变": "Configured; leave blank to keep unchanged",
-  "请输入 API Key": "Enter an API key",
-  "请输入密码": "Enter a password",
-  "请输入 Webhook URL": "Enter a webhook URL",
-  "请输入 Token": "Enter a token",
-  "请输入签名密钥": "Enter the signing secret",
-  "请输入内容": "Enter a value",
-  "例如：实验进展综述": "e.g. Experimental Progress Review",
-  "例如 quantum error correction": "e.g. quantum error correction",
-  "例如 quantum sensing": "e.g. quantum sensing",
-  "例如 quantum communication": "e.g. quantum communication",
-  "例如 Alice Smith": "e.g. Alice Smith",
-  "标题、摘要、TL;DR 或关键词": "Title, abstract, TL;DR, or keyword",
-  "描述你的研究问题、方法与关注方向": "Describe your research question, methods, and focus areas",
-  "自定义 OpenAlex 期刊来源": "Custom OpenAlex journal sources",
-  "通过 ISSN 添加需要跟踪的期刊；保存后会与内置来源一起参与额外数据源任务。": "Add journals to track by ISSN. After saving, they join built-in sources in additional-source tasks.",
-  "来源代码": "Source code",
-  "展示名称": "Display name",
-  "完整名称": "Full name",
-  "添加来源": "Add source",
-  "暂无自定义额外来源。": "No custom additional sources.",
-  "按数据源分类整理报告": "Group reports by data source",
-  "内置来源": "Built-in sources",
-  "添加内置来源": "Add built-in source",
-  "尚未选择内置来源": "No built-in sources selected",
-  "arXiv 分类": "arXiv categories",
-  "Hugging Face 可用性滞后（天）": "Hugging Face availability lag (days)",
-  "回看宽限（天）": "Lookback grace (days)",
-  "请求间隔（秒）": "Request interval (seconds)",
-  "开启后可选择内置来源；启用 OpenAlex 后可在此添加 ISSN 期刊来源。": "Choose built-in sources when enabled. After enabling OpenAlex, add ISSN journal sources here.",
-  "pipeline：速度快｜vlm：更精准（消耗更多配额）。": "pipeline: faster | vlm: more accurate (uses more quota).",
-  "仅在 PDF 解析器选择 MinerU 时显示。": "Shown only when MinerU is selected as the PDF parser.",
-  "MinerU 提供高质量云端 PDF 解析，Token 每 3 个月过期。点击测试可查看额度余量和过期时间。": "MinerU provides high-quality cloud PDF parsing. Tokens expire every three months; test the connection to see the remaining quota and expiry time.",
-  "登录 mineru.net 获取 API Token。": "Sign in to mineru.net to obtain an API token.",
-  "点击测试可查看 Token 过期日期和剩余额度。": "Test the connection to view the token expiry date and remaining quota.",
-  "打开 MinerU API 控制面板 ↗": "Open MinerU API console ↗",
-  "不使用代理的地址": "Addresses excluded from proxy",
-  "添加主机名、IP 地址或内网网段。": "Add hostnames, IP addresses, or private-network ranges.",
-  "地址": "Address",
-  "添加地址": "Add address",
-  "暂无不使用代理的地址。": "No proxy exclusions added.",
-  "请填写至少一个地址。": "Enter at least one address.",
-  "同步设置": "Sync settings",
-  "同步范围": "Sync scope",
-  "每天在此时间执行同步。": "Run synchronization at this time each day.",
-  "启用后可展开连接凭据、同步设置和同步范围。": "Enable this to show connection credentials, synchronization settings, and synchronization scope.",
-  "账户列表": "Account List",
-  "账户操作": "Account Actions",
-  "当前账户": "Current account",
-  "角色": "Role",
-  "暂无账户": "No accounts",
-  "修改我的密码": "Change My Password",
-  "当前密码": "Current password",
-  "新密码": "New password",
-  "确认新密码": "Confirm new password",
-  "保存密码": "Save password",
-  "新增管理员": "Add Administrator",
-  "新增账户": "Add account",
-  "重置管理员密码": "Reset Administrator Password",
-  "账户": "Account",
-  "删除管理员": "Delete administrator",
-  "我已确认删除该管理员账户": "I confirm deletion of this administrator account",
-  "尚无其他管理员账户可重置或删除。": "No other administrator accounts are available to reset or delete.",
-  "普通管理员可以修改自己的密码；账户所有者可管理其他管理员。": "Administrators can change their own passwords; the account owner can manage other administrators.",
-  "SQLite 数据库尚未创建；运行一次每日研究或导入历史后即可查看。": "The SQLite database has not been created yet. Run daily research or import history to view it.",
-  "SQLite 数据库尚未创建；运行一次每日研究或导入历史后即可检索。": "The SQLite database has not been created yet. Run daily research or import history to search it.",
-  "尚未标记论文。可直接在每日研究报告的论文卡片中使用 👍 或 👎。": "No papers are marked yet. Use 👍 or 👎 on paper cards in a daily research report.",
-  "偏好项来自已保存的喜欢/不喜欢和历史记录；仅展示当前 SQLite 历史库中的结果。": "Preferences come from saved likes, dislikes, and history; only results in the current SQLite history are shown.",
-  "👍 收藏": "👍 Favorited",
-  "👎 不喜欢": "👎 Disliked",
-  "学习关键词": "Learned keywords",
-  "学习作者": "Learned authors",
-  "暂无学习关键词": "No learned keywords",
-  "暂无学习作者": "No learned authors",
-  "暂无收藏作者统计": "No favorite author statistics",
-  "来源变体": "Source variants",
-  "arXiv / 论文页面": "arXiv / paper page",
-  "论文页面": "Paper page",
-  "中文摘要：": "Chinese abstract:",
-  "作者：": "Authors:",
-  "关键词：": "Keywords:",
-  "合并关键词：": "Merged keywords:",
-  "尚未生成可查看的报告。": "No viewable report has been generated.",
-  "所选范围内没有 Token 使用记录。": "No token usage records in the selected range.",
-  "时间段": "Time range",
-  "24 小时内": "Past 24 hours",
-  "当天": "Today",
-  "3 天": "3 days",
-  "7 天": "7 days",
-  "14 天": "14 days",
-  "30 天": "30 days",
-  "自定义时间段": "Custom range",
-  "应用时间段": "Apply range",
-  "涉及运行": "Runs",
-  "普通输入": "Non-cached input",
-  "缓存输入": "Cached input",
-  "普通输入 Token": "Non-cached input tokens",
-  "缓存输入 Token": "Cached input tokens",
-  "总 Token": "Total tokens",
-  "Token 使用趋势": "Token usage trend",
-  "所选时间段内暂无用量数据。完成任一涉及 LLM 的任务后，这里会出现统计。": "No usage data in the selected range. Statistics appear after a task that uses an LLM completes.",
-  "所选时间段内没有可绘制的 Token 使用趋势。": "No token-usage trend is available for the selected range.",
-  "暂无历史 Token 使用记录。": "No historical token usage records.",
-  "所选时间段内暂无模型使用记录。": "No model usage records in the selected range.",
-  "正在读取 Token 使用记录…": "Loading token usage records…",
-  "正在读取运行诊断…": "Loading run diagnostics…",
-  "正在读取账户列表…": "Loading account list…",
-  "正在读取每日研究状态…": "Loading daily research status…",
-  "正在读取过去日报队列…": "Loading past daily report queue…",
-  "正在读取趋势任务状态…": "Loading trend task status…",
-  "正在读取报告目录…": "Loading report directory…",
-  "正在加载报告预览…": "Loading report preview…",
-  "正在读取收藏数据…": "Loading favorite data…",
-  "正在检索 SQLite 历史库…": "Searching SQLite history…",
-  "正在读取已提取关键词…": "Loading extracted keywords…",
-  "正在读取偏好词库…": "Loading preference data…",
-  "正在测试…": "Testing…",
-  "连接正常": "Connection successful",
-  "连接失败": "Connection failed",
-  "正在读取备份列表…": "Loading backup list…",
-  "正在读取历史维护状态…": "Loading history-maintenance status…",
-  "正在读取日志列表…": "Loading log list…",
-  "正在读取日志内容…": "Loading log content…",
-  "选择一个日志文件后可在这里查看内容。": "Select a log file to view its contents here.",
-  "尚无旧历史导入记录。": "No legacy-history import records yet.",
-  "已有任务运行或正在等待工作进程接手；完成后可再次启动。": "A task is running or waiting for worker hand-off. Start another after it finishes.",
-  "停止当前任务": "Stop current task",
-  "关闭后不会展示或使用此前提取的关键词；缓存会保留，重新开启后可继续复用。": "Previously extracted keywords are hidden and unused when disabled. The cache is kept and can be reused after re-enabling.",
-  "移除来源": "Remove source",
-  "地址已存在。": "Address already exists.",
-  "主导航": "Primary navigation",
-  "页面导航": "Page navigation",
-  "保存所有更改 · 有未保存修改": "Save All Changes · Unsaved",
-  "配置有未保存修改": "Configuration has unsaved changes",
-  ".env 与 config.json 已加载": ".env and config.json loaded",
-  "请求未完成。": "Request did not complete.",
-  "暂无数据": "No data",
-  "已等待超过正常接手时间": "Waiting beyond the normal hand-off time",
-  "⚠️ 工作进程未接手请求": "⚠️ Worker has not claimed the request",
-  "清除过期请求": "Clear stale requests",
-  "（已截断）": " (truncated)",
-  "正在读取状态": "Loading status",
-  "上次任务未完成": "The previous task did not finish",
-  "请填写有效的开始和结束日期。": "Enter a valid start and end date.",
-  "过去日报已加入队列。": "Past daily reports queued.",
-  "（默认内置）": " (built-in default)",
-  "（内置）": " (built-in)",
-  "添加分类": "Add category",
-  "不限制 arXiv 分类": "No arXiv category limit",
-  "关键词中的引号或转义符不完整。": "A quote or escape sequence in the keywords is incomplete.",
-  "模板已保存。": "Template saved.",
-  "提示词模板已保存。": "Prompt template saved.",
-  "提示词模板已删除。": "Prompt template deleted.",
-  "请填写至少一个研究关键词。": "Enter at least one research keyword.",
-  "请填写有效的日期范围。": "Enter a valid date range.",
-  "趋势任务已加入队列。": "Trend task queued.",
-  "读取报告失败。": "Failed to read report.",
-  "论文偏好已保存。": "Paper preference saved.",
-  "未完成": "Incomplete",
-  "已全部选择": "All selected",
-  "尚未选择分类": "No categories selected",
-  "来源代码无效；只能使用小写字母、数字和下划线。": "Source code must use lowercase letters, numbers, and underscores only.",
-  "来源代码已经存在。": "Source code already exists.",
-  "ISSN 至少需要填写一项。": "Enter at least one ISSN.",
-  "合计 Token": "Total Tokens",
-  "📌 系统日志": "📌 System Logs",
-  "📀 运行日志": "📀 Run Logs",
-  "📄 其他日志": "📄 Other Logs",
-  "仅显示最后 300 行": "Last 300 lines only",
-  "密码已修改，请使用新密码重新登录。": "Password changed. Sign in again with the new password.",
-  "管理员账户已创建。": "Administrator account created.",
-  "管理员密码已重置。": "Administrator password reset.",
-  "管理员已删除。": "Administrator deleted.",
-  "配置已保存。": "Configuration saved.",
-  "任务已加入队列。": "Task queued.",
-  "确认停止当前任务？已完成的阶段会保留，未完成论文将留队等待重试。": "Stop the current task? Completed stages are kept and unfinished papers remain queued for retry.",
-  "已发送停止请求。": "Stop request sent.",
-  "确认清除所有本地过期任务请求？未被工作进程接手的任务需要重新提交。": "Clear all stale local task requests? Requests not claimed by the worker must be submitted again.",
-  "确认跳过登录？仅建议在可信内网使用。": "Skip sign-in? Use this only on a trusted private network.",
-  "配置已重新加载。": "Configuration reloaded.",
-  "确认请求重启研究容器？正在运行的任务会由容器重启策略处理。": "Request a research-container restart? Running tasks are handled by the container restart policy.",
-  "ISSN（逗号分隔）": "ISSN (comma-separated)",
-  "LLM 评分的并行处理，注意 API 速率限制。": "Run LLM scoring in parallel; observe API rate limits.",
-  "LLM 请求池": "LLM Request Pool",
-  "MinerU PDF 解析 API": "MinerU PDF Parsing API",
-  "PDF 解析器": "PDF Parser",
-  "← 上一份报告": "← Previous Report",
-  "仅导入已有 HTML 论文": "Import existing HTML papers only",
-  "保存所有更改": "Save All Changes",
-  "保存论文级评分与分析进度，用于断点续跑和失败恢复。": "Persist per-paper scoring and analysis progress for resumable runs and failure recovery.",
-  "免费 API Key 可将每日 API 额度提高到匿名使用的 10 倍，并可查看用量。": "A free API key raises the daily quota to ten times anonymous access and enables usage visibility.",
-  "全局限制 LLM 请求速率，避免并发任务触发 API 限流。": "Limit LLM request rates globally to avoid API throttling from concurrent tasks.",
-  "全部": "All",
-  "关键词趋势追踪": "Keyword Trend Tracking",
-  "关闭": "Off",
-  "关闭后不会请求 Semantic Scholar，也不会把其 TL;DR 用于后续处理。": "When disabled, Semantic Scholar is not requested and its TL;DR is not used in later processing.",
-  "分析": "Analysis",
-  "分类：": "Categories:",
-  "功能开关": "Feature Toggles",
-  "历史数据补全": "Historical Data Repair",
-  "历史遗漏扫描": "Historical Omission Scan",
-  "同时运行：": "Also running:",
-  "启用 OpenAlex 来源": "Enable OpenAlex Source",
-  "启用 Semantic Scholar TL;DR 增强": "Enable Semantic Scholar TL;DR Enrichment",
-  "将 TL;DR 翻译为中文": "Translate TL;DRs into Chinese",
-  "关闭后报告显示来源原文，不请求 LLM 翻译。": "When off, reports show the source text without requesting an LLM translation.",
-  "因互斥跳过": "Skipped due to mutual exclusion",
-  "备份文件": "Backup Files",
-  "多": "High",
-  "天": "days",
-  "失败": "Failed",
-  "完成时间：": "Completed:",
-  "完整导入流程": "Full import workflow",
-  "定时同步时间": "Scheduled sync time",
-  "密码": "Password",
-  "少": "Low",
-  "尚未配置主要关键词。此次运行会先从参考文献 PDF 提取可用关键词；提取到的关键词将临时作为核心集合。若没有可用 PDF 或提取结果为空，运行会给出明确提示。": "No primary keywords are configured. This run first extracts usable keywords from reference PDFs and temporarily uses them as the core set. If no usable PDF or result is available, the run reports it clearly.",
-  "尚未配置主要关键词，且参考文献关键词提取未启用。运行无法开始；请添加主要关键词，或启用参考文献关键词提取并提供参考 PDF。": "No primary keywords are configured and reference-keyword extraction is disabled. The run cannot start; add primary keywords, or enable extraction and provide reference PDFs.",
-  "已中断": "Interrupted",
-  "已完成": "Completed",
-  "已拒绝": "Rejected",
-  "并发设置": "Concurrency Settings",
-  "开启来源后才会调用对应服务；关闭时会隐藏其配置，已保存的密钥不会被清除。": "A service is called only when its source is enabled. Disabling it hides its settings without clearing saved keys.",
-  "开始于": "Started",
-  "等待工作进程接手": "Waiting for worker hand-off",
-  "当前没有过去日报任务。": "There are no past daily report tasks.",
-  "待补全：": "Missing data:",
-  "成功": "Succeeded",
-  "打开 OpenAlex API 控制台 ↗": "Open OpenAlex API console ↗",
-  "打开 Semantic Scholar API 申请页 ↗": "Open Semantic Scholar API application ↗",
-  "报告卡": "Report cards",
-  "报告路径：": "Report path:",
-  "收藏作者 Top": "Top favorite authors",
-  "日志尾部 15 行": "Last 15 log lines",
-  "旧历史导入": "Legacy history import",
-  "显示所选时间范围内的每日研究与过去日报；旧历史维护任务请在“系统 → 历史维护”查看。": "Shows daily research and past daily reports in the selected range. View legacy history-maintenance tasks under System → History Maintenance.",
-  "暂无报告": "No reports",
-  "最近一次导入结果": "Latest import result",
-  "服务商预设": "Provider preset",
-  "未完成任务": "Unfinished tasks",
-  "未知": "Unknown",
-  "未知原因": "Unknown reason",
-  "来源分布：": "Source breakdown:",
-  "正在接手": "Being claimed",
-  "每日研究持久化": "Daily Research Persistence",
-  "没有匹配的论文。": "No matching papers.",
-  "测试 OpenAlex 连接": "Test OpenAlex Connection",
-  "测试 Semantic Scholar 连接": "Test Semantic Scholar Connection",
-  "深度分析": "Deep Analysis",
-  "用于可选 TL;DR 增强。匿名额度由所有用户共享；API Key 初始限额为每秒 1 次，应用会自动按此节奏请求。": "Used for optional TL;DR enrichment. Anonymous quota is shared; API keys start at one request per second, which the app observes automatically.",
-  "用户名": "Username",
-  "研究背景": "Research context",
-  "确认密码": "Confirm password",
-  "第三方 API 密钥": "Third-party API keys",
-  "网络代理设置": "Network Proxy Settings",
-  "翻译": "Translation",
-  "补充报告": "Supplementary reports",
-  "运行中": "Running",
-  "运行锁：": "Run locks:",
-  "近 3 天": "Last 3 days",
-  "近 7 天": "Last 7 days",
-  "近 14 天": "Last 14 days",
-  "近 30 天": "Last 30 days",
-  "近一年 Token 使用热力图": "Token usage heatmap for the past year",
-  "近一年": "Past year",
-  "Token 使用量柱状图": "Token usage bar chart",
-  "连接与目录权限正常。": "Connection and directory access are available.",
-  "连接或目录权限验证失败。": "Connection or directory access validation failed.",
-  "选择解析研究论文 PDF 的方式。": "Choose how research-paper PDFs are parsed.",
-  "选择论文如何获得资格，以及通过后如何排序。新配置建议使用核心相关性 V2。": "Choose how papers qualify and how qualifying papers are ranked. Core Relevance V2 is recommended for new configurations.",
-  "重置密码": "Reset password",
-  "重试": "Retry",
-  "重试与日志": "Retries and Logs",
-  "问题：": "Issue:",
-  "额外数据源": "Additional Data Sources",
-  "（空）": "(empty)",
-  "🎯 代理范围": "🎯 Proxy Scope",
-  "📂 同步范围": "📂 Sync Scope",
-});
-
-// These messages are emitted by the API after the initial page render, most
-// often while a task is changing state or an operator is validating a form.
-// Keep them separate from authored view copy so the dynamic backend contract
-// is easy to audit without turning safe server errors into mixed-language UI.
-const DYNAMIC_EN_TRANSLATIONS = Object.freeze({
-  // Task states and worker progress.
-  "准备运行": "Preparing run",
-  "扫描数据源": "Scanning sources",
-  "评分筛选": "Scoring and filtering",
-  "生成报告": "Generating report",
-  "导入旧历史": "Importing legacy history",
-  "读取历史记录": "Reading historical records",
-  "整理关键词": "Preparing keywords",
-  "读取历史报告": "Reading historical reports",
-  "写入 SQLite": "Writing to SQLite",
-  "整理补充任务": "Preparing supplementary tasks",
-  "扫描遗漏论文": "Scanning omitted papers",
-  "生成补充报告": "Generating supplementary report",
-  "生成周补充报告": "Generating weekly supplementary report",
-  "正在运行": "Running",
-  "处理中": "Processing",
-  "等待工作进程的请求已过期": "The request waiting for the worker has expired",
-  "请检查研究容器或清除本地过期请求": "Check the research container or clear stale local requests",
-  "正在运行，等待进度写入": "Running; waiting for a progress update",
-  "请查看问题摘要后重试": "Review the issue summary, then retry",
-  "工作进程正在接手任务": "The worker is claiming the task",
-  "等待后端空闲": "Waiting for the worker to become idle",
-  "等待系统空闲后继续运行": "Waiting until the system is idle",
-  "等待 ": "Waiting for ",
-  " 时段及后端空闲": " window and for the worker to become idle",
-  "未知任务": "Unknown task",
-  "系统日志": "System Logs",
-  "其他日志": "Other Logs",
-
-  // Configuration and request validation.
-  "配置层级过深。": "Configuration nesting is too deep.",
-  "配置字段长度无效。": "A configuration field has an invalid length.",
-  "配置列表过长。": "The configuration list is too long.",
-  "配置对象过大。": "The configuration object is too large.",
-  "配置字段名无效。": "A configuration field name is invalid.",
-  "配置包含不支持的数据类型。": "Configuration contains an unsupported data type.",
-  "配置更新必须是对象。": "The configuration update must be an object.",
-  "环境变量更新必须是对象。": "The environment update must be an object.",
-  "包含不支持的配置字段：": "Unsupported configuration fields: ",
-  "包含不支持的环境变量字段。": "The environment update contains unsupported fields.",
-  "环境变量值必须是文本、数字或开关。": "Environment values must be text, numbers, or switches.",
-  "环境变量值长度无效。": "An environment value has an invalid length.",
-  "只能清除受管理的密钥字段。": "Only managed secret fields can be cleared.",
-  "保存环境变量失败：": "Failed to save environment variables: ",
-  "无法写入重启请求：": "Failed to write the restart request: ",
-  "请求内容过大。": "The request body is too large.",
-  "请求长度无效。": "The request length is invalid.",
-  "请求必须是 JSON 对象。": "The request must be a JSON object.",
-  "请求未完成，请查看系统日志。": "The request did not complete; see the system logs.",
-  "无法读取 WebUI 页面。": "Failed to read the WebUI page.",
-  "未知状态页面。": "Unknown status page.",
-
-  // Queue, task, search, and template errors.
-  "Docker 部署请保留请求并检查或重启研究容器。": "On Docker, keep the request and check or restart the research container.",
-  "当前没有可清除的过期请求。": "There are no stale requests to clear.",
-  "无法读取任务队列：": "Failed to read the task queue: ",
-  "清除过期请求失败：": "Failed to clear stale requests: ",
-  "不支持的任务类型。": "Unsupported task type.",
-  "不支持该任务的停止操作。": "This task does not support stopping.",
-  "没有可停止的 WebUI 任务。": "There is no WebUI task that can be stopped.",
-  "未找到可重试的历史维护任务。": "No retryable history-maintenance task was found.",
-  "该历史维护任务当前不能重试。": "This history-maintenance task cannot be retried now.",
-  "最低分数必须是数字。": "Minimum score must be a number.",
-  "检索失败：": "Search failed: ",
-  "读取收藏数据失败：": "Failed to read favorite data: ",
-  "SQLite 数据库尚未创建。": "The SQLite database has not been created yet.",
-  "SQLite 数据库尚不可用。": "The SQLite database is not available yet.",
-  "收藏通过论文失败：": "Failed to favorite qualifying papers: ",
-  "论文来源和标识不能为空。": "Paper source and identifier are required.",
-  "保存趋势提示词模板失败：": "Failed to save the trend prompt template: ",
-  "模板名称不能为空。": "Template name is required.",
-  "模板名称长度或格式无效。": "Template name length or format is invalid.",
-  "模板内容不能为空。": "Template content is required.",
-  "模板内容长度或格式无效。": "Template content length or format is invalid.",
-  "最多保存 50 个趋势提示词模板。": "At most 50 trend prompt templates can be saved.",
-  "该内置模板尚未修改，无需恢复。": "This built-in template has not been changed, so it does not need restoring.",
-  "未找到该趋势提示词模板。": "Trend prompt template not found.",
-
-  // Diagnostics, reports, backup, and integration errors.
-  "诊断时间范围无效。": "The diagnostics time range is invalid.",
-  "读取运行诊断失败：": "Failed to read run diagnostics: ",
-  "用量统计时间范围无效。": "The usage-statistics time range is invalid.",
-  "自定义时间段需要有效的开始和结束日期。": "Custom range requires valid start and end dates.",
-  "自定义时间段的结束日期不能早于开始日期。": "The custom-range end date cannot be earlier than the start date.",
-  "读取用量统计失败：": "Failed to read usage statistics: ",
-  "读取历史报告失败：": "Failed to read historical reports: ",
-  "有运行中的任务正在使用数据库，请等待任务完成后再导入历史报告用量。": "A running task is using the database. Wait for it to finish before importing historical report usage.",
-  "报告标识无效。": "Report identifier is invalid.",
-  "报告路径无效。": "Report path is invalid.",
-  "报告文件不存在。": "Report file does not exist.",
-  "读取本地备份失败：": "Failed to read local backups: ",
-  "请先启用 WebDAV 同步。": "Enable WebDAV synchronization first.",
-  "WebDAV URL 或用户名尚未配置完整。": "WebDAV URL or username is not configured completely.",
-  "创建 WebDAV 客户端失败：": "Failed to create the WebDAV client: ",
-  "WebDAV 配置覆盖必须是对象。": "The WebDAV configuration override must be an object.",
-  "WebDAV 凭据覆盖必须是对象。": "The WebDAV credential override must be an object.",
-  "包含不支持的 WebDAV 配置字段。": "The WebDAV configuration contains unsupported fields.",
-  "WebDAV 配置值无效。": "A WebDAV configuration value is invalid.",
-  "包含不支持的 WebDAV 凭据字段。": "The WebDAV credentials contain unsupported fields.",
-  "WebDAV 凭据值无效。": "A WebDAV credential value is invalid.",
-  "WebDAV 凭据长度无效。": "A WebDAV credential has an invalid length.",
-  "创建本地备份失败：": "Failed to create the local backup: ",
-  "导出备份失败：": "Failed to export the backup: ",
-  "备份文件为空或超过 1 GB 限制。": "The backup file is empty or exceeds the 1 GB limit.",
-  "仅支持 zip、gz 或 db 备份文件。": "Only zip, gz, or db backup files are supported.",
-  "有运行中的任务正在使用数据库，请等待任务完成后再恢复备份。": "A running task is using the database; wait for it to finish before restoring a backup.",
-  "导入备份失败：": "Failed to import the backup: ",
-  "未找到可导出的配置文件。": "No configuration file is available to export.",
-  "WebDAV ": "WebDAV ",
-  " 失败：": " failed: ",
-  "不支持的 WebDAV 操作。": "Unsupported WebDAV operation.",
-  "不支持的连接测试。": "Unsupported connection test.",
-  "连接测试参数无效：": "Connection-test parameters are invalid: ",
-  "不支持的通知渠道。": "Unsupported notification channel.",
-  "测试通知参数必须是对象。": "Test-notification parameters must be an object.",
-  "测试通知参数格式无效。": "Test-notification parameter format is invalid.",
-  "测试通知参数长度无效。": "A test-notification parameter has an invalid length.",
-  "测试通知未发送：": "Test notification was not sent: ",
-  "有运行中的任务正在使用数据库，请等待任务完成后再迁移补充报告。": "An active task is using the database. Wait for it to finish before migrating supplement reports.",
-  "补充报告迁移目标重复，请先检查旧报告文件。": "Supplement report migration has duplicate destinations. Check the legacy report files first.",
-  "补充报告迁移目标已存在，未移动任何文件。": "A supplement report migration destination already exists. No files were moved.",
-  "补充报告迁移失败，已回滚文件。": "Supplement report migration failed and its files were rolled back.",
-  "补充报告迁移失败，部分文件未能自动回滚，请查看系统日志。": "Supplement report migration failed and some files could not be rolled back automatically. Check the system log.",
-  "补充报告路径不在报告目录内。": "The supplement report path is outside the reports directory.",
-  "补充报告不在旧日报目录中。": "The supplement report is not in the legacy daily-report directory.",
-  "补充报告格式无效。": "The supplement report format is invalid.",
-  "请检查渠道配置和网络。": "Check the channel configuration and network.",
-  "日志标识无效。": "Log identifier is invalid.",
-  "日志路径无效。": "Log path is invalid.",
-  "日志文件不存在。": "Log file does not exist.",
-  "读取日志失败：": "Failed to read the log: ",
-
-  // Authentication and account management errors.
-  "管理员账户尚未初始化。": "The administrator account has not been initialized.",
-  "管理员账户已经初始化。": "The administrator account is already initialized.",
-  "管理员": "Administrator",
-  "请先登录。": "Sign in first.",
-  "只有账户所有者可以管理账户。": "Only the account owner can manage accounts.",
-  "请先初始化管理员账户。": "Initialize an administrator account first.",
-  "该用户名已经存在。": "This username already exists.",
-  "账户数量已达到上限。": "The account limit has been reached.",
-  "请先确认删除该管理员账户。": "Confirm deletion of this administrator account first.",
-  "不能删除所有者账户。": "The owner account cannot be deleted.",
-  "只能重置其他管理员的密码。": "Only other administrators' passwords can be reset.",
-  "登录尝试过于频繁，请在 ": "Too many sign-in attempts. Try again in ",
-  " 秒后重试。": " seconds.",
-  "用户名须为 3–64 位字母、数字、`.`、`_` 或 `-`，且以字母或数字开头。": "Username must be 3–64 letters, numbers, `.`, `_`, or `-`, and start with a letter or number.",
-  "账户列表必须包含一个所有者账户。": "The account list must include an owner account.",
-  "账户列表无效。": "The account list is invalid.",
-});
 
 const FALLBACK_ARXIV_CATEGORIES = [
   "quant-ph", "hep-th", "hep-ex", "hep-lat", "gr-qc", "astro-ph", "cond-mat", "physics", "math-ph", "cs.AI", "cs.LG", "stat.ML",
 ];
 const BUILTIN_SOURCES = [
-  ["prl", "PRL"], ["pra", "PRA"], ["prb", "PRB"], ["prc", "PRC"], ["prd", "PRD"], ["pre", "PRE"], ["prx", "PRX"], ["prxq", "PRX Quantum"], ["rmp", "RMP"],
-  ["nature", "Nature"], ["nature_physics", "Nature Physics"], ["nature_communications", "Nature Communications"], ["science", "Science"], ["science_advances", "Science Advances"], ["npj_quantum_information", "npj Quantum Information"], ["quantum", "Quantum"], ["new_journal_of_physics", "New Journal of Physics"], ["huggingface_papers", "Hugging Face Papers"],
+  ["prl", "PRL"], ["pra", "PRA"], ["prb", "PRB"], ["prc", "PRC"], ["prd", "PRD"], ["pre", "PRE"], ["prx", "PRX"], ["prxq", "PRX Quantum"], ["rmp", "RMP"], ["jcap", "JCAP"],
+  ["nature", "Nature"], ["nature_physics", "Nature Physics"], ["nature_communications", "Nature Communications"], ["nature_astronomy", "Nature Astronomy"], ["science", "Science"], ["science_advances", "Science Advances"], ["science_bulletin", "Science Bulletin"], ["npj_quantum_information", "npj Quantum Information"], ["quantum", "Quantum"], ["new_journal_of_physics", "New Journal of Physics"], ["huggingface_papers", "Hugging Face Papers"],
 ];
 
-// 外观取值为 色系（绿 / 浅蓝）× 明暗（浅色 / 深色）四种组合；
-// 历史版本只存过 "dark"，其它未知取值一律回落到默认绿色浅色主题。
-const THEME_SEQUENCE = ["light", "dark", "blue", "blue-dark"];
-const storedTheme = window.localStorage.getItem("adr-modern-theme");
+const THEME_PALETTES = [
+  { light: "light", dark: "dark", label: ["绿色主题", "Green theme"] },
+  { light: "blue", dark: "blue-dark", label: ["浅蓝主题", "Blue theme"] },
+  { light: "yellow", dark: "yellow-dark", label: ["淡黄色主题", "Pale yellow theme"] },
+];
+const THEME_VALUES = THEME_PALETTES.flatMap(({ light, dark }) => [light, dark]);
+function readStoredValue(key) {
+  try { return window.localStorage.getItem(key); }
+  catch { return null; }
+}
+function writeStoredValue(key, value) {
+  try { window.localStorage.setItem(key, value); }
+  catch { /* Preferences remain usable when site storage is disabled. */ }
+}
+const storedTheme = readStoredValue("adr-modern-theme");
+const storedLanguage = readStoredValue("adr-modern-language") === "en" ? "en" : "zh";
+
+const frontendAssetQuery = new URL(document.currentScript.src).search;
 
 const state = {
   auth: null,
+  sessionGeneration: 0,
   settings: null,
   versionStatus: null,
   versionCheckedAt: 0,
   versionRequest: null,
   versionGeneration: 0,
-  draft: { config: {}, env: {}, clearEnv: new Set() },
+  draft: configurationDraft(),
+  draftAuthority: null,
+  configurationOperation: null,
   group: "run",
   page: "daily_research",
   tables: {},
@@ -872,12 +110,20 @@ const state = {
   localRequestVersions: new Map(),
   timers: new Map(),
   pageData: {},
+  reportViewerId: "",
   renderToken: 0,
   pageRequestController: null,
-  language: window.localStorage.getItem("adr-modern-language") === "en" ? "en" : "zh",
-  theme: THEME_SEQUENCE.includes(storedTheme) ? storedTheme : "light",
+  language: storedLanguage,
+  theme: THEME_VALUES.includes(storedTheme) ? storedTheme : "light",
+  glass: readStoredValue("adr-modern-glass") === "off" ? "off" : "on",
   configurationDirty: false,
+  configurationRevision: 0,
+  configurationBaseRevision: undefined,
+  dirtyCardIds: new Set(),
+  dirtyCardRevisions: new Map(),
   translationIndex: new Map(),
+  modernTranslations: {},
+  dynamicTranslations: {},
   translationFragments: [],
   localizedTextCache: new Map(),
   translationsLoaded: false,
@@ -885,7 +131,7 @@ const state = {
   // Chinese is the authored UI language. Until English has been selected,
   // walking every newly-rendered DOM node merely returns the source text and
   // makes large local refreshes feel needlessly sluggish.
-  hasUsedEnglish: window.localStorage.getItem("adr-modern-language") === "en",
+  hasUsedEnglish: storedLanguage === "en",
   originalText: new WeakMap(),
   originalAttributes: new WeakMap(),
 };
@@ -898,8 +144,8 @@ function rebuildTranslationLookup() {
   // the modern-only entries.  Keeping the fragments sorted once avoids an
   // O(catalogue) scan for every text node during a status refresh.
   const pairs = new Map([
-    ...Object.entries(MODERN_EN_TRANSLATIONS),
-    ...Object.entries(DYNAMIC_EN_TRANSLATIONS),
+    ...Object.entries(state.modernTranslations),
+    ...Object.entries(state.dynamicTranslations),
   ]);
   state.translationIndex.forEach((english, chinese) => pairs.set(chinese, english));
   state.translationFragments = Array.from(pairs.entries())
@@ -914,7 +160,7 @@ function translateEmbeddedText(text, translate) {
   // reach this function on every English refresh, so rule them out first.
   if (!/[\u4e00-\u9fff]/.test(text)) return "";
   if (!state.translationFragments.length) rebuildTranslationLookup();
-  let result = text;
+  let result = text.replace(/获取模型失败（HTTP (\d{3})），请稍后重试。/g, "Could not fetch models (HTTP $1). Try again later.");
   for (const [chinese, english] of state.translationFragments) {
     if (result.includes(chinese)) result = result.replaceAll(chinese, english);
   }
@@ -933,9 +179,41 @@ function translateEmbeddedText(text, translate) {
   return result === text ? "" : result;
 }
 
+const EMOJI_PATTERN = /\p{Extended_Pictographic}|\uFE0F/u;
+const EMOJI_GLOBAL_PATTERN = /\p{Extended_Pictographic}|\uFE0F/gu;
+const stripEmojis = (value) => String(value ?? "").replace(EMOJI_GLOBAL_PATTERN, "");
+
+function stripEmojiFromRoot(root = document) {
+  const rootNode = root === document ? document.documentElement : root;
+  if (!rootNode) return;
+  if (rootNode !== document.documentElement && !EMOJI_PATTERN.test(rootNode.textContent || "")) return;
+  const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!EMOJI_PATTERN.test(node.nodeValue || "") || node.parentElement?.closest('script, style, textarea, [translate="no"]')) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  nodes.forEach((node) => { node.nodeValue = stripEmojis(node.nodeValue); });
+  const elements = [];
+  if (rootNode instanceof Element && rootNode.matches("[placeholder], [title], [aria-label]")) elements.push(rootNode);
+  elements.push(...$$('[placeholder], [title], [aria-label]', rootNode));
+  elements.forEach((element) => {
+    if (element.closest('[translate="no"]')) return;
+    ["placeholder", "title", "aria-label"].forEach((attribute) => {
+      if (!element.hasAttribute(attribute)) return;
+      const value = element.getAttribute(attribute) || "";
+      if (EMOJI_PATTERN.test(value)) element.setAttribute(attribute, stripEmojis(value));
+    });
+  });
+}
+
 function localizedString(value) {
   const source = String(value ?? "");
-  if (state.language !== "en") return source;
+  if (state.language !== "en") return stripEmojis(source);
   const cached = state.localizedTextCache.get(source);
   if (cached !== undefined) return cached;
   const leading = source.match(/^\s*/)?.[0] || "";
@@ -943,8 +221,8 @@ function localizedString(value) {
   const core = source.slice(leading.length, source.length - trailing.length);
   const translate = (text) => (
     state.translationIndex.get(text)
-    || MODERN_EN_TRANSLATIONS[text]
-    || DYNAMIC_EN_TRANSLATIONS[text]
+    || state.modernTranslations[text]
+    || state.dynamicTranslations[text]
     || ""
   );
   let translated = translate(core);
@@ -966,8 +244,9 @@ function localizedString(value) {
   // wholesale is cheap: the cache only saves the fragment scan for wording
   // that actually recurs.
   if (state.localizedTextCache.size >= 2000) state.localizedTextCache.clear();
-  state.localizedTextCache.set(source, result);
-  return result;
+  const localizedResult = stripEmojis(result);
+  state.localizedTextCache.set(source, localizedResult);
+  return localizedResult;
 }
 
 function localizedError(error, fallback = "请求未完成。") {
@@ -983,7 +262,7 @@ function localizeRoot(root = document) {
   const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       const parent = node.parentElement;
-      if (!parent || !node.nodeValue?.trim() || parent.closest("script, style, pre, code, textarea")) {
+      if (!parent || !node.nodeValue?.trim() || parent.closest('script, style, pre, code, textarea, [translate="no"]')) {
         return NodeFilter.FILTER_REJECT;
       }
       return NodeFilter.FILTER_ACCEPT;
@@ -993,12 +272,14 @@ function localizeRoot(root = document) {
   while (walker.nextNode()) nodes.push(walker.currentNode);
   nodes.forEach((node) => {
     if (!state.originalText.has(node)) state.originalText.set(node, node.nodeValue || "");
-    node.nodeValue = localizedString(state.originalText.get(node));
+    const translated = localizedString(state.originalText.get(node));
+    if (node.nodeValue !== translated) node.nodeValue = translated;
   });
   const elements = [];
   if (rootNode instanceof Element && rootNode.matches("[placeholder], [title], [aria-label]")) elements.push(rootNode);
   elements.push(...$$('[placeholder], [title], [aria-label]', rootNode));
   elements.forEach((element) => {
+    if (element.closest('[translate="no"]')) return;
     let originals = state.originalAttributes.get(element);
     if (!originals) {
       originals = new Map();
@@ -1007,75 +288,106 @@ function localizeRoot(root = document) {
     ["placeholder", "title", "aria-label"].forEach((attribute) => {
       if (!element.hasAttribute(attribute)) return;
       if (!originals.has(attribute)) originals.set(attribute, element.getAttribute(attribute) || "");
-      element.setAttribute(attribute, localizedString(originals.get(attribute)));
+      const translated = localizedString(originals.get(attribute));
+      if (element.getAttribute(attribute) !== translated) element.setAttribute(attribute, translated);
     });
   });
-  document.documentElement.lang = state.language === "en" ? "en" : "zh-CN";
+  const language = state.language === "en" ? "en" : "zh-CN";
+  if (document.documentElement.lang !== language) document.documentElement.lang = language;
+}
+
+function setSidebarToolLabel(selector, label) {
+  const button = $(selector);
+  if (!button) return;
+  if (button.title !== label) button.title = label;
+  if (button.getAttribute("aria-label") !== label) button.setAttribute("aria-label", label);
+  const text = button.querySelector(".sidebar-tool-label");
+  if (text && text.textContent !== label) text.textContent = label;
 }
 
 function renderLanguageButton() {
-  const button = $("#language-button");
-  if (button) button.textContent = state.language === "en" ? "中文" : "English";
+  setSidebarToolLabel("#language-button", state.language === "en" ? "中文" : "English");
 }
 
 const THEME_META = {
-  light: { color: "#f3f6ee" },
+  light: { color: "#f4f7f2" },
   dark: { color: "#12150f" },
   blue: { color: "#eef3f8" },
-  "blue-dark": { color: "#0d141c" },
+  "blue-dark": { color: "#101820" },
+  yellow: { color: "#f5efd9" },
+  "yellow-dark": { color: "#191711" },
 };
-const isBlueTheme = (theme) => theme === "blue" || theme === "blue-dark";
-const isDarkTheme = (theme) => theme === "dark" || theme === "blue-dark";
+const isDarkTheme = (theme) => theme.endsWith("dark");
 
-function applyTheme() {
-  const theme = THEME_SEQUENCE.includes(state.theme) ? state.theme : "light";
+function themePaletteIndex(theme) {
+  return THEME_PALETTES.findIndex(({ light, dark }) => theme === light || theme === dark);
+}
+
+function nextThemePalette(theme) {
+  return THEME_PALETTES[(themePaletteIndex(theme) + 1) % THEME_PALETTES.length];
+}
+
+function syncReportAppearance(frame) {
+  const { theme, glass } = state;
+  frame.contentWindow?.postMessage({ type: "adr-report-theme", theme, glass }, "*");
+}
+
+function applyAppearance() {
+  const { theme, glass } = state;
   document.documentElement.dataset.theme = theme;
+  document.documentElement.dataset.glass = glass;
   document.documentElement.style.colorScheme = isDarkTheme(theme) ? "dark" : "light";
   $("meta[name='theme-color']")?.setAttribute("content", THEME_META[theme].color);
-  // 两个按钮分别展示点击后切换到的另一种明暗 / 色系。
-  const themeButton = $("#theme-button");
-  if (themeButton) themeButton.textContent = isDarkTheme(theme) ? localeText("浅色模式", "Light mode") : localeText("深色模式", "Dark mode");
-  const paletteButton = $("#palette-button");
-  if (paletteButton) paletteButton.textContent = isBlueTheme(theme) ? localeText("绿色主题", "Green theme") : localeText("浅蓝主题", "Blue theme");
+  // 两个按钮分别展示点击后切换到的明暗和色系。
+  setSidebarToolLabel("#theme-button", isDarkTheme(theme) ? localeText("浅色模式", "Light mode") : localeText("深色模式", "Dark mode"));
+  setSidebarToolLabel("#palette-button", localeText(...nextThemePalette(theme).label));
+  setSidebarToolLabel("#glass-button", localeText("液态玻璃", "Liquid glass"));
+  $("#glass-button").setAttribute("aria-pressed", String(glass === "on"));
+  $$(".report-frame").forEach(syncReportAppearance);
 }
 
 function toggleTheme() {
-  // 只切换明暗，保留当前色系。
-  const blue = isBlueTheme(state.theme);
-  state.theme = isDarkTheme(state.theme) ? (blue ? "blue" : "light") : (blue ? "blue-dark" : "dark");
-  window.localStorage.setItem("adr-modern-theme", state.theme);
-  applyTheme();
+  const { light, dark } = THEME_PALETTES[themePaletteIndex(state.theme)];
+  state.theme = isDarkTheme(state.theme) ? light : dark;
+  writeStoredValue("adr-modern-theme", state.theme);
+  applyAppearance();
 }
 
 function togglePalette() {
-  // 只切换色系，保留当前明暗。
-  const dark = isDarkTheme(state.theme);
-  state.theme = isBlueTheme(state.theme) ? (dark ? "dark" : "light") : (dark ? "blue-dark" : "blue");
-  window.localStorage.setItem("adr-modern-theme", state.theme);
-  applyTheme();
+  const { light, dark } = nextThemePalette(state.theme);
+  state.theme = isDarkTheme(state.theme) ? dark : light;
+  writeStoredValue("adr-modern-theme", state.theme);
+  applyAppearance();
+}
+
+function toggleGlass() {
+  state.glass = state.glass === "on" ? "off" : "on";
+  writeStoredValue("adr-modern-glass", state.glass);
+  applyAppearance();
 }
 
 function applyLocale(root = document) {
-  // The authored Chinese tree needs no translation. Avoid a full TreeWalker
-  // pass for every page/status refresh until a user has actually switched to
-  // English at least once in this browser session.
+  applyPermissions(root);
+  // Translate the original wording first, then remove decorative emoji from
+  // the current rendering without changing the localization source cache.
   if (state.language === "en" || state.hasUsedEnglish) localizeRoot(root);
   else document.documentElement.lang = "zh-CN";
+  stripEmojiFromRoot(root);
   renderLanguageButton();
+  if (root === document) renderSidebarUser();
 }
 
 function localeText(chinese, english) {
   return state.language === "en" ? english : chinese;
 }
 
-function pagerSummary(page, pages, total) {
-  return state.language === "en"
-    ? `Page ${page} / ${pages} · ${total} item${total === 1 ? "" : "s"}`
-    : `第 ${page} / ${pages} 页 · 共 ${total} 条`;
+function pageNumberLabel(page, pages) {
+  return localeText(`第 ${page} / ${pages} 页`, `Page ${page} / ${pages}`);
 }
 
-function pageSizeLabel(size) {
-  return state.language === "en" ? `${size} items` : `${size} 条`;
+function pagerCountLabel(total) {
+  const count = formatNumber(total);
+  return localeText(`共 ${count} 条`, `${count} item${total === 1 ? "" : "s"}`);
 }
 
 function reportCountLabel(count) {
@@ -1085,49 +397,43 @@ function reportCountLabel(count) {
 function loadTranslations() {
   if (state.translationsLoaded) return Promise.resolve();
   if (state.translationsPromise) return state.translationsPromise;
-  state.translationsPromise = api("/api/i18n")
-    .then((payload) => {
-      const entries = payload?.items && typeof payload.items === "object" ? Object.values(payload.items) : [];
+  state.translationsPromise = Promise.allSettled([
+    import(`/assets/app-en.js${frontendAssetQuery}`),
+    api("/api/i18n", { method: "GET", credentials: "omit" }),
+  ]).then(([modern, shared]) => {
+    if (modern.status === "fulfilled") {
+      state.modernTranslations = modern.value.MODERN_EN_TRANSLATIONS;
+      state.dynamicTranslations = modern.value.DYNAMIC_EN_TRANSLATIONS;
+    }
+    if (shared.status === "fulfilled") {
+      const items = shared.value?.items;
+      const entries = items && typeof items === "object" ? Object.values(items) : [];
       state.translationIndex = new Map(entries
         .filter((entry) => entry && typeof entry.zh === "string" && typeof entry.en === "string")
         .map((entry) => [entry.zh, entry.en]));
-      rebuildTranslationLookup();
-      state.translationsLoaded = true;
-    })
-    .finally(() => { state.translationsPromise = null; });
+    }
+    rebuildTranslationLookup();
+    state.translationsLoaded = modern.status === "fulfilled" && shared.status === "fulfilled";
+  }).finally(() => { state.translationsPromise = null; });
   return state.translationsPromise;
-}
-
-function warmTranslations() {
-  if (state.translationsLoaded || state.translationsPromise) return;
-  const request = () => { void loadTranslations().catch(() => null); };
-  // Do not compete with first paint or the first status request. The idle
-  // preload keeps a later English switch immediate in normal use.
-  if ("requestIdleCallback" in window) window.requestIdleCallback(request, { timeout: 2000 });
-  else window.setTimeout(request, 800);
 }
 
 async function toggleLanguage() {
   const nextLanguage = state.language === "en" ? "zh" : "en";
   const button = $("#language-button");
   if (nextLanguage === "en" && !state.translationsLoaded) {
-    // English is an explicit choice, so load the complete shared catalogue
-    // before changing language. This keeps the initial Chinese screen off
-    // the critical path without ever showing a partially translated page.
+    // Use both catalogues when available and retain whichever one loaded
+    // if a request fails. Chinese screens never fetch English on their own.
     if (button) button.disabled = true;
     try {
       await loadTranslations();
-    } catch (_) {
-      // The small modern-only catalogue still gives a useful fallback when a
-      // transient request fails. A later idle retry can fill in the shared
-      // wording without making the language control unresponsive.
     } finally {
       if (button) button.disabled = false;
     }
   }
   state.language = nextLanguage;
   if (nextLanguage === "en") state.hasUsedEnglish = true;
-  window.localStorage.setItem("adr-modern-language", state.language);
+  writeStoredValue("adr-modern-language", state.language);
   renderNavigation();
   if (!state.auth?.authenticated) {
     showAuth(state.auth || { enabled: true, configured: false });
@@ -1140,7 +446,7 @@ async function toggleLanguage() {
   applyLocale(document);
   renderVersionStatus();
   updateConfigurationDirtyIndicator();
-  applyTheme();
+  applyAppearance();
 }
 
 function escapeHtml(value) {
@@ -1154,7 +460,11 @@ function escapeAttribute(value) { return escapeHtml(value); }
 function safeExternalUrl(value) {
   try {
     const url = new URL(String(value || ""));
-    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    // Rendered paper links should use TLS; download/service URLs are handled
+    // separately by the backend and keep their configured scheme.
+    if (url.protocol === "http:") url.protocol = "https:";
+    return url.href;
   } catch (_) {
     return null;
   }
@@ -1174,6 +484,7 @@ function localeFormatters() {
         year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
       }),
       number: new Intl.NumberFormat(locale),
+      percent: new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 1 }),
       monthShort: new Intl.DateTimeFormat(locale, { month: "short" }),
     };
     LOCALE_FORMATTERS.set(locale, cached);
@@ -1224,11 +535,50 @@ function configValue(key, fallback = "") {
   return state.draft.config[key] ?? state.settings?.config?.[key] ?? fallback;
 }
 
-function hasUnsavedConfiguration() {
-  return state.configurationDirty
-    || Object.keys(state.draft.config).length > 0
+function configurationDraft() {
+  let revision = 0;
+  const revisions = { config: new Map(), env: new Map() };
+  const track = (scope) => new Proxy({}, {
+    set(target, key, value) {
+      revisions[scope].set(key, ++revision);
+      return Reflect.set(target, key, value);
+    },
+    deleteProperty(target, key) {
+      revisions[scope].set(key, ++revision);
+      return Reflect.deleteProperty(target, key);
+    },
+  });
+  return {
+    config: track("config"), env: track("env"), clearEnv: new Set(), revisions,
+    reloadLlmEdits: null, get revision() { return revision; },
+  };
+}
+
+function resetConfigurationDraft() {
+  state.draft = configurationDraft();
+  state.configurationDirty = false;
+  state.configurationBaseRevision = undefined;
+  state.dirtyCardIds.clear();
+  state.dirtyCardRevisions.clear();
+  dirtyIndicatorCardCount = null;
+}
+
+function configurationSnapshot() {
+  return {
+    draft: JSON.parse(JSON.stringify({ config: state.draft.config, env: state.draft.env, clearEnv: [...state.draft.clearEnv] })),
+    revision: state.configurationRevision,
+    editRevision: state.draft.revision,
+  };
+}
+
+function hasConfigurationDraft() {
+  return Object.keys(state.draft.config).length > 0
     || Object.keys(state.draft.env).length > 0
     || state.draft.clearEnv.size > 0;
+}
+
+function hasUnsavedConfiguration() {
+  return state.configurationDirty || hasConfigurationDraft();
 }
 
 // Typing in a settings form calls this on every keystroke, and the update
@@ -1236,6 +586,7 @@ function hasUnsavedConfiguration() {
 // the dirty flag itself (or the active language) changes.
 let dirtyIndicatorState = null;
 let dirtyIndicatorLanguage = null;
+let dirtyIndicatorCardCount = null;
 
 function updateSaveButtonLabel(button, dirty) {
   if (!button) return;
@@ -1246,30 +597,57 @@ function updateSaveButtonLabel(button, dirty) {
       : localeText("保存所有更改", "Save All Changes");
 }
 
+function setConfigurationOperation(operation) {
+  state.configurationOperation = operation;
+  const saveButton = $("#save-button");
+  $("#reload-button").disabled = Boolean(operation);
+  saveButton.disabled = Boolean(operation);
+  saveButton.classList.toggle("is-busy", operation === "save");
+  updateSaveButtonLabel(saveButton, hasUnsavedConfiguration());
+}
+
 function updateConfigurationDirtyIndicator() {
   const dirty = hasUnsavedConfiguration();
-  if (dirtyIndicatorState === dirty && dirtyIndicatorLanguage === state.language) return;
+  if (dirtyIndicatorState === dirty && dirtyIndicatorLanguage === state.language
+    && dirtyIndicatorCardCount === state.dirtyCardIds.size) return;
   dirtyIndicatorState = dirty;
   dirtyIndicatorLanguage = state.language;
+  dirtyIndicatorCardCount = state.dirtyCardIds.size;
   const saveButton = $("#save-button");
   if (saveButton) {
     saveButton.classList.toggle("has-unsaved", dirty);
     updateSaveButtonLabel(saveButton, dirty);
   }
   const status = $("#file-status");
-  if (status) status.textContent = dirty
-    ? localeText("配置有未保存修改", "Configuration has unsaved changes")
-    : localeText(".env 与 config.json 已加载", ".env and config.json loaded");
-  $$('[data-save-hint]').forEach((item) => { item.hidden = !dirty; });
+  if (status) {
+    const message = !can("configure") ? localeText("只读访问", "Read-only access") : dirty
+      ? localeText("配置有未保存修改", "Configuration has unsaved changes")
+      : "";
+    status.textContent = message;
+    status.hidden = !message;
+  }
+  $$('[data-save-hint]').forEach((item) => {
+    item.hidden = !dirty || !state.dirtyCardIds.has(item.closest('[data-card-id]')?.dataset.cardId);
+  });
 }
 
-function markConfigurationDirty() {
+function markConfigurationDirty(origin = document.activeElement) {
+  if (!state.configurationDirty) state.configurationBaseRevision = state.settings?.config_revision;
+  state.configurationRevision += 1;
+  const cardId = origin?.closest?.('[data-card-id]')?.dataset.cardId;
+  if (cardId) {
+    state.dirtyCardIds.add(cardId);
+    state.dirtyCardRevisions.set(cardId, state.configurationRevision);
+  }
   state.configurationDirty = true;
   updateConfigurationDirtyIndicator();
 }
 
 function envValue(key, fallback = "") {
-  return state.draft.env[key] ?? state.settings?.env?.[key] ?? fallback;
+  const value = state.draft.env[key] ?? state.settings?.env?.[key] ?? fallback;
+  // The settings API represents unset optional environment values as "".
+  // Use the control's default while preserving explicit zero/false values.
+  return value === "" ? fallback : value;
 }
 
 function booleanValue(value, fallback = false) {
@@ -1300,8 +678,36 @@ function arxivCategories() {
   return FALLBACK_ARXIV_CATEGORIES.map((code) => ({ code, label: code }));
 }
 
+function handleSessionExpired() {
+  if (!state.auth?.authenticated || !state.auth?.enabled) return false;
+  state.sessionGeneration += 1;
+  state.auth = { ...state.auth, authenticated: false, capabilities: {} };
+  clearTimers();
+  state.renderToken += 1;
+  state.pageRequestController?.abort();
+  state.pageRequestController = null;
+  state.reportActionAbortController?.abort();
+  state.reportActionAbortController = null;
+  clearReportHtmlCache();
+  clearMcpSecret();
+  closeLlmModelPicker();
+  releasePrettySelectObservers($("#page-root"));
+  $("#page-root").replaceChildren();
+  state.settings = null;
+  setConfigurationOperation(null);
+  showAuth(state.auth);
+  toast("会话已失效，请重新登录。", "error");
+  return true;
+}
+
 async function api(path, options = {}) {
+  if (state.auth?.authenticated && !can("configure") && !["GET", "HEAD"].includes((options.method || "GET").toUpperCase()) && !path.startsWith("/api/auth/")) {
+    throw new Error(localeText("当前账户无权执行此操作。", "Your account cannot perform this action."));
+  }
   const headers = { ...(options.headers || {}) };
+  if (path === "/api/settings" && state.auth?.settings_authority) {
+    headers["X-ADR-Settings-Authority"] = state.auth.settings_authority;
+  }
   if (options.body && typeof options.body !== "string" && !(options.body instanceof Blob)) {
     headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(options.body);
@@ -1314,13 +720,29 @@ async function api(path, options = {}) {
   if (!requestOptions.signal && !requestOptions.method && !requestOptions.body) {
     requestOptions.signal = state.pageRequestController?.signal;
   }
-  const response = await fetch(path, requestOptions);
+  const generation = state.sessionGeneration;
+  const assertCurrentRequest = () => {
+    requestOptions.signal?.throwIfAborted();
+    if (generation !== state.sessionGeneration) throw new DOMException("Session changed", "AbortError");
+  };
+  const response = await fetch(path, requestOptions).catch((error) => {
+    assertCurrentRequest();
+    throw error;
+  });
+  assertCurrentRequest();
   if (response.status === 204) return null;
   const contentType = response.headers.get("content-type") || "";
   const payload = contentType.includes("application/json") ? await response.json().catch(() => ({})) : await response.text();
+  assertCurrentRequest();
   if (!response.ok) {
     const detail = typeof payload === "object" ? payload.detail : payload;
-    throw new Error(localizedString(detail || "请求未完成。"));
+    const authRoute = /^\/api\/auth\/(?:login|register|setup|status)(?:\?|$)/.test(path);
+    const sessionExpired = response.status === 401 && !authRoute && handleSessionExpired();
+    const error = new Error(localizedString(detail || "请求未完成。"));
+    error.status = response.status;
+    error.sessionExpired = sessionExpired;
+    error.payload = payload;
+    throw error;
   }
   return payload;
 }
@@ -1331,11 +753,59 @@ function toast(text, type = "success") {
   // One shared node used to overwrite itself: a burst of polling errors could
   // hide a "saved" confirmation entirely.  Stack the newest few instead.
   const node = document.createElement("div");
-  node.className = `toast ${type}`;
-  node.textContent = localizedString(text);
+  const failed = type === "error";
+  node.className = `toast ${failed ? "error" : "success"}`;
+  node.innerHTML = `<svg class="toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${failed ? '<circle cx="12" cy="12" r="9"></circle><path d="M12 7v6m0 4h.01"></path>' : '<path d="m5 12 4 4L19 6"></path>'}</svg><span class="toast-message"></span>`;
+  node.lastElementChild.textContent = localizedString(text);
   stack.appendChild(node);
   while (stack.children.length > 3) stack.firstElementChild?.remove();
   window.setTimeout(() => node.remove(), 4200);
+}
+
+function selectCopyText(node, preventScroll = false) {
+  node.focus({ preventScroll });
+  if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) {
+    node.select();
+    return;
+  }
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+async function writeClipboardText(value, isCurrent) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch { /* Try copying the selection when the Clipboard API is blocked. */ }
+  if (!isCurrent()) return false;
+
+  const previousFocus = document.activeElement;
+  const buffer = document.createElement("textarea");
+  buffer.className = "clipboard-copy-buffer";
+  buffer.readOnly = true;
+  buffer.tabIndex = -1;
+  buffer.value = value;
+  // A textarea normalizes newlines. Write the original string to the event.
+  buffer.addEventListener("copy", (event) => {
+    if (!event.clipboardData) return;
+    event.clipboardData.setData("text/plain", value);
+    event.preventDefault();
+  });
+  document.body.append(buffer);
+  try {
+    selectCopyText(buffer, true);
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    buffer.remove();
+    previousFocus?.focus({ preventScroll: true });
+  }
 }
 
 function isAbortError(error) {
@@ -1344,7 +814,7 @@ function isAbortError(error) {
 
 function runLocalRefresh(promise) {
   Promise.resolve(promise).catch((error) => {
-    if (!isAbortError(error)) toast(localizedError(error), "error");
+    if (!isAbortError(error) && !error.sessionExpired) toast(localizedError(error), "error");
   });
 }
 
@@ -1369,6 +839,13 @@ function rememberMarkup(host, markup) {
   if (host) host._adrMarkup = markup;
 }
 
+function loadingSkeleton(message, kind = "rows", id = "") {
+  const shape = kind === "chart"
+    ? '<div class="skeleton-chart"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>'
+    : '<span class="skeleton-line"></span><span class="skeleton-line"></span><span class="skeleton-line"></span><span class="skeleton-line"></span>';
+  return `<div${id ? ` id="${escapeAttribute(id)}"` : ""} class="loading loading-skeleton skeleton-${kind}"><span class="skeleton-status" role="status">${escapeHtml(localizedString(message))}</span><div class="skeleton-shapes" aria-hidden="true"><span class="skeleton-heading"></span>${shape}</div></div>`;
+}
+
 function beginFragmentRefresh(host, message) {
   if (!host) return false;
   const hasRenderedContent = Boolean(host.firstElementChild && !host.firstElementChild.classList.contains("loading"));
@@ -1377,7 +854,7 @@ function beginFragmentRefresh(host, message) {
     host.classList.add("is-refreshing");
     host.setAttribute("aria-busy", "true");
   } else {
-    host.innerHTML = `<div class="loading">${escapeHtml(message)}</div>`;
+    host.innerHTML = loadingSkeleton(message);
     applyLocale(host);
   }
   return hasRenderedContent;
@@ -1395,6 +872,7 @@ function clearTimers() {
 }
 
 function scheduleRefresh(key, callback, milliseconds = 5000) {
+  if (state.auth?.enabled && !state.auth.authenticated) return;
   window.clearTimeout(state.timers.get(key));
   // An in-flight poll can finish after visibilitychange cleared the timers.
   // Do not let that response restart background polling in a hidden tab.
@@ -1406,58 +884,238 @@ function scheduleRefresh(key, callback, milliseconds = 5000) {
 }
 
 function setLocation() {
-  const target = `${state.group}/${state.page}`;
+  const report = state.page === "reports" && state.reportViewerId ? `/${state.reportViewerId}` : "";
+  const target = `${state.group}/${state.page}${report}`;
   if (window.location.hash.slice(1) !== target) window.history.replaceState(null, "", `#${target}`);
 }
 
 function readLocation() {
-  const [group, page] = window.location.hash.slice(1).split("/");
+  const [group, page, reportId, extra] = window.location.hash.slice(1).split("/");
   const candidate = NAVIGATION.find((item) => item.id === group && item.pages.some(([id]) => id === page));
   if (candidate) {
     state.group = group;
     state.page = page;
+    state.reportViewerId = page === "reports" && !extra && /^[A-Za-z0-9_-]{1,2048}$/.test(reportId || "")
+      ? reportId
+      : "";
   }
 }
 
+function setSidebarCollapsed(collapsed) {
+  const app = $("#app");
+  const toggle = $("#brand-toggle");
+  const isCollapsed = Boolean(collapsed);
+  app.classList.toggle("is-sidebar-collapsed", isCollapsed);
+  const label = localeText(isCollapsed ? "展开侧边栏" : "折叠侧边栏", isCollapsed ? "Expand sidebar" : "Collapse sidebar");
+  toggle.setAttribute("aria-expanded", String(!isCollapsed));
+  toggle.setAttribute("aria-label", label);
+  toggle.title = label;
+  if (!isCollapsed && window.innerWidth <= 820) {
+    requestAnimationFrame(() => centerActiveNavigationItem($("#group-navigation"), ".group-button.is-active"));
+  }
+}
+
+function centerActiveNavigationItem(container, selector) {
+  const active = $(selector, container);
+  if (!active || container.scrollWidth <= container.clientWidth) return;
+  const activeRect = active.getBoundingClientRect();
+  const containerRect = container.getBoundingClientRect();
+  container.scrollLeft += activeRect.left - containerRect.left - (container.clientWidth - activeRect.width) / 2;
+}
+
+let tabPositionFrame = 0;
+function positionTabIndicator() {
+  cancelAnimationFrame(tabPositionFrame);
+  // Measure after navigation and page writes together. Reading offsets in
+  // the click handler lays out the outgoing page immediately before removal.
+  tabPositionFrame = requestAnimationFrame(() => {
+    const tabs = $("#top-tabs");
+    const track = $(".top-tabs-track", tabs);
+    const active = $(".top-tab.is-active", tabs);
+    const indicator = $(".top-tab-indicator", tabs);
+    if (!track || !active || !indicator) return;
+    const width = active.offsetWidth;
+    const left = active.offsetLeft;
+    if (!width || (indicator._target?.width === width && indicator._target?.left === left)) return;
+    const previous = indicator._target ? indicator.getBoundingClientRect() : null;
+    const previousLeft = previous ? previous.left - track.getBoundingClientRect().left : left;
+    indicator._motion?.cancel();
+    indicator.style.width = `${width}px`;
+    indicator.style.transform = `translateX(${left}px)`;
+    indicator._target = { width, left };
+    track.classList.add("is-positioned");
+    // A transform-only FLIP preserves the current visual position even when
+    // a second click interrupts the glide, without animating layout width.
+    if (previous && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      indicator._motion = indicator.animate([
+        { transform: `translateX(${previousLeft}px) scaleX(${previous.width / width})` },
+        { transform: `translateX(${left}px) scaleX(1)` },
+      ], { duration: 220, easing: "cubic-bezier(.22, 1, .36, 1)" });
+    }
+  });
+}
+
+const GUEST_PAGES = new Set(["reports", "favorites", "paper_search", "analytics", "accounts"]);
+const ACCOUNT_ROLES = ["guest", "user", "advanced"];
+
+function can(capability) {
+  // A missing capability never upgrades a legacy or incomplete response.
+  return state.auth?.capabilities?.[capability] === true;
+}
+
+function accountRole() { return state.auth?.role || "guest"; }
+
+function accountRoleLabel(role) {
+  return ({ owner: "管理员", advanced: "高级用户", user: "普通用户", guest: "访客" })[role] || "访客";
+}
+
+function canVisitPage(page) {
+  if (page === "mcp") {
+    return state.auth?.enabled === true && state.auth.authenticated === true
+      && Boolean(state.auth.username) && can("configure");
+  }
+  return can("configure") || GUEST_PAGES.has(page);
+}
+
+function ensureAllowedPage() {
+  if (!canVisitPage(state.page)) {
+    state.group = "content";
+    state.page = "reports";
+  }
+}
+
+function renderSidebarUser() {
+  const avatar = $("#sidebar-user-avatar");
+  const nameNode = $("#sidebar-user-name");
+  const roleNode = $("#sidebar-user-role");
+  if (!avatar || !nameNode || !roleNode) return;
+  const auth = state.auth || {};
+  const hasAccount = Boolean(auth.enabled && auth.username);
+  const displayName = hasAccount ? String(auth.username) : localeText("本地模式", "Local mode");
+  const roleText = hasAccount
+    ? localizedString(accountRoleLabel(accountRole()))
+    : localeText("免登录内网", "Trusted intranet");
+  avatar.textContent = (displayName.trim().charAt(0) || "A").toUpperCase();
+  nameNode.textContent = displayName;
+  nameNode.title = displayName;
+  roleNode.textContent = roleText;
+}
+
+function applyPermissions(root = document) {
+  const configurable = can("configure");
+  $("#save-button").hidden = !configurable;
+  $("#reload-button").hidden = !configurable;
+  $("#restart-worker-button").hidden = !configurable;
+  const configActions = $(".configuration-actions");
+  if (configActions) configActions.hidden = !configurable;
+  if (!can("manage_env")) {
+    $$('[data-scope="env"], [data-webdav], [data-test-notification], [data-test-mineru], [data-test-third], [data-test-zotero]', root).forEach((control) => { if (!control.disabled) control.disabled = true; });
+    // This configuration derives environment credentials, so even model names
+    // and provider selections share the stronger permission boundary.
+    if (state.page === "api") $$('input, select, textarea, button', $("#page-root")).forEach((control) => { if (!control.disabled) control.disabled = true; });
+  }
+  if (!can("configure")) $$('[data-field]', root).forEach((control) => { if (!control.disabled) control.disabled = true; });
+}
+
+function visiblePages(group) {
+  return group.pages.filter(([id]) => canVisitPage(id) && (id !== "zotero" || secretConfigured("ZOTERO_API_KEY")));
+}
+
 function renderNavigation() {
+  ensureAllowedPage();
+  if (state.page === "zotero" && !secretConfigured("ZOTERO_API_KEY")) {
+    state.group = "configuration";
+    state.page = "api";
+    setLocation();
+  }
   const navigation = $("#group-navigation");
-  navigation.innerHTML = NAVIGATION.map((group) => `
-    <button class="group-button ${group.id === state.group ? "is-active" : ""}" data-group="${group.id}">
-      ${escapeHtml(group.label)}
+  const groups = NAVIGATION.filter((group) => visiblePages(group).length);
+  const groupKey = groups.map((group) => group.id).join(",");
+  if (navigation.dataset.groups !== groupKey) {
+    navigation.dataset.groups = groupKey;
+    navigation.innerHTML = groups.map((group) => `
+    <button class="group-button ${group.id === state.group ? "is-active" : ""}" data-group="${group.id}" title="${escapeHtml(group.label)}">
+      <span class="group-icon">${navigationIcon(group.id)}</span>
+      <span>${escapeHtml(group.label)}</span>
     </button>
-  `).join("");
+    `).join("");
+  }
+  $$("[data-group]", navigation).forEach((button) => button.classList.toggle("is-active", button.dataset.group === state.group));
   const current = pageGroup(state.page) || NAVIGATION[0];
-  $("#top-tabs").innerHTML = current.pages.map(([id, label]) => `
-    <button class="top-tab ${id === state.page ? "is-active" : ""}" data-page="${id}" role="tab" aria-selected="${id === state.page}">${escapeHtml(label)}</button>
-  `).join("");
-  $$("[data-group]", navigation).forEach((button) => button.addEventListener("click", () => {
+  const tabs = $("#top-tabs");
+  const pages = visiblePages(current);
+  const pageKey = pages.map(([id]) => id).join(",");
+  if (tabs.dataset.pages !== pageKey) {
+    tabs.dataset.pages = pageKey;
+    tabs.innerHTML = `<div class="top-tabs-track"><span class="top-tab-indicator" aria-hidden="true"></span>${pages.map(([id, label]) => `
+      <button class="top-tab" id="tab-${id}" data-page="${id}" role="tab" aria-controls="page-root">${escapeHtml(label)}</button>
+    `).join("")}</div>`;
+  }
+  $$("[data-page]", tabs).forEach((button) => {
+    const selected = button.dataset.page === state.page;
+    button.classList.toggle("is-active", selected);
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+  });
+  $("#page-root").setAttribute("aria-labelledby", `tab-${state.page}`);
+  navigation.onclick = (event) => {
+    const button = event.target.closest("[data-group]");
+    if (!button) return;
+    if (window.innerWidth <= 820) setSidebarCollapsed(true);
+    if (button.dataset.group === state.group) return;
     const group = NAVIGATION.find((item) => item.id === button.dataset.group);
     state.group = group.id;
-    state.page = group.pages[0][0];
+    state.page = visiblePages(group)[0][0];
     renderNavigation();
     renderPage();
-  }));
-  $$("[data-page]", $("#top-tabs")).forEach((button) => button.addEventListener("click", () => {
+  };
+  tabs.onclick = (event) => {
+    const button = event.target.closest("[data-page]");
+    if (!button || button.dataset.page === state.page) return;
     state.page = button.dataset.page;
     state.group = pageGroup(state.page).id;
     renderNavigation();
     renderPage();
-  }));
+  };
+  tabs.onkeydown = (event) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    const buttons = $$("[data-page]", tabs);
+    const currentIndex = buttons.indexOf(event.target);
+    if (currentIndex < 0) return;
+    event.preventDefault();
+    const index = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+      : (currentIndex + (event.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[index].focus({ preventScroll: true });
+    buttons[index].click();
+  };
   applyLocale(navigation);
   applyLocale($("#top-tabs"));
+  positionTabIndicator();
+  window.requestAnimationFrame(() => {
+    if (window.innerWidth > 820) return;
+    centerActiveNavigationItem(navigation, ".group-button.is-active");
+    centerActiveNavigationItem($("#top-tabs"), ".top-tab.is-active");
+  });
 }
 
-function pageHeader() {
-  const [breadcrumb, title, subtitle] = PAGE_META[state.page] || ["", "", ""];
-  return `<header class="page-header"><p class="eyebrow">${escapeHtml(breadcrumb)}</p><h1>${escapeHtml(title)}</h1><p class="subtitle">${escapeHtml(subtitle)}</p></header>`;
+function pageHeader(actions = "") {
+  const { title = "", description } = PAGE_HEADERS[state.page] || {};
+  return `<header class="page-header${actions ? " has-actions" : ""}">
+    <h1>${escapeHtml(title)}</h1>${description ? `<p class="page-description">${escapeHtml(description)}</p>` : ""}${actions}
+  </header>`;
 }
 
 function section(title, body, options = {}) {
-  const icon = options.icon ? `${escapeHtml(options.icon)} ` : "";
-  const configurationHint = options.saveHint === false || pageGroup(state.page)?.id !== "configuration"
+  const cardId = `${state.page}:${options.id || title}`;
+  const configurationHint = options.saveHint === false
+    || (pageGroup(state.page)?.id !== "configuration" && options.saveHint !== true)
     ? ""
-    : `<p class="save-hint" data-save-hint ${hasUnsavedConfiguration() ? "" : "hidden"}>有未保存修改</p>`;
-  return `<section class="section-card ${options.className || ""}"><div class="section-heading"><h2>${icon}${escapeHtml(title)}</h2>${options.hint ? `<p>${escapeHtml(options.hint)}</p>` : ""}</div>${body}${configurationHint}</section>`;
+    : `<p class="save-hint" data-save-hint ${state.dirtyCardIds.has(cardId) ? "" : "hidden"}>有未保存修改</p>`;
+  const headingExtra = options.actions
+    ? `<div class="section-heading-actions">${options.actions}</div>`
+    : (options.toggle || (options.hint ? `<p>${escapeHtml(options.hint)}</p>` : ""));
+  const headingClass = options.actions ? " has-actions" : options.toggle ? " has-toggle" : "";
+  return `<section class="section-card ${options.className || ""}" data-card-id="${escapeAttribute(cardId)}"><div class="section-heading${headingClass}"><h2>${escapeHtml(title)}</h2>${headingExtra}</div>${body}${configurationHint}</section>`;
 }
 
 function divider() { return '<div class="section-divider"></div>'; }
@@ -1473,6 +1131,16 @@ function defaultSecretPlaceholder(key, placeholder = "") {
   return "请输入内容";
 }
 
+function toggleField(label, attributes, { compact = false, hint = "", controls = "", panelId = "" } = {}) {
+  const target = controls ? ` aria-controls="${escapeAttribute(controls)}"` : "";
+  const panel = panelId ? ` id="${escapeAttribute(panelId)}" hidden` : "";
+  if (compact) {
+    const name = escapeAttribute(label);
+    return `<label class="toggle-field compact-toggle"${panel}><input type="checkbox" ${attributes}${target} aria-label="${name}" title="${name}"/><i aria-hidden="true"></i></label>`;
+  }
+  return `<label class="toggle-field"${panel}><span>${escapeHtml(label)}${hint}</span><input type="checkbox" ${attributes}${target}/><i aria-hidden="true"></i></label>`;
+}
+
 function field(options) {
   const {
     label, key, type = "text", scope = "config", fallback = "", help = "", min, max, step,
@@ -1480,16 +1148,16 @@ function field(options) {
     // well so the shared control remains clear for future callers rather
     // than silently rendering an empty select element.
     choices: suppliedChoices, options: optionChoices,
-    placeholder = "", rows = 4, required = false,
+    placeholder = "", rows = 4, required = false, compact = false, controls = "", panelId = "",
   } = options;
   const choices = Array.isArray(suppliedChoices)
     ? suppliedChoices
     : (Array.isArray(optionChoices) ? optionChoices : []);
   const value = scope === "env" ? envValue(key, fallback) : configValue(key, fallback);
-  const data = `data-field="${escapeAttribute(key)}" data-scope="${scope}"`;
+  const data = `data-field="${escapeAttribute(key)}" data-scope="${scope}" ${!can("configure") || (scope === "env" && !can("manage_env")) ? "disabled" : ""}`;
   const hint = help ? `<span class="field-help">${escapeHtml(help)}</span>` : "";
   if (type === "checkbox") {
-    return `<label class="toggle-field"><span>${escapeHtml(label)}${hint}</span><input type="checkbox" ${data} ${booleanValue(value, fallback) ? "checked" : ""}/><i></i></label>`;
+    return toggleField(label, `${data} ${booleanValue(value, fallback) ? "checked" : ""}`, { compact, hint, controls, panelId });
   }
   if (type === "textarea" || type === "lines") {
     const transform = type === "lines" ? ' data-transform="lines"' : "";
@@ -1535,12 +1203,23 @@ function bindFields(root = document) {
     if (element.type === "range") updateRangeFill(element);
     element.addEventListener(eventName, () => {
       const scope = element.dataset.scope || "config";
+      if (!can("configure") || (scope === "env" && !can("manage_env"))) return;
       const key = element.dataset.field;
       let value;
       if (element.type === "checkbox") value = element.checked;
       else if (element.multiple) value = Array.from(element.selectedOptions).map((item) => item.value);
       else if (element.type === "number" || element.type === "range") value = element.value === "" ? 0 : Number(element.value);
       else value = element.value;
+      if (scope === "env" && /(?:^|_)API_KEY$/.test(key)) {
+        // Only API keys have whitespace-free edges; passwords may contain spaces.
+        value = String(value).trim();
+        if (element.value !== value) {
+          const leading = element.value.length - element.value.trimStart().length;
+          const start = element.selectionStart, end = element.selectionEnd;
+          element.value = value;
+          if (start !== null && end !== null) element.setSelectionRange(Math.max(0, start - leading), Math.max(0, end - leading));
+        }
+      }
       if (element.dataset.transform === "lines") value = String(value).split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
       if (scope === "env") {
         if (element.dataset.secret && !value) delete state.draft.env[key];
@@ -1548,7 +1227,7 @@ function bindFields(root = document) {
       } else {
         state.draft.config[key] = value;
       }
-      markConfigurationDirty();
+      markConfigurationDirty(element);
       if (element.type === "range") {
         const output = $$('[data-range-output]', root)
           .find((item) => item.dataset.rangeOutput === element.dataset.rangeKey);
@@ -1567,23 +1246,223 @@ function bindFields(root = document) {
  * 事件全部维持原契约；视觉上换成与 arXiv 分类选择器一致的 details 面板。
  * 动态重写选项（innerHTML / insertAdjacentHTML）由 MutationObserver 同步；
  * 直接给 select.value 赋值的少数路径需要手动调用 refreshPrettySelect。 */
+let listboxSequence = 0;
+const TABLE_ACTION_ICON = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
+
+// A table can scroll without clipping its controls. Popovers stay in the
+// original DOM (and retain delegated events) while painting above the scroller.
+function bindTableDropdown(dropdown, panel) {
+  if (!dropdown.closest(".table-wrap, #proxy-scope-editor") || !panel.showPopover || dropdown._syncTableDropdown) return;
+  panel.setAttribute("popover", "manual");
+  panel.classList.add("table-dropdown-panel");
+  const summary = $("summary", dropdown);
+  let listening = false;
+  let anchor;
+  const close = () => { dropdown.open = false; sync(); };
+  const scroll = (event) => {
+    if (panel.contains(event.target)) return;
+    const rect = summary.getBoundingClientRect();
+    if (rect.left !== anchor.left || rect.top !== anchor.top) close();
+  };
+  const sync = () => {
+    if (dropdown.open && dropdown.isConnected) {
+      if (!panel.matches(":popover-open")) panel.showPopover();
+      const rect = summary.getBoundingClientRect();
+      anchor = rect;
+      const width = Math.min(Math.max(rect.width, 190), window.innerWidth - 24);
+      const below = window.innerHeight - rect.bottom - 18;
+      const above = rect.top - 18;
+      const upward = below < Math.min(panel.scrollHeight, 160) && above > below;
+      panel.style.width = `${width}px`;
+      panel.style.maxHeight = `${Math.max(48, Math.min(280, upward ? above : below))}px`;
+      panel.style.left = `${Math.max(12, Math.min(dropdown.classList.contains("table-action-menu") ? rect.right - width : rect.left, window.innerWidth - width - 12))}px`;
+      panel.style.top = `${Math.max(12, upward ? rect.top - panel.offsetHeight - 6 : rect.bottom + 6)}px`;
+      if (!listening) {
+        window.addEventListener("scroll", scroll, true);
+        window.addEventListener("resize", close);
+        listening = true;
+      }
+    } else {
+      if (panel.matches(":popover-open")) panel.hidePopover();
+      window.removeEventListener("scroll", scroll, true);
+      window.removeEventListener("resize", close);
+      listening = false;
+    }
+  };
+  dropdown._syncTableDropdown = sync;
+  dropdown._releaseTableDropdown = close;
+  dropdown.addEventListener("toggle", sync);
+}
+
+function bindTableActionMenus(host, isBusy) {
+  host.addEventListener("toggle", (event) => {
+    const menu = event.target;
+    if (!menu.matches?.(".table-action-menu")) return;
+    if (isBusy()) menu.open = false;
+    const summary = $("summary", menu);
+    summary.setAttribute("aria-expanded", String(menu.open));
+    if (!menu.open) return;
+    $$(".table-action-menu[open]", host).forEach((other) => {
+      if (other !== menu) other.open = false;
+    });
+    if (menu._syncTableDropdown) {
+      menu._syncTableDropdown();
+    } else {
+      const rect = summary.getBoundingClientRect();
+      const height = $(".table-action-options", menu).scrollHeight;
+      menu.classList.toggle("opens-upward", window.innerHeight - rect.bottom < height && rect.top > height);
+    }
+  }, true);
+  host.addEventListener("focusout", (event) => {
+    const menu = event.target.closest?.(".table-action-menu");
+    if (menu && !menu.contains(event.relatedTarget)) menu.open = false;
+  });
+  host.addEventListener("keydown", (event) => {
+    const menu = event.target.closest?.(".table-action-menu");
+    if (!menu) return;
+    if (event.key === "Escape" && menu.open) {
+      event.preventDefault();
+      menu.open = false;
+      $("summary", menu).focus({ preventScroll: true });
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || isBusy()) return;
+    event.preventDefault();
+    menu.open = true;
+    menu._syncTableDropdown?.();
+    const items = $$("button:not(:disabled), a[href]", menu);
+    const index = items.indexOf(document.activeElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+      : Math.max(0, Math.min(items.length - 1, index + (event.key === "ArrowUp" ? -1 : 1)));
+    items[next]?.focus({ preventScroll: true });
+  });
+}
+
+function bindListboxDropdown(dropdown, { populate = () => {}, disabled = () => false } = {}) {
+  if (!dropdown || dropdown._listboxReady) return;
+  dropdown._listboxReady = true;
+  const summary = $("summary", dropdown);
+  const listbox = $('[role="listbox"]', dropdown);
+  const id = `adr-listbox-${++listboxSequence}`;
+  summary.id ||= `${id}-control`;
+  listbox.id ||= id;
+  summary.setAttribute("role", "combobox");
+  summary.setAttribute("aria-haspopup", "listbox");
+  summary.setAttribute("aria-controls", listbox.id);
+  const label = dropdown.closest(".form-field, .report-select-field, .log-select-field")?.querySelector(":scope > span");
+  if (label) {
+    label.id ||= `${id}-label`;
+    summary.setAttribute("aria-labelledby", label.id);
+    listbox.setAttribute("aria-labelledby", label.id);
+  } else {
+    listbox.setAttribute("aria-labelledby", summary.id);
+  }
+  const sync = () => {
+    if (disabled()) dropdown.open = false;
+    summary.tabIndex = disabled() ? -1 : 0;
+    summary.setAttribute("aria-disabled", String(disabled()));
+    summary.setAttribute("aria-expanded", String(dropdown.open));
+    dropdown._syncTableDropdown?.();
+  };
+  dropdown._syncListboxState = sync;
+  const close = (restoreFocus = false) => {
+    dropdown.open = false;
+    sync();
+    if (restoreFocus && summary.isConnected && !disabled()) summary.focus({ preventScroll: true });
+  };
+  dropdown.addEventListener("toggle", () => {
+    if (dropdown.open && !disabled()) populate();
+    sync();
+  });
+  dropdown.addEventListener("focusout", (event) => {
+    if (!dropdown.contains(event.relatedTarget)) close();
+  });
+  dropdown.addEventListener("click", (event) => {
+    if (disabled()) { event.preventDefault(); close(); return; }
+    if (event.target.closest?.('[role="option"]')) close(true);
+  });
+  dropdown.addEventListener("keydown", (event) => {
+    if (disabled() || event.ctrlKey || event.metaKey || event.altKey) return;
+    const key = event.key;
+    if (key === "Escape" && dropdown.open) {
+      event.preventDefault(); close(true); return;
+    }
+    if (key === "Tab") { close(dropdown.open); return; }
+    const fromSummary = summary.contains(event.target);
+    const activate = key === "Enter" || key === " ";
+    if (activate && !fromSummary) {
+      const option = event.target.closest?.('[role="option"]');
+      if (option && !option.disabled) {
+        event.preventDefault();
+        close(true);
+        option.click();
+      }
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(key) && !(activate && fromSummary)) return;
+    event.preventDefault();
+    dropdown.open = true;
+    // Reports and logs populate their options only when opened, including
+    // when the first interaction is a key rather than a pointer click.
+    populate();
+    sync();
+    const options = $$('[role="option"]:not(:disabled):not([hidden])', listbox);
+    if (!options.length) return;
+    const active = options.indexOf(document.activeElement);
+    const selected = options.findIndex((option) => option.getAttribute("aria-selected") === "true");
+    let index = active;
+    if (key === "Home") index = 0;
+    else if (key === "End") index = options.length - 1;
+    else if (active < 0) index = selected >= 0 ? selected : key === "ArrowUp" ? options.length - 1 : 0;
+    else if (key === "ArrowDown") index = Math.min(options.length - 1, active + 1);
+    else if (key === "ArrowUp") index = Math.max(0, active - 1);
+    options[index].focus({ preventScroll: true });
+    options[index].scrollIntoView({ block: "nearest" });
+  });
+  sync();
+}
+
 function refreshPrettySelect(select) {
   const wrapper = select.closest?.(".pretty-select");
   if (!wrapper) return;
   const dropdown = $(".pretty-select-dropdown", wrapper);
   const optionsHost = $(".pretty-select-options", dropdown);
   const options = Array.from(select.options);
+  // Cache the rendered wording: applyLocale also translates native options,
+  // which must not make an unchanged list rebuild on its next refresh.
+  const labels = options.map((option) => option.closest('[translate="no"]') ? option.label : localizedString(option.label));
   const selectedIndex = select.selectedIndex;
-  $("summary > span", dropdown).textContent = selectedIndex >= 0 ? options[selectedIndex].textContent : "—";
-  // One delegated listener (bound in ``decorateSelect``) serves every option
-  // button, so rebuilding this list on each refresh no longer rebinds one
-  // handler per row.
-  optionsHost.innerHTML = options.map((option, index) => (
-    `<button type="button" role="option" data-pretty-index="${index}" aria-selected="${index === selectedIndex ? "true" : "false"}" class="${index === selectedIndex ? "is-selected" : ""}">${escapeHtml(option.textContent)}</button>`
-  )).join("");
+  const focusedIndex = dropdown.contains(document.activeElement) ? document.activeElement.dataset.prettyIndex : undefined;
+  const selectedLabel = $("summary > span", dropdown);
+  const label = selectedIndex >= 0 ? labels[selectedIndex] : "—";
+  const labelChanged = selectedLabel.textContent !== label;
+  if (labelChanged) selectedLabel.textContent = label;
+  // User-defined names and model IDs are data, including when they contain
+  // words that also appear in the interface translation catalogue.
+  if (selectedIndex >= 0 && options[selectedIndex].closest('[translate="no"]')) selectedLabel.setAttribute("translate", "no");
+  else selectedLabel.removeAttribute("translate");
+  // Provider/role updates can refresh the same control several times. Keep
+  // unchanged option nodes and focus instead of rebuilding a closed list.
+  const markup = options.map((option, index) => {
+    const disabled = option.disabled || option.closest("optgroup")?.disabled;
+    return `<button type="button" role="option" tabindex="-1" data-pretty-index="${index}" aria-selected="${index === selectedIndex ? "true" : "false"}" class="${index === selectedIndex ? "is-selected" : ""}" ${option.closest('[translate="no"]') ? 'translate="no"' : ""} ${disabled ? "disabled" : ""} ${option.hidden ? "hidden" : ""}>${escapeHtml(labels[index])}</button>`;
+  }).join("");
+  const optionsChanged = optionsHost._sourceMarkup !== markup;
+  if (optionsChanged) {
+    optionsHost.innerHTML = markup;
+    optionsHost._sourceMarkup = markup;
+  }
   wrapper.classList.toggle("is-disabled", Boolean(select.disabled));
   if (select.disabled) dropdown.open = false;
-  applyLocale(wrapper);
+  dropdown._syncListboxState?.();
+  if (optionsChanged && dropdown.open && focusedIndex !== undefined) {
+    const focused = $(`[data-pretty-index="${focusedIndex}"]:not(:disabled):not([hidden])`, optionsHost);
+    (focused || $("summary", dropdown)).focus({ preventScroll: true });
+  }
+  if (labelChanged || optionsChanged || wrapper._language !== state.language) {
+    applyLocale(wrapper);
+    wrapper._language = state.language;
+  }
 }
 
 function decorateSelect(select) {
@@ -1593,6 +1472,8 @@ function decorateSelect(select) {
   }
   select.dataset.prettyReady = "1";
   select.classList.add("pretty-select-native");
+  select.tabIndex = -1;
+  select.setAttribute("aria-hidden", "true");
   // 包装器必须是 <div>：<span> 会命中 .form-field > span 的 flex 规则，
   // 让内部 details 收缩成内容宽度而不是撑满表单栅格。
   const wrapper = document.createElement("div");
@@ -1603,31 +1484,54 @@ function decorateSelect(select) {
   dropdown.className = "pretty-select-dropdown";
   dropdown.innerHTML = `<summary><span></span><i class="dropdown-chevron" aria-hidden="true"></i></summary><div class="pretty-select-options" role="listbox"></div>`;
   wrapper.appendChild(dropdown);
+  const optionsHost = $(".pretty-select-options", dropdown);
+  bindTableDropdown(dropdown, optionsHost);
+  bindListboxDropdown(dropdown, { disabled: () => select.disabled });
+  select.addEventListener("focus", () => {
+    if (!select.disabled) $("summary", dropdown).focus({ preventScroll: true });
+  });
   dropdown.addEventListener("toggle", () => {
     if (select.disabled) dropdown.open = false;
+    if (!dropdown.open) {
+      dropdown.classList.remove("opens-upward");
+      optionsHost.style.maxHeight = "";
+      return;
+    }
+    if (dropdown._syncTableDropdown) { dropdown._syncTableDropdown(); return; }
+    optionsHost.style.maxHeight = "";
+    const summaryRect = $("summary", dropdown).getBoundingClientRect();
+    const desiredHeight = Math.min(246, Math.max(optionsHost.scrollHeight, optionsHost.children.length * 40));
+    const spaceBelow = window.innerHeight - summaryRect.bottom - 12;
+    const spaceAbove = summaryRect.top - 12;
+    const openUpward = spaceBelow < Math.min(desiredHeight, 160) && spaceAbove > spaceBelow;
+    dropdown.classList.toggle("opens-upward", openUpward);
+    const availableHeight = Math.max(120, openUpward ? spaceAbove : spaceBelow);
+    optionsHost.style.maxHeight = `${Math.min(246, availableHeight)}px`;
+    const selected = optionsHost.contains(document.activeElement) ? document.activeElement : $("[aria-selected='true']", optionsHost);
+    if (selected) {
+      optionsHost.scrollTop = Math.max(0, selected.offsetTop - (optionsHost.clientHeight - selected.offsetHeight) / 2);
+    }
   });
   // 选项列表整体重写，因此用事件委托而不是每个选项按钮各绑一个监听器。
-  const optionsHost = $(".pretty-select-options", dropdown);
   optionsHost.addEventListener("click", (event) => {
     const button = event.target?.closest?.("button[data-pretty-index]");
-    if (!button || !optionsHost.contains(button)) return;
+    if (!button || !optionsHost.contains(button) || button.disabled || select.disabled) return;
+    dropdown.open = false;
+    $("summary", dropdown).focus({ preventScroll: true });
     select.selectedIndex = Number(button.dataset.prettyIndex);
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    dropdown.open = false;
     refreshPrettySelect(select);
   });
   // 选项被脚本整体重写时（例如服务商预设、模板列表刷新）保持面板同步。
   const observer = new MutationObserver(() => refreshPrettySelect(select));
-  observer.observe(select, { childList: true, attributes: true, attributeFilter: ["disabled"] });
+  observer.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "hidden", "selected", "label"] });
   select._prettyObserver = observer;
   refreshPrettySelect(select);
 }
 
 function decorateNativeSelects(root = document) {
-  // 分页器里的每页条数保持原生紧凑样式；多选框没有在本面板使用。
-  $$("select:not([multiple]):not(.pretty-select-native)", root)
-    .filter((select) => !select.closest(".pager"))
-    .forEach(decorateSelect);
+  $$("select:not([multiple]):not(.pretty-select-native)", root).forEach(decorateSelect);
+  $$(".table-action-menu", root).forEach((menu) => bindTableDropdown(menu, $(".table-action-options", menu)));
 }
 
 function releasePrettySelectObservers(root = document) {
@@ -1638,26 +1542,91 @@ function releasePrettySelectObservers(root = document) {
     select._prettyObserver?.disconnect?.();
     delete select._prettyObserver;
   });
+  $$(".pretty-select-dropdown, .table-action-menu, .tag-select-dropdown", root).forEach((dropdown) => dropdown._releaseTableDropdown?.());
 }
 
 function tableId(key) { return `${state.page}:${key}`; }
 
+const PAGE_SIZES = [5, 10, 20];
+const DEFAULT_PAGE_SIZE = PAGE_SIZES[0];
+const NAVIGATION_ARROWS = Object.freeze({
+  previous: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m7-7-7 7 7 7"></path></svg>',
+  next: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m-7-7 7 7-7 7"></path></svg>',
+});
+
+function tableScroll(content) {
+  return `<div class="table-scroll" tabindex="0" role="region" aria-label="${escapeAttribute(localeText("表格，可横向滚动", "Table, scroll horizontally"))}">${content}</div>`;
+}
+
+function pageSizeControl(size) {
+  const label = escapeHtml(localeText("每页", "Rows per page"));
+  const buttons = PAGE_SIZES.map((value) => {
+    const active = value === size;
+    return `<button type="button" class="segmented-button${active ? " is-active" : ""}" data-page-size="${value}" aria-pressed="${active}">${value}</button>`;
+  }).join("");
+  return `<div class="page-size-control" role="group" aria-label="${label}"><span aria-hidden="true">${label}</span><div class="segmented-control">${buttons}</div></div>`;
+}
+
+function bindPageSize(host, changeSize) {
+  $(".page-size-control", host)?.addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-page-size]");
+    if (!button || button.getAttribute("aria-pressed") === "true") return;
+    const size = Number(button.dataset.pageSize);
+    const restoreFocus = document.activeElement === button;
+    await changeSize(size);
+    if (restoreFocus && document.activeElement === document.body) {
+      $(`[data-page-size="${size}"][aria-pressed="true"]`, host)?.focus({ preventScroll: true });
+    }
+  });
+}
+
+function pagerMarkup({ position, detail, previous, next, size, table }) {
+  const controls = [
+    ["previous", localeText("上一页", "Previous"), previous],
+    ["next", localeText("下一页", "Next"), next],
+  ];
+  const arrows = controls.map(([direction, name, { attribute, value, disabled }]) => {
+    const label = escapeAttribute(name);
+    return `<button type="button" class="pager-arrow" ${attribute}="${escapeAttribute(value)}" aria-label="${label}" title="${label}" ${disabled ? "disabled" : ""}>${NAVIGATION_ARROWS[direction]}</button>`;
+  }).join("");
+  return `<div class="pager"${table ? ` data-table-size="${escapeAttribute(table)}"` : ""}>
+    ${size ? pageSizeControl(size) : ""}
+    <div class="pager-navigation">
+      <span class="pager-summary"><strong>${escapeHtml(position)}</strong> <span aria-hidden="true">·</span> <span>${escapeHtml(detail)}</span></span>
+      <div class="pager-arrows">${arrows}</div>
+    </div>
+  </div>`;
+}
+
+function localPager(id, entry, pages, total) {
+  return pagerMarkup({
+    size: entry.size, table: id,
+    position: pageNumberLabel(entry.page + 1, pages), detail: pagerCountLabel(total),
+    previous: { attribute: "data-table-prev", value: id, disabled: entry.page === 0 },
+    next: { attribute: "data-table-next", value: id, disabled: entry.page >= pages - 1 },
+  });
+}
+
+function tableMarkup(columns, rows, { empty = "暂无数据", trailingRows = "", pager = "" } = {}) {
+  const head = columns.map((column) => `<th>${escapeHtml(column.label)}</th>`).join("");
+  const body = rows.length ? rows.map((row) => `<tr>${columns.map((column) => `<td><span class="table-cell-label">${escapeHtml(column.label)}</span>${column.html ? column.html(row) : escapeHtml(column.value ? column.value(row) : row[column.key] ?? "—")}</td>`).join("")}</tr>`).join("") : `<tr><td class="empty-cell" colspan="${columns.length}">${escapeHtml(empty)}</td></tr>`;
+  return `<div class="table-wrap">${tableScroll(`<table><thead><tr>${head}</tr></thead><tbody>${body}${trailingRows}</tbody></table>`)}${pager}</div>`;
+}
+
 function pagedTableMarkup(id, columns, rows, options = {}) {
-  const entry = state.tables[id] || { size: 5, page: 0 };
+  const entry = state.tables[id] || { size: DEFAULT_PAGE_SIZE, page: 0 };
   state.tables[id] = entry;
   const size = entry.size;
   const pages = Math.max(1, Math.ceil(rows.length / size));
   entry.page = Math.min(entry.page, pages - 1);
   const visible = rows.slice(entry.page * size, (entry.page + 1) * size);
-  const head = columns.map((column) => `<th>${escapeHtml(column.label)}</th>`).join("");
-  const body = visible.length ? visible.map((row) => `<tr>${columns.map((column) => `<td>${column.html ? column.html(row) : escapeHtml(column.value ? column.value(row) : row[column.key] ?? "—")}</td>`).join("")}</tr>`).join("") : `<tr><td class="empty-cell" colspan="${columns.length}">${escapeHtml(options.empty || "暂无数据")}</td></tr>`;
   // An empty collection has nothing to page through.  Leaving the disabled
   // page controls below an empty-state message made maintenance and
   // diagnostic cards look like unfinished forms rather than a clear empty
   // result.  Keep headers when they provide context, but show paging only
   // once there are real rows to inspect.
-  const pager = rows.length ? `<div class="pager"><label>${localeText("每页", "Rows per page")}<select data-table-size="${escapeAttribute(id)}"><option value="5" ${size === 5 ? "selected" : ""}>${pageSizeLabel(5)}</option><option value="10" ${size === 10 ? "selected" : ""}>${pageSizeLabel(10)}</option></select></label><span>${pagerSummary(entry.page + 1, pages, rows.length)}</span><button class="secondary-button compact-button" data-table-prev="${escapeAttribute(id)}" ${entry.page === 0 ? "disabled" : ""}>${localeText("上一页", "Previous")}</button><button class="secondary-button compact-button" data-table-next="${escapeAttribute(id)}" ${entry.page >= pages - 1 ? "disabled" : ""}>${localeText("下一页", "Next")}</button></div>` : "";
-  return `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>${pager}</div>`;
+  const pager = rows.length ? localPager(id, entry, pages, rows.length) : "";
+  return tableMarkup(columns, visible, { ...options, pager });
 }
 
 function pagedTable(key, columns, rows, options = {}) {
@@ -1683,13 +1652,15 @@ function nativeScrollTable(columns, rows, options = {}) {
 }
 
 function bindPagers(root = document) {
-  $$('[data-table-size]', root).forEach((element) => element.addEventListener("change", () => {
-    const item = state.tables[element.dataset.tableSize];
-    if (!item) return;
-    item.size = Number(element.value);
-    item.page = 0;
-    refreshPagedHost(element.dataset.tableSize);
-  }));
+  $$("[data-table-size]", root).forEach((pager) => {
+    const id = pager.dataset.tableSize;
+    const item = state.tables[id];
+    bindPageSize(pager.closest("[data-paged-host]"), (size) => {
+      item.size = size;
+      item.page = 0;
+      refreshPagedHost(id, root);
+    });
+  });
   $$('[data-table-prev]', root).forEach((element) => element.addEventListener("click", () => {
     const item = state.tables[element.dataset.tablePrev];
     if (!item) return;
@@ -1709,8 +1680,10 @@ function refreshPagedHost(id, root = document) {
   const host = $$('[data-paged-host]', root).find((item) => item.dataset.pagedHost === id)
     || $$('[data-paged-host]').find((item) => item.dataset.pagedHost === id);
   if (!render || !host) return false;
+  releasePrettySelectObservers(host);
   host.innerHTML = render();
   bindPagers(host);
+  decorateNativeSelects(host);
   applyLocale(host);
   return true;
 }
@@ -1736,59 +1709,150 @@ function triggerNotice(status) {
   return `<div class="issue-box trigger-notice"><strong>${escapeHtml(title)}</strong><p>${escapeHtml(description)}</p></div>`;
 }
 
-function liveLogOpenState(host) {
-  // ``null`` means "no previous card": a first render keeps the log expanded.
-  const details = host?.querySelector("details.live-log");
-  return details ? details.open : null;
+const TASK_STATUS_ICONS = Object.freeze({
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"></rect>',
+  log: '<path d="M13 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9Zm0 0v6h6M8 13h8m-8 4h6"></path>',
+  lock: '<rect x="5" y="10" width="14" height="11" rx="2"></rect><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"></path>',
+  history: '<path d="M3 12a9 9 0 1 1 2.6 6.4M3 5v7h7m2-4v4l3 2"></path>',
+});
+
+function taskStatusIcon(name) {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TASK_STATUS_ICONS[name]}</svg>`;
 }
 
-function statusCard(status, options = {}) {
-  const task = status.task || {};
-  const total = Number(task.total);
-  const current = Number(task.current);
-  const progress = Number.isFinite(total) && total > 0 && Number.isFinite(current)
-    ? `<div class="progress"><div><i style="width:${Math.max(3, Math.min(100, current / total * 100))}%"></i></div><span>${escapeHtml(localeText(`当前进度 ${current} / ${total}`, `Progress ${current} / ${total}`))}</span></div>`
-    : "";
-  const counters = task.counters && typeof task.counters === "object" ? task.counters : null;
-  const counterText = counters ? [
-    localeText(`登记 ${formatNumber(counters.registered)}`, `Registered ${formatNumber(counters.registered)}`),
-    localeText(`评分 ${formatNumber(counters.scored)}`, `Scored ${formatNumber(counters.scored)}`),
-    localeText(`分析 ${formatNumber(counters.analyzed)}`, `Analysed ${formatNumber(counters.analyzed)}`),
-    localeText(`完成 ${formatNumber(counters.completed)}`, `Completed ${formatNumber(counters.completed)}`),
-    localeText(`失败 ${formatNumber(counters.failed)}`, `Failed ${formatNumber(counters.failed)}`),
-  ].join(" · ") : "";
+function taskStatusLocks(status) {
   const relevantLocks = Array.isArray(status.relevant_locks) ? status.relevant_locks : [];
   const relevantNames = new Set(relevantLocks.map((lock) => String(lock.name || "")));
-  const lockLine = relevantLocks.length ? `<p class="status-locks">${escapeHtml(localeText("运行锁：", "Run locks: "))}${relevantLocks.map((lock) => `${escapeHtml(localizedString(lock.name || "—"))}${lock.pid ? ` (PID ${escapeHtml(lock.pid)})` : ""}`).join(" · ")}</p>` : "";
   const relatedLocks = (Array.isArray(status.active_locks) ? status.active_locks : []).filter((lock) => !relevantNames.has(String(lock.name || "")));
-  const relatedLine = relatedLocks.length ? `<p class="status-locks">${escapeHtml(localeText("同时运行：", "Also running: "))}${relatedLocks.map((lock) => escapeHtml(localizedString(lock.name || "—"))).join(" · ")}</p>` : "";
-  // The card is rebuilt whenever the counters or log tail change, so carry the
-  // operator's collapsed/expanded choice across refreshes instead of forcing
-  // the panel open again every five seconds.
-  const liveLogOpen = options.liveLogOpen === false ? "" : "open";
-  const liveLog = status.live_log && typeof status.live_log === "object" && status.live_log.content ? `<details class="live-log" ${liveLogOpen}><summary>📜 ${escapeHtml(localizedString(status.live_log.name || localeText("运行日志", "Run log")))} · ${escapeHtml(localeText("日志尾部 15 行", "Last 15 log lines"))}${status.live_log.truncated ? localeText("（已截断）", " (truncated)") : ""}</summary><pre>${escapeHtml(status.live_log.content)}</pre></details>` : "";
-  const stop = status.can_stop && options.allowStop !== false
-    ? `<button class="danger-button" data-stop-task="${escapeAttribute(status.stop_kind || options.kind || "")}">停止当前任务</button>`
+  const locks = [...relevantLocks, ...relatedLocks];
+  if (!locks.length) return "";
+  const pids = [...new Set(locks.map((lock) => lock.pid).filter(Boolean))];
+  const label = localeText("运行锁", "Run locks");
+  const files = locks.map((lock) => `${lock.name || "—"}${lock.pid ? ` (PID ${lock.pid})` : ""}`).join(" · ");
+  const description = escapeAttribute(`${label} · ${files}`);
+  return `<span class="task-lock-inline" role="img" aria-label="${description}" title="${description}">
+    ${taskStatusIcon("lock")}<span aria-hidden="true">${pids.length ? `PID ${escapeHtml(pids.join(", "))}` : label}</span>
+  </span>`;
+}
+
+function taskProgressMarkup(label, counts, taskState, { showCount = true, always = false, unit = "" } = {}) {
+  const total = Number(counts?.total);
+  const current = Number(counts?.current);
+  const measured = counts?.current != null && Number.isFinite(current) && Number.isFinite(total) && total > 0;
+  const value = measured ? Math.max(0, Math.min(current, total)) : 0;
+  let attributes;
+  if (measured) attributes = `max="${total}" value="${value}"`;
+  else if (taskState === "running" || taskState === "starting") attributes = "";
+  else if (taskState === "queued" || (always && taskState === "pending")) attributes = 'max="1" value="0"';
+  else if (always && taskState === "succeeded") attributes = 'max="1" value="1"';
+  else if (!always) return "";
+  const bar = attributes === undefined
+    ? '<span class="task-progress-track" aria-hidden="true"></span>'
+    : `<progress ${attributes} aria-label="${escapeAttribute(label)}"></progress>`;
+  const count = showCount && measured
+    ? `<span class="task-progress-count" aria-hidden="true"><strong>${formatNumber(value)}</strong> / ${formatNumber(total)}${escapeHtml(unit)}</span>`
     : "";
-  const refresh = options.refresh === false ? "" : `<button class="secondary-button" data-refresh-status="${escapeAttribute(options.kind || "daily")}">刷新状态</button>`;
-  return `<div class="status-card"><div class="status-line"><i class="status-dot ${escapeAttribute(task.state || "idle")}"></i><div><p class="eyebrow">${escapeHtml(localeText("当前任务", "Current task"))}</p><h3>${escapeHtml(localizedString(task.label || localeText("正在读取状态", "Loading status")))}</h3><p class="muted">${escapeHtml(localizedString(task.phase || ""))}</p></div><span class="timestamp">${task.started_at ? `${escapeHtml(localeText("开始于 ", "Started "))}${escapeHtml(formatTime(task.started_at))}` : ""}</span></div>${counterText ? `<p class="status-counters">${escapeHtml(counterText)}</p>` : ""}${progress}${lockLine}${relatedLine}${triggerNotice(status)}${task.detail ? `<p class="issue-box">${escapeHtml(localizedString(task.detail))}</p>` : ""}${liveLog}<div class="action-row">${options.startLabel ? `<button class="primary-button" data-start-task="${escapeAttribute(options.mode)}" ${status.can_start ? "" : "disabled"}>${escapeHtml(options.startLabel)}</button>` : ""}${stop}${refresh}</div></div>`;
+  return `<div class="task-progress" data-progress-state="${escapeAttribute(taskState)}">${bar}${count}</div>`;
+}
+
+function statusCard(status, options) {
+  const task = status.task || {};
+  const taskState = String(task.state || "");
+  const idle = taskState === "idle";
+  const stateLabel = {
+    idle: localeText("空闲", "Idle"),
+    stale: localeText("已过期", "Expired"),
+    deferred: localeText("等待重试", "Waiting to retry"),
+  }[taskState] || (taskState ? historyTaskStateLabel(taskState) : "");
+  const taskName = idle ? stateLabel : localizedString(task.label || stateLabel || localeText("正在读取状态", "Loading status"));
+  const phaseLabel = localizedString(task.phase || "");
+  const phase = !idle && phaseLabel !== stateLabel && phaseLabel !== taskName ? phaseLabel : "";
+  const started = task.started_at ? `<p class="task-start-time">${localeText("开始于", "Started")}
+    <time datetime="${escapeAttribute(task.started_at)}">${escapeHtml(formatTime(task.started_at))}</time></p>` : "";
+  const locks = taskStatusLocks(status);
+  const phaseLine = phase || started ? `<div class="status-line task-status-phase">
+    ${phase || locks ? `<div class="task-phase-details">${phase ? `<strong>${escapeHtml(phase)}</strong>` : ""}${locks}</div>` : ""}
+    ${started}</div>` : "";
+  const progress = taskProgressMarkup(localeText("当前进度", "Progress"), task, taskState);
+  const counters = task.counters && typeof task.counters === "object" ? task.counters : null;
+  const counts = counters ? `<dl class="task-status-counts" aria-label="${localeText("论文处理计数", "Paper counts")}">${[
+    [localeText("登记", "Registered"), "registered"],
+    [localeText("评分", "Scored"), "scored"],
+    [localeText("分析", "Analysed"), "analyzed"],
+    [localeText("完成", "Completed"), "completed"],
+    [localeText("失败", "Failed"), "failed"],
+  ].map(([label, key]) => `<div><dt>${label}</dt><dd${key === "failed" && Number(counters[key]) > 0 ? ' class="task-failure-count"' : ""}>${formatNumber(counters[key])}</dd></div>`).join("")}</dl>` : "";
+  const log = status.live_log;
+  const liveLog = log?.content ? `<details class="live-log task-status-disclosure">
+    <summary>${taskStatusIcon("log")}<span class="task-disclosure-heading"><strong>${localeText("日志预览", "Log preview")}</strong>
+      ${log.name ? `<span translate="no">${escapeHtml(log.name)}</span>` : ""}</span><i class="dropdown-chevron" aria-hidden="true"></i>
+    </summary>
+    <pre tabindex="0" translate="no" aria-label="${localeText("运行日志", "Run log")}">${escapeHtml(log.content)}</pre>
+  </details>` : "";
+  const stopLabel = escapeAttribute(localeText("停止当前任务", "Stop current task"));
+  const stop = status.can_stop && options.allowStop !== false
+    ? `<button type="button" class="danger-button task-status-tool" data-stop-task="${escapeAttribute(status.stop_kind || options.kind)}" aria-label="${stopLabel}" title="${stopLabel}">${taskStatusIcon("stop")}</button>`
+    : "";
+  const refreshLabel = escapeAttribute(localeText("刷新状态", "Refresh status"));
+  const refresh = `<button type="button" class="secondary-button task-status-tool" data-refresh-status="${escapeAttribute(options.kind)}" aria-label="${refreshLabel}" title="${refreshLabel}">${LOG_TERMINAL_ICONS.refresh}</button>`;
+  const retryTime = task.next_retry_at && formatTime(task.next_retry_at);
+  const retry = retryTime ? `<p class="hint-text">${escapeHtml(localeText(
+    `下次重试时间 ${retryTime}`, `Next retry at ${retryTime}`
+  ))}</p>` : "";
+  return `<div class="status-card task-status-card">
+    <header class="task-status-header">
+      <div>${idle ? "" : `<p class="eyebrow">${localeText("当前任务", "Current task")}</p>`}
+        <div class="task-status-name"><h3>${escapeHtml(taskName)}</h3>
+          ${idle ? "" : `<span class="task-status-state ${escapeAttribute(taskState)}"><i class="status-dot ${escapeAttribute(taskState)}" aria-hidden="true"></i>${stateLabel !== taskName ? escapeHtml(stateLabel) : ""}</span>`}
+          ${phaseLine ? "" : locks}
+        </div>
+      </div>
+      <div class="task-status-actions">${refresh}${stop}</div>
+    </header>
+    ${phaseLine}
+    ${progress}${counts}${retry}${triggerNotice(status)}
+    ${task.detail ? `<p class="issue-box">${escapeHtml(localizedString(task.detail))}</p>` : ""}
+    ${liveLog}
+  </div>`;
+}
+
+function replaceTaskStatus(host, markup) {
+  if (host._adrMarkup === markup) return;
+  const focus = document.activeElement;
+  const focusedControl = host.contains(focus) && [
+    "[data-refresh-status]", "[data-stop-task]", "[data-clear-stale-triggers]",
+    ".live-log > summary", ".live-log pre",
+  ].find((selector) => focus.matches(selector));
+  const log = $(".live-log[open] pre", host);
+  const logScrollTop = log?.scrollTop || 0;
+  const logAtEnd = log && log.scrollHeight > log.clientHeight && log.scrollHeight - log.clientHeight - logScrollTop < 2;
+
+  replaceMarkupIfChanged(host, markup);
+  const updatedDetails = $(".live-log", host);
+  if (log && updatedDetails) {
+    updatedDetails.open = true;
+    const updatedLog = $("pre", updatedDetails);
+    updatedLog.scrollTop = logAtEnd ? updatedLog.scrollHeight : logScrollTop;
+  }
+  if (focusedControl) ($(focusedControl, host) || $("[data-refresh-status]", host))?.focus({ preventScroll: true });
+  bindCommon(host);
+  applyLocale(host);
 }
 
 function metrics(items) {
-  return `<div class="metric-grid">${items.map((item) => `<article class="metric-card"><p>${escapeHtml(item.label)}</p><strong>${escapeHtml(item.value)}</strong><span>${escapeHtml(item.help || "")}</span></article>`).join("")}</div>`;
+  return `<div class="metric-grid">${items.map((item) => `<article class="metric-card"><p>${escapeHtml(item.label)}</p><strong>${escapeHtml(item.value)}</strong>${item.help ? `<span>${escapeHtml(item.help)}</span>` : ""}</article>`).join("")}</div>`;
 }
 
 async function fetchStatus(kind) { return api(`/api/status/${encodeURIComponent(kind)}`); }
 
-function dailyLaunch(status) {
-  const launchHint = status.can_start ? "" : '<p class="hint-text">已有任务运行或正在等待工作进程接手；完成后可再次启动。</p>';
-  return `<div class="action-row"><button class="primary-button" data-start-task="daily_research" ${status.can_start ? "" : "disabled"}>开始每日研究</button></div>${launchHint}`;
+function dailyLaunch(status, pending = false) {
+  return `<button class="primary-button" data-start-task="daily_research" ${status.can_start && !pending ? "" : "disabled"}>开始每日研究</button>`;
 }
 
 function dailyQueue(status) {
   return metrics([
-    { label: "待处理论文", value: formatNumber(status.queue?.pending), help: "会在后续每日研究中处理" },
-    { label: "待重试论文", value: formatNumber(status.queue?.retry), help: "保留阶段状态与问题摘要" },
+    { label: "待处理论文", value: formatNumber(status.queue?.pending) },
+    { label: "待重试论文", value: formatNumber(status.queue?.retry) },
   ]);
 }
 
@@ -1798,7 +1862,7 @@ function updateDailyStatus(root, status) {
   const queue = $("#daily-queue-content", root);
   if (!launch || !statusHost || !queue) return false;
   const launchChanged = replaceMarkupIfChanged(launch, dailyLaunch(status));
-  const statusChanged = replaceMarkupIfChanged(statusHost, statusCard(status, { kind: "daily", liveLogOpen: liveLogOpenState(statusHost) }));
+  replaceTaskStatus(statusHost, statusCard(status, { kind: "daily" }));
   const queueChanged = replaceMarkupIfChanged(queue, dailyQueue(status));
   // Polling while an active task is waiting on a remote API often returns the
   // same state.  Do not rebuild or relocalize an unchanged card every five
@@ -1807,26 +1871,26 @@ function updateDailyStatus(root, status) {
     bindCommon(launch);
     applyLocale(launch);
   }
-  if (statusChanged) {
-    bindCommon(statusHost);
-    applyLocale(statusHost);
-  }
   if (queueChanged) applyLocale(queue);
   return true;
 }
 
 async function refreshDailyStatus() {
-  if (state.page !== "daily_research") return;
   const root = $("#page-root");
+  if (state.page !== "daily_research" || !$("#daily-status-content", root)) return;
+  const token = state.renderToken;
+  const version = beginLocalRequest("daily-status");
+  const isCurrent = () => state.page === "daily_research" && token === state.renderToken
+    && isCurrentLocalRequest("daily-status", version);
   try {
     const status = await fetchStatus("daily");
-    if (state.page !== "daily_research" || !updateDailyStatus(root, status)) return;
+    if (!isCurrent() || !updateDailyStatus(root, status)) return;
     state.pageData.dailyTaskActive = Boolean(status.is_active);
     if (status.is_active && state.pageData.dailyAutoRefresh !== false) {
       scheduleRefresh("daily", refreshDailyStatus, 5000);
     }
   } catch (error) {
-    if (isAbortError(error) || state.page !== "daily_research") return;
+    if (isAbortError(error) || error.sessionExpired || !isCurrent()) return;
     // Preserve the usable page and settings form if a transient status read
     // fails; the manual refresh button or a retry can recover it.
     toast(localeText(`状态刷新失败：${error.message}`, `Status refresh failed: ${localizedError(error)}`), "error");
@@ -1839,17 +1903,31 @@ async function refreshDailyStatus() {
   }
 }
 
-async function renderDaily(token) {
+async function renderDaily(token, { dailyStatus } = {}) {
   const root = $("#page-root");
-  root.innerHTML = `${pageHeader()}<div class="loading">正在读取每日研究状态…</div>`;
-  const status = await fetchStatus("daily");
+  root.innerHTML = `${pageHeader(`<div id="daily-launch">${dailyLaunch({ can_start: true }, true)}</div>`)}${loadingSkeleton("正在读取每日研究状态…")}`;
+  if (dailyStatus && !document.hidden) {
+    // Let the shell and its selected tab paint before laying out the full form.
+    // The timeout also lets startup finish if the tab goes into the background.
+    await new Promise((resolve) => {
+      const frame = window.requestAnimationFrame(() => {
+        window.clearTimeout(timeout);
+        window.setTimeout(resolve, 0);
+      });
+      const timeout = window.setTimeout(() => {
+        window.cancelAnimationFrame(frame);
+        resolve();
+      }, 75);
+    });
+  }
+  const status = dailyStatus ?? await fetchStatus("daily");
   if (token !== state.renderToken) return;
   const autoRefresh = state.pageData.dailyAutoRefresh !== false;
   state.pageData.dailyTaskActive = Boolean(status.is_active);
   const launchMarkup = dailyLaunch(status);
   const statusMarkup = statusCard(status, { kind: "daily" });
   const queueMarkup = dailyQueue(status);
-  root.innerHTML = `${pageHeader()}${section("每日研究", `<div id="daily-launch">${launchMarkup}</div>`, { icon: "🚀" })}${divider()}${section("状态面板", `<label class="toggle-field refresh-row"><span><strong>状态自动刷新</strong><small>开启后，仅在任务运行或刚提交等待接手时每 5 秒刷新状态、队列和日志尾部。</small></span><input id="daily-auto-refresh" type="checkbox" ${autoRefresh ? "checked" : ""}/><i></i></label><div id="daily-status-content" class="task-status-region">${statusMarkup}</div>${divider()}<h3>每日研究队列</h3><div id="daily-queue-content">${queueMarkup}</div>`, { icon: "📊" })}${divider()}${renderDailySettings()}`;
+  root.innerHTML = `${pageHeader(`<div id="daily-launch">${launchMarkup}</div>`)}${section("状态面板", `<label class="toggle-field refresh-row"><span>状态自动刷新</span><input id="daily-auto-refresh" type="checkbox" ${autoRefresh ? "checked" : ""}/><i aria-hidden="true"></i></label><div id="daily-status-content" class="task-status-region">${statusMarkup}</div>${divider()}<h3>每日研究队列</h3><div id="daily-queue-content">${queueMarkup}</div>`, { icon: "📊" })}${divider()}${renderDailySettings()}`;
   bindCommon(root);
   rememberMarkup($("#daily-launch", root), launchMarkup);
   rememberMarkup($("#daily-status-content", root), statusMarkup);
@@ -1865,32 +1943,63 @@ async function renderDaily(token) {
 }
 
 function renderDailySettings() {
-  return section("每日研究设置", `<div class="form-grid three">${field({ label: "生成 HTML 报告", key: "enable_html_report", type: "checkbox", fallback: true })}${field({ label: "生成 Markdown 报告", key: "enable_markdown_report", type: "checkbox", fallback: true })}${field({ label: "报告包含全部论文", key: "include_all_in_report", type: "checkbox", fallback: true })}</div><div class="form-grid two">${field({ label: "本次最多处理论文数（0 不限）", key: "daily_max_papers_per_run", type: "number", min: 0, max: 100000, step: 1, fallback: 200 })}${field({ label: "每日运行时间", key: "daily_run_time", type: "time", fallback: "12:00" })}</div>`, { icon: "⚙️", saveHint: false });
+  const reports = [
+    field({ label: "生成 HTML 报告", key: "enable_html_report", type: "checkbox", fallback: true, controls: "daily-html-report-settings daily-report-options" }),
+    field({ label: "使用新版 HTML 报告模板 v2", key: "html_report_template_v2", type: "checkbox", fallback: true, panelId: "daily-html-report-settings" }),
+    field({ label: "生成 Markdown 报告", key: "enable_markdown_report", type: "checkbox", fallback: true, controls: "daily-report-options" }),
+    field({ label: "报告包含全部论文", key: "include_all_in_report", type: "checkbox", fallback: true, panelId: "daily-report-options" }),
+  ].join("");
+  const schedule = [
+    field({ label: "本次最多处理论文数（0 不限）", key: "daily_max_papers_per_run", type: "number", min: 0, max: 100000, step: 1, fallback: 200 }),
+    field({ label: "每日运行时间", key: "daily_run_time", type: "time", fallback: "12:00" }),
+  ].join("");
+  return section("每日研究设置", `<div class="form-grid two">${reports}</div><div class="form-grid two">${schedule}</div>`, { icon: "⚙️", saveHint: true });
 }
 
 function compactTaskNotice(status) {
   const task = status?.task || {};
-  if (status?.is_active) return `<p class="info-box">⏳ ${escapeHtml(localizedString(task.label || "任务"))}${task.phase ? ` · ${escapeHtml(localizedString(task.phase))}` : ""}</p>`;
-  if (["failed", "rejected", "interrupted", "skipped_busy"].includes(task.state)) return `<p class="issue-box">${escapeHtml(localizedString(task.label || "上次任务未完成"))}${task.detail ? `${localeText("：", ": ")}${escapeHtml(localizedString(task.detail))}` : ""}</p>`;
+  if (status?.is_active) return `<div class="info-box past-task-notice">
+    <p>${escapeHtml(localizedString(task.label || "任务"))}${task.phase ? ` · ${escapeHtml(localizedString(task.phase))}` : ""}</p>
+    ${taskProgressMarkup(localeText("当前进度", "Progress"), task, task.state || "")}
+  </div>`;
+  if (["failed", "rejected", "interrupted", "skipped_busy", "deferred"].includes(task.state)) return `<p class="issue-box">${escapeHtml(localizedString(task.label || "上次任务未完成"))}${task.detail ? `${localeText("：", ": ")}${escapeHtml(localizedString(task.detail))}` : ""}</p>`;
   return "";
 }
 
-function pastDailyMarkup(status, values) {
-  const yesterday = relativeLocalDateKey(-1);
-  const queue = status.backfill || {};
-  const hasQueue = ["pending", "running", "completed", "failed"].some((key) => Number(queue[key] || 0) > 0);
-  return `${section("过去日报", `<p class="hint-text">选择过去日期范围后开始运行。系统会按天把任务写入持久化队列，并与其他研究任务安全互斥。</p><div class="form-grid two"><label class="form-field"><span>开始日期</span><input id="backfill-from" type="date" min="1991-01-01" max="${yesterday}" value="${escapeAttribute(values.from)}" /></label><label class="form-field"><span>结束日期</span><input id="backfill-to" type="date" min="1991-01-01" max="${yesterday}" value="${escapeAttribute(values.to)}" /></label></div><div class="action-row"><button id="backfill-start" class="primary-button" ${status.can_start ? "" : "disabled"}>开始运行</button><button id="past-status-refresh" class="secondary-button">刷新状态</button></div>${triggerNotice(status)}${compactTaskNotice(status)}`, { icon: "🗓" })}${divider()}${section("过去日报队列", hasQueue ? metrics([
-    { label: "等待中", value: formatNumber(queue.pending), help: queue.next_date ? localeText(`下一日期：${queue.next_date}`, `Next date: ${queue.next_date}`) : "暂无待处理日期" },
+function pastDailyMarkup(values, yesterday) {
+  return `${section("过去日报", `<div class="form-grid two">
+    <label class="form-field"><span>开始日期</span><input id="backfill-from" type="date" min="1991-01-01" max="${yesterday}" value="${escapeAttribute(values.from)}" /></label>
+    <label class="form-field"><span>结束日期</span><input id="backfill-to" type="date" min="1991-01-01" max="${yesterday}" value="${escapeAttribute(values.to)}" /></label>
+    </div><div class="action-row"><button id="backfill-start" class="primary-button" disabled>开始运行</button><button id="backfill-resume" class="secondary-button" disabled>${localeText("继续待处理队列", "Resume pending queue")}</button><button id="past-status-refresh" class="secondary-button">刷新状态</button></div><div id="past-task-status"></div>`, { icon: "🗓" })}${divider()}${section("过去日报队列", '<div id="past-queue-status"></div>', { icon: "📋" })}`;
+}
+
+function pastDailyQueueMarkup(queue) {
+  const failed = Number(queue.failed || 0);
+  const current = Number(queue.completed || 0) + failed;
+  const total = current + Number(queue.pending || 0) + Number(queue.running || 0);
+  if (total <= 0) return '<p class="empty-state">当前没有过去日报任务。</p>';
+  const progress = taskProgressMarkup(localeText("队列处理进度", "Queue processing progress"), { current, total }, failed ? "partial" : "");
+  return `${metrics([
+    { label: "等待中", value: formatNumber(queue.pending), help: queue.next_date ? localeText(`下一日期：${queue.next_date}`, `Next date: ${queue.next_date}`) : "" },
     { label: "运行中", value: formatNumber(queue.running), help: queue.active_date ? localeText(`当前日期：${queue.active_date}`, `Current date: ${queue.active_date}`) : "" },
-    { label: "已完成", value: formatNumber(queue.completed), help: "已生成历史日期报告" },
-    { label: "失败", value: formatNumber(queue.failed), help: localizedString(queue.first_error || "失败任务可在日志中查看") },
-  ]) : '<p class="empty-state">当前没有过去日报任务。</p>', { icon: "📋" })}`;
+    { label: "已完成", value: formatNumber(queue.completed) },
+    { label: "失败", value: formatNumber(queue.failed), help: localizedString(queue.first_error || "") },
+  ])}${progress}`;
+}
+
+function pastDailyTaskMarkup(status, queue) {
+  const cooldown = queue.next_retry_at && new Date(queue.next_retry_at).getTime() > Date.now()
+    ? `<p class="info-box" id="backfill-cooldown">${escapeHtml(localeText(`来源冷却中，可在 ${formatTime(queue.next_retry_at)} 后继续待处理队列。`, `Source cooling down. Resume the pending queue after ${formatTime(queue.next_retry_at)}.`))}</p>` : "";
+  return `${cooldown}${triggerNotice(status)}${compactTaskNotice(status)}`;
 }
 
 function bindPastDaily(root, values, token) {
-  $("#backfill-from", root)?.addEventListener("change", (event) => { state.pageData.past = { ...values, from: event.target.value }; });
-  $("#backfill-to", root)?.addEventListener("change", (event) => { state.pageData.past = { ...values, to: event.target.value }; });
+  $("#backfill-from", root)?.addEventListener("change", (event) => { state.pageData.past = { ...(state.pageData.past || values), from: event.target.value }; });
+  $("#backfill-to", root)?.addEventListener("change", (event) => { state.pageData.past = { ...(state.pageData.past || values), to: event.target.value }; });
   $("#past-status-refresh", root)?.addEventListener("click", () => runLocalRefresh(refreshPastDailyContent(root, token)));
+  $("#backfill-resume", root)?.addEventListener("click", async () => {
+    try { await api("/api/tasks/backfill_run", { method: "POST", body: { args: { resume_pending: true } } }); toast(localeText("已请求继续待处理队列。", "Pending queue resume requested.")); await refreshPastDailyContent(root, token); } catch (error) { toast(localizedError(error), "error"); }
+  });
   $("#backfill-start", root)?.addEventListener("click", async () => {
     const from = $("#backfill-from").value; const to = $("#backfill-to").value;
     if (!from || !to || from > to) return toast("请填写有效的开始和结束日期。", "error");
@@ -1898,30 +2007,51 @@ function bindPastDaily(root, values, token) {
   });
 }
 
-async function refreshPastDailyContent(root = $("#page-root"), token = state.renderToken) {
+async function refreshPastDailyContent(root = $("#page-root"), token = state.renderToken, background = false) {
   const host = $("#past-daily-content", root);
-  if (!host) return;
+  if (!host || token !== state.renderToken || state.page !== "past_daily") return;
   const requestVersion = beginLocalRequest("past-daily-content");
-  const yesterday = relativeLocalDateKey(-1);
-  const values = state.pageData.past || { from: yesterday, to: yesterday };
-  beginFragmentRefresh(host, "正在读取过去日报队列…");
+  const isCurrent = () => token === state.renderToken && state.page === "past_daily"
+    && isCurrentLocalRequest("past-daily-content", requestVersion);
+  const poll = () => refreshPastDailyContent(root, token, true);
+  if (!background) beginFragmentRefresh(host, "正在读取过去日报队列…");
   try {
     const status = await fetchStatus("past");
-    if (token !== state.renderToken || state.page !== "past_daily" || !isCurrentLocalRequest("past-daily-content", requestVersion)) return;
-    host.innerHTML = pastDailyMarkup(status, values);
-    bindCommon(host);
-    bindPastDaily(root, values, token);
-    applyLocale(host);
-  } finally {
-    if (token === state.renderToken && state.page === "past_daily" && isCurrentLocalRequest("past-daily-content", requestVersion)) {
-      finishFragmentRefresh(host);
+    if (!isCurrent()) return;
+    const yesterday = relativeLocalDateKey(-1);
+    if (!$("#past-task-status", host)) {
+      const values = state.pageData.past || { from: yesterday, to: yesterday };
+      host.innerHTML = pastDailyMarkup(values, yesterday);
+      bindPastDaily(root, values, token);
+      bindCommon(host);
+      applyLocale(host);
     }
+    for (const input of $$('#backfill-from, #backfill-to', host)) {
+      if (input.max !== yesterday) input.max = yesterday;
+    }
+    const queue = status.backfill || {};
+    const taskHost = $("#past-task-status", host);
+    const queueHost = $("#past-queue-status", host);
+    if (replaceMarkupIfChanged(taskHost, pastDailyTaskMarkup(status, queue))) {
+      bindCommon(taskHost);
+      applyLocale(taskHost);
+    }
+    if (replaceMarkupIfChanged(queueHost, pastDailyQueueMarkup(queue))) applyLocale(queueHost);
+    $("#backfill-start", host).disabled = !status.can_start;
+    $("#backfill-resume", host).disabled = !status.can_start || status.is_active || Number(queue.pending || 0) + Number(queue.running || 0) === 0;
+    if (status.is_active) scheduleRefresh("past", poll);
+    else window.clearTimeout(state.timers.get("past"));
+  } catch (error) {
+    if (!background) throw error;
+    if (isCurrent() && !isAbortError(error) && !error.sessionExpired) scheduleRefresh("past", poll, 15000);
+  } finally {
+    if (isCurrent()) finishFragmentRefresh(host);
   }
 }
 
 async function renderPastDaily(token) {
   const root = $("#page-root");
-  root.innerHTML = `${pageHeader()}<div id="past-daily-content"><div class="loading">正在读取过去日报队列…</div></div>`;
+  root.innerHTML = `${pageHeader()}<div id="past-daily-content">${loadingSkeleton("正在读取过去日报队列…")}</div>`;
   await refreshPastDailyContent(root, token);
 }
 
@@ -1977,41 +2107,77 @@ function trendTemplateDisplayText(item) {
   return String(item?.text || "");
 }
 
-function renderTrendForm(templates = []) {
+function trendFormValues(templates) {
+  const stored = state.pageData.trend;
   const config = configValue;
-  const today = relativeLocalDateKey(0);
-  const defaultFrom = relativeLocalDateKey(-Number(config("trend_default_date_range_days", 365)));
   const configuredPrompt = String(config("trend_analysis_prompt", "") || "");
-  const defaultTemplate = templates.find((item) => item.default) || templates.find((item) => item.builtin) || null;
-  const matchingTemplate = templates.find((item) => item.text === configuredPrompt) || (!configuredPrompt ? defaultTemplate : null);
-  // Keep a previously saved custom prompt even when it has not been stored
-  // in the template library.  The Streamlit collector preserves that value
-  // until the operator explicitly selects a template (or “no template”);
-  // merely opening this page and saving another setting must not erase it.
-  const values = state.pageData.trend || {
-    keywords: "", date_from: defaultFrom, date_to: today, categories: [],
+  const selectionIsDraft = stored && Object.hasOwn(state.draft.config, "trend_analysis_prompt")
+    && stored.analysis_prompt === configuredPrompt
+    && (!stored.template || templates.some((item) => item.name === stored.template));
+  const matchingTemplate = configuredPrompt
+    ? templates.find((item) => item.text === configuredPrompt
+      || (item.builtin && !item.overridden && BUILTIN_TREND_TEMPLATE_ENGLISH_TEXT[item.name] === configuredPrompt))
+    : templates.find((item) => item.default) || templates.find((item) => item.builtin);
+  return {
+    keywords: stored?.keywords ?? "",
+    date_from: stored?.date_from ?? relativeLocalDateKey(-Number(config("trend_default_date_range_days", 365))),
+    date_to: stored?.date_to ?? relativeLocalDateKey(0), categories: stored?.categories ?? [],
     max_results: config("trend_max_results", 500), sort_order: config("trend_sort_order", "ascending"),
-    analysis_prompt: configuredPrompt || trendTemplateDisplayText(defaultTemplate), template: matchingTemplate?.name || "",
+    template: selectionIsDraft ? stored.template : matchingTemplate?.name || "",
+    custom_prompt: selectionIsDraft ? stored.custom_prompt : matchingTemplate ? "" : configuredPrompt,
+    analysis_prompt: !selectionIsDraft && matchingTemplate ? trendTemplateDisplayText(matchingTemplate) : configuredPrompt,
   };
+}
+
+function trendTemplateOptions(templates, selected) {
+  const entries = templates.map((item) => {
+    const label = trendTemplateDisplayName(item);
+    const suffix = item.default ? localeText("（默认内置）", " (built-in default)")
+      : item.builtin ? localeText("（内置）", " (built-in)") : "";
+    return `<option value="${escapeAttribute(item.name)}" ${item.name === selected ? "selected" : ""} translate="no">${escapeHtml(label + suffix)}</option>`;
+  });
+  return `<option value="">自定义提示词</option>${entries.join("")}`;
+}
+
+function trendTemplateCards(templates, drafts, openCards) {
+  return [...templates, null].map((item) => {
+    const key = item?.name || "";
+    const draft = drafts.get(key);
+    const title = item ? trendTemplateDisplayName(item) : "添加模板";
+    const name = draft?.name ?? (item ? trendTemplateDisplayName(item) : "");
+    const text = draft?.text ?? trendTemplateDisplayText(item);
+    const kind = item?.default ? "默认内置" : item?.builtin ? "内置" : "";
+    const submit = item ? "保存模板" : "添加模板";
+    const remove = item && (!item.builtin || item.overridden)
+      ? `<button type="button" class="secondary-button" data-trend-template-remove>${item.builtin ? "恢复内置模板" : "删除模板"}</button>`
+      : "";
+    return `<details class="trend-template-card${item ? "" : " trend-template-card-add"}" data-trend-template-card="${escapeAttribute(key)}" ${openCards.has(key) ? "open" : ""}>
+      <summary>${item ? "" : '<span class="trend-template-plus" aria-hidden="true">+</span>'}<span class="trend-template-title" ${item ? 'translate="no"' : ""}>${escapeHtml(title)}</span>${kind ? `<span class="trend-template-kind">${kind}</span>` : ""}</summary>
+      <form class="trend-template-card-body">
+        <label class="form-field"><span>模板名称</span><input name="name" maxlength="120" required ${item?.builtin ? "readonly" : ""} value="${escapeAttribute(name)}" /></label>
+        <label class="form-field"><span>模板内容</span><textarea name="text" rows="8" maxlength="8000" required>${escapeHtml(text)}</textarea></label>
+        <div class="action-row"><button type="submit" class="primary-button">${submit}</button>${remove}</div>
+      </form>
+    </details>`;
+  }).join("");
+}
+
+function renderTrendForm(templates, values, templateCards) {
+  const config = configValue;
   const categoryChoices = arxivCategories().map((item) => ({ value: item.code, label: item.label }));
-  const selectedTemplate = templates.find((item) => item.name === values.template) || null;
-  const templateLabel = (item) => `${trendTemplateDisplayName(item)}${item.default ? localeText("（默认内置）", " (built-in default)") : item.builtin ? localeText("（内置）", " (built-in)") : ""}`;
-  const templateOptions = templates.map((item) => `<option value="${escapeAttribute(item.name)}" ${values.template === item.name ? "selected" : ""}>${escapeHtml(templateLabel(item))}</option>`).join("");
   const outputFormats = Array.isArray(config("trend_output_formats", ["markdown", "html"]))
     ? config("trend_output_formats", ["markdown", "html"])
     : ["markdown", "html"];
-  const generateTldr = booleanValue(config("trend_generate_tldr", true), true);
   const outputField = (key, format, label) => {
     const enabled = state.draft.config[key] ?? outputFormats.includes(format);
     return `<label class="toggle-field"><span>${escapeHtml(label)}</span><input type="checkbox" data-field="${escapeAttribute(key)}" data-scope="config" ${enabled ? "checked" : ""}/><i></i></label>`;
   };
-  const templateName = selectedTemplate ? trendTemplateDisplayName(selectedTemplate) : String(values.template_name || "");
-  const canonicalSelectedText = String(selectedTemplate?.text || "");
-  const templateText = selectedTemplate?.builtin && !selectedTemplate.overridden && values.analysis_prompt === canonicalSelectedText
-    ? trendTemplateDisplayText(selectedTemplate)
-    : String(values.analysis_prompt || trendTemplateDisplayText(selectedTemplate) || trendTemplateDisplayText(defaultTemplate));
-  const templateEditor = `<div class="trend-template-editor"><div class="form-grid two"><label class="form-field"><span>提示词模板</span><select id="trend-template"><option value="">新建或自定义模板</option>${templateOptions}</select></label><div class="form-field"><span>模板操作</span><div class="template-action-buttons"><button id="trend-template-new" type="button" class="secondary-button">新建模板</button><button id="trend-template-delete" type="button" class="secondary-button" ${selectedTemplate && (!selectedTemplate.builtin || selectedTemplate.overridden) ? "" : "disabled"}>${selectedTemplate?.builtin ? "恢复内置模板" : "删除当前模板"}</button></div></div></div><label class="form-field"><span>模板名称</span><input id="trend-template-name" maxlength="120" ${selectedTemplate ? "readonly" : ""} value="${escapeAttribute(templateName)}" placeholder="例如：实验进展综述" /></label><label class="form-field"><span>模板内容</span><textarea id="trend-template-text" rows="8" maxlength="8000" placeholder="填写趋势研究的深度分析要求">${escapeHtml(templateText)}</textarea></label><p class="hint-text">每次趋势研究都会运行综合分析；默认使用内置模板，可在此查看、编辑、保存或恢复。</p><div class="action-row"><button id="trend-template-save" type="button" class="secondary-button">保存模板</button><span id="trend-template-result" class="inline-result"></span></div></div>`;
-  const tldrSettings = `${field({ label: "为每篇趋势论文生成 TL;DR", key: "trend_generate_tldr", type: "checkbox", fallback: true, help: "用简短文字概括每篇入选论文的研究问题、方法和结论；关闭后趋势报告只保留标题、摘要和综合分析。" })}<div id="trend-tldr-dependent" class="trend-dependent-fields" ${generateTldr ? "" : "hidden"}>${field({ label: "TL;DR 批大小", key: "trend_tldr_batch_size", type: "number", min: 1, max: 50, fallback: 10 })}</div>`;
+  const templateEditor = `<div class="trend-template-library">
+    <label class="form-field trend-template-picker"><span>使用模板</span><select id="trend-template">${trendTemplateOptions(templates, values.template)}</select></label>
+    <label class="form-field" id="trend-template-custom" ${values.template ? "hidden" : ""}><span>自定义提示词</span><textarea id="trend-template-text" rows="4" maxlength="8000" placeholder="填写趋势研究的深度分析要求">${escapeHtml(values.custom_prompt)}</textarea></label>
+    <fieldset id="trend-template-cards" class="trend-template-list" aria-label="综合分析模板">${templateCards}</fieldset>
+  </div>`;
+  const tldrSettings = `${field({ label: "为每篇趋势论文生成 TL;DR", key: "trend_generate_tldr", type: "checkbox", fallback: true, help: "关闭后仅保留标题、摘要和综合分析。", controls: "trend-tldr-dependent" })}<div id="trend-tldr-dependent" class="trend-dependent-fields" hidden>${field({ label: "TL;DR 批大小", key: "trend_tldr_batch_size", type: "number", min: 1, max: 50, fallback: 10 })}</div>`;
   const analysisSettings = `<h3>综合分析模板</h3>${templateEditor}`;
   return {
     run: `<label class="form-field"><span>研究关键词</span><input id="trend-keywords" value="${escapeAttribute(values.keywords)}" placeholder="例如 quantum error correction" /></label>`,
@@ -2060,68 +2226,136 @@ function parseTrendKeywords(value) {
   return words;
 }
 
+function trendLaunch(status) {
+  const label = status.task?.state === "failed" ? "重试" : "开始运行";
+  return `<div class="action-row"><button id="trend-start" class="primary-button" ${status.can_start ? "" : "disabled"}>${label}</button></div>`;
+}
+
 async function renderTrend(token) {
   const root = $("#page-root");
-  root.innerHTML = `${pageHeader()}<div class="loading">正在读取趋势任务状态…</div>`;
-  const [status, templateData] = await Promise.all([fetchStatus("trend"), api("/api/trend/templates")]);
+  root.innerHTML = `${pageHeader()}${loadingSkeleton("正在读取趋势任务状态…")}`;
+  const readTemplates = async () => {
+    await state.trendTemplateMutation?.catch(() => {});
+    return token === state.renderToken ? api("/api/trend/templates") : null;
+  };
+  const [status, templateData] = await Promise.all([fetchStatus("trend"), readTemplates()]);
   if (token !== state.renderToken) return;
   let templates = Array.isArray(templateData.items) ? templateData.items : [];
-  const form = renderTrendForm(templates);
-  const launchMarkup = `<div class="action-row"><button id="trend-start" class="primary-button" ${status.can_start ? "" : "disabled"}>开始运行</button></div>`;
+  const values = trendFormValues(templates);
+  const templateDrafts = state.pageData.trendTemplateDrafts ||= new Map();
+  const openTemplateCards = state.pageData.trendTemplateOpen ||= new Set();
+  const form = renderTrendForm(templates, values, trendTemplateCards(templates, templateDrafts, openTemplateCards));
+  const launchMarkup = trendLaunch(status);
   const statusMarkup = statusCard(status, { kind: "trend" });
   state.pageData.trendTaskActive = Boolean(status.is_active);
-  root.innerHTML = `${pageHeader()}${section("趋势研究", `${form.run}<div id="trend-launch">${launchMarkup}</div><div id="trend-status-content" class="task-status-region">${statusMarkup}</div>`, { icon: "📈" })}${divider()}${section("分析参数", form.parameters, { icon: "🔍" })}${divider()}${section("趋势研究配置", form.configuration, { icon: "⚙️", hint: "输出格式会在保存时转换为兼容配置。" })}`;
+  root.innerHTML = `${pageHeader()}${section("趋势研究", `${form.run}<div id="trend-launch">${launchMarkup}</div><div id="trend-status-content" class="task-status-region">${statusMarkup}</div>`, { icon: "📈" })}${divider()}${section("分析参数", form.parameters, { icon: "🔍" })}${divider()}${section("趋势研究配置", form.configuration, { icon: "⚙️", saveHint: true })}`;
   bindCommon(root);
   rememberMarkup($("#trend-launch", root), launchMarkup);
   rememberMarkup($("#trend-status-content", root), statusMarkup);
   if (status.is_active) scheduleRefresh("trend", () => refreshTrendStatus(), 5000);
+  const templateSelector = $("#trend-template", root);
+  const customPromptField = $("#trend-template-custom", root);
+  const customPrompt = $("#trend-template-text", customPromptField);
+  const templateCards = $("#trend-template-cards", root);
   const preserveTrend = () => {
-    const prior = state.pageData.trend || {};
-    const templateControl = $("#trend-template");
-    const activeTemplate = selectedTemplate();
+    const activeTemplate = templates.find((item) => item.name === templateSelector.value);
     state.pageData.trend = {
       keywords: $("#trend-keywords").value, date_from: $("#trend-from").value, date_to: $("#trend-to").value,
-      categories: Array.isArray(prior.categories) ? [...prior.categories] : [], sort_order: $("#trend-sort").value,
-      max_results: Number($("#trend-max-results").value), template: templateControl?.value ?? String(prior.template || ""),
-      template_name: activeTemplate?.name ?? $("#trend-template-name")?.value ?? String(prior.template_name || ""),
-      analysis_prompt: $("#trend-template-text")?.value ?? String(prior.analysis_prompt || ""),
+      categories: [...(state.pageData.trend || values).categories], sort_order: $("#trend-sort").value,
+      max_results: Number($("#trend-max-results").value), template: templateSelector.value,
+      custom_prompt: customPrompt.value, analysis_prompt: activeTemplate ? trendTemplateDisplayText(activeTemplate) : customPrompt.value,
     };
   };
-  const templateOptions = (selected) => `<option value="">新建或自定义模板</option>${templates.map((item) => `<option value="${escapeAttribute(item.name)}" ${item.name === selected ? "selected" : ""}>${escapeHtml(`${trendTemplateDisplayName(item)}${item.default ? localeText("（默认内置）", " (built-in default)") : item.builtin ? localeText("（内置）", " (built-in)") : ""}`)}</option>`).join("")}`;
-  const selectedTemplate = () => templates.find((item) => item.name === $("#trend-template")?.value) || null;
-  const updateTemplateAction = () => {
-    const item = selectedTemplate();
-    const button = $("#trend-template-delete");
-    if (!button) return;
-    button.disabled = !item || Boolean(item.builtin && !item.overridden);
-    button.textContent = item?.builtin
-      ? localeText("恢复内置模板", "Restore built-in template")
-      : localeText("删除当前模板", "Delete current template");
-  };
-  const selectTemplate = (name) => {
-    const item = templates.find((candidate) => candidate.name === name) || null;
-    const selector = $("#trend-template");
-    const nameInput = $("#trend-template-name");
-    const textInput = $("#trend-template-text");
-    if (selector) {
-      selector.value = item?.name || "";
-      refreshPrettySelect(selector);
-    }
-    if (nameInput) {
-      nameInput.value = item ? trendTemplateDisplayName(item) : "";
-      nameInput.readOnly = Boolean(item);
-    }
-    if (textInput) textInput.value = item ? trendTemplateDisplayText(item) : "";
-    updateTemplateAction();
+  const updateTrendPrompt = (event) => {
     preserveTrend();
+    state.draft.config.trend_analysis_prompt = state.pageData.trend.analysis_prompt;
+    markConfigurationDirty(event.target);
   };
-  const refreshTemplateOptions = (selected) => {
-    const selector = $("#trend-template");
-    if (!selector) return;
-    selector.innerHTML = templateOptions(selected);
-    selector.value = selected || "";
-    applyLocale(selector);
+  templateSelector.addEventListener("change", (event) => {
+    customPromptField.hidden = Boolean(templateSelector.value);
+    updateTrendPrompt(event);
+  });
+  customPrompt.addEventListener("input", updateTrendPrompt);
+  templateCards.addEventListener("toggle", ({ target }) => {
+    if (!templateCards.contains(target) || !target.matches("[data-trend-template-card]")) return;
+    if (target.open) openTemplateCards.add(target.dataset.trendTemplateCard);
+    else openTemplateCards.delete(target.dataset.trendTemplateCard);
+  }, true);
+  templateCards.addEventListener("input", ({ target }) => {
+    const card = target.closest("[data-trend-template-card]");
+    const draft = templateDrafts.get(card.dataset.trendTemplateCard) || {};
+    draft[target.name] = target.value;
+    templateDrafts.set(card.dataset.trendTemplateCard, draft);
+  });
+  const changeTemplateLibrary = async ({ previousName, name, text, remove = false }) => {
+    if (state.trendTemplateMutation) return;
+    const previousSettings = state.settings;
+    const path = remove ? "/api/trend/templates/delete" : "/api/trend/templates";
+    const body = remove ? { name: previousName } : { previous_name: previousName, name, text };
+    templateCards.disabled = true;
+    templateCards.setAttribute("aria-busy", "true");
+    const pending = api(path, { method: remove ? "POST" : "PUT", body });
+    state.trendTemplateMutation = pending;
+    try {
+      const result = await pending;
+      templates = Array.isArray(result.items) ? result.items : templates;
+      templateDrafts.delete(previousName);
+      openTemplateCards.delete(previousName);
+      const remainingName = remove ? previousName : name;
+      const remaining = templates.find((item) => item.name === remainingName);
+      if (remaining) openTemplateCards.add(remainingName);
+      const wasSelected = Boolean(previousName) && templateSelector.value === previousName;
+      const selected = wasSelected
+        ? remaining?.name || templates.find((item) => item.default)?.name || ""
+        : templateSelector.value;
+      if (token === state.renderToken) {
+        templateSelector.innerHTML = trendTemplateOptions(templates, selected);
+        refreshPrettySelect(templateSelector);
+        customPromptField.hidden = Boolean(selected);
+        if (wasSelected) updateTrendPrompt({ target: templateSelector });
+        templateCards.innerHTML = trendTemplateCards(templates, templateDrafts, openTemplateCards);
+        applyLocale(templateCards);
+        const remainingCard = $$("[data-trend-template-card]", templateCards)
+          .find((card) => card.dataset.trendTemplateCard === (remaining?.name || ""));
+        $("summary", remainingCard)?.focus({ preventScroll: true });
+      } else if (wasSelected && state.settings === previousSettings && state.pageData.trend?.template === previousName) {
+        const selectedTemplate = templates.find((item) => item.name === selected);
+        state.pageData.trend.template = selected;
+        state.pageData.trend.analysis_prompt = selectedTemplate
+          ? trendTemplateDisplayText(selectedTemplate) : state.pageData.trend.custom_prompt;
+        state.draft.config.trend_analysis_prompt = state.pageData.trend.analysis_prompt;
+        markConfigurationDirty(templateSelector);
+      }
+      toast(remove ? (remaining ? "已恢复内置提示词模板。" : "提示词模板已删除。") : "提示词模板已保存。", "success");
+    } catch (error) {
+      toast(localizedError(error), "error");
+    } finally {
+      state.trendTemplateMutation = null;
+      templateCards.disabled = false;
+      templateCards.removeAttribute("aria-busy");
+    }
   };
+  templateCards.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.target;
+    const previousName = form.closest("[data-trend-template-card]").dataset.trendTemplateCard;
+    const builtin = templates.find((item) => item.name === previousName && item.builtin);
+    const name = builtin?.name ?? form.elements.namedItem("name").value.trim();
+    const text = form.elements.namedItem("text").value.trim();
+    void changeTemplateLibrary({ previousName, name, text });
+  });
+  templateCards.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-trend-template-remove]");
+    if (!button) return;
+    const previousName = button.closest("[data-trend-template-card]").dataset.trendTemplateCard;
+    const item = templates.find((candidate) => candidate.name === previousName);
+    if (!item) return;
+    const name = trendTemplateDisplayName(item);
+    const confirmation = item.builtin
+      ? localeText(`确认恢复提示词模板“${name}”？`, `Restore the built-in prompt template “${name}”?`)
+      : localeText(`确认删除提示词模板“${name}”？`, `Delete prompt template “${name}”?`);
+    if (window.confirm(confirmation)) void changeTemplateLibrary({ previousName, remove: true });
+  });
   const trendCategoryChoices = () => arxivCategories().map((item) => ({ value: item.code, label: item.label }));
   const renderTrendCategories = () => {
     const host = $("#trend-categories-host", root);
@@ -2151,62 +2385,17 @@ async function renderTrend(token) {
   // 首次渲染也要绑定一次，否则“添加分类”面板里的选项点击没有反应。
   bindTrendCategories();
   ["#trend-keywords", "#trend-from", "#trend-to"].forEach((selector) => $(selector)?.addEventListener("change", preserveTrend));
-  ["#trend-sort", "#trend-max-results", "#trend-template-name", "#trend-template-text"].forEach((selector) => $(selector)?.addEventListener("change", () => {
-    preserveTrend(); markConfigurationDirty();
-  }));
+  $("#trend-sort", root).addEventListener("change", (event) => {
+    state.draft.config.trend_sort_order = event.target.value;
+    markConfigurationDirty(event.target);
+  });
+  $("#trend-max-results", root).addEventListener("input", (event) => {
+    const maxResults = Number(event.target.value);
+    if (!Number.isFinite(maxResults)) return;
+    state.draft.config.trend_max_results = Math.max(10, Math.min(5000, Math.round(maxResults)));
+    markConfigurationDirty(event.target);
+  });
   $("#trend-keywords")?.addEventListener("input", preserveTrend);
-  ["#trend-template-name", "#trend-template-text"].forEach((selector) => $(selector)?.addEventListener("input", () => {
-    preserveTrend(); markConfigurationDirty();
-  }));
-  $('[data-field="trend_generate_tldr"]', root)?.addEventListener("change", (event) => {
-    const dependent = $("#trend-tldr-dependent", root);
-    if (dependent) {
-      dependent.hidden = !event.target.checked;
-      if (event.target.checked) applyLocale(dependent);
-    }
-  });
-  $("#trend-template", root)?.addEventListener("change", (event) => {
-    selectTemplate(event.target.value);
-    markConfigurationDirty();
-  });
-  $("#trend-template-new", root)?.addEventListener("click", () => {
-    selectTemplate("");
-    markConfigurationDirty();
-  });
-  $("#trend-template-save")?.addEventListener("click", async () => {
-    const selected = selectedTemplate();
-    const name = selected?.builtin ? selected.name : $("#trend-template-name").value.trim();
-    const text = $("#trend-template-text").value.trim();
-    try {
-      const result = await api("/api/trend/templates", { method: "PUT", body: { name, text } });
-      templates = Array.isArray(result.items) ? result.items : templates;
-      refreshTemplateOptions(name);
-      selectTemplate(name);
-      markConfigurationDirty();
-      $("#trend-template-result", root).textContent = localeText("模板已保存。", "Template saved.");
-      $("#trend-template-result", root).className = "inline-result success";
-      toast("提示词模板已保存。", "success");
-    } catch (error) { toast(error.message, "error"); }
-  });
-  $("#trend-template-delete")?.addEventListener("click", async () => {
-    const name = $("#trend-template").value;
-    const item = selectedTemplate();
-    if (!name || !item) return;
-    const displayName = trendTemplateDisplayName(item);
-    const confirmation = item.builtin
-      ? localeText(`确认恢复提示词模板“${displayName}”？`, `Restore the built-in prompt template “${displayName}”?`)
-      : localeText(`确认删除提示词模板“${displayName}”？`, `Delete prompt template “${displayName}”?`);
-    if (!window.confirm(confirmation)) return;
-    try {
-      const result = await api("/api/trend/templates/delete", { method: "POST", body: { name } });
-      templates = Array.isArray(result.items) ? result.items : templates;
-      const nextName = item.builtin ? name : "";
-      refreshTemplateOptions(nextName);
-      selectTemplate(nextName);
-      markConfigurationDirty();
-      toast(item.builtin ? "已恢复内置提示词模板。" : "提示词模板已删除。", "success");
-    } catch (error) { toast(error.message, "error"); }
-  });
   const startTrend = async () => {
     preserveTrend(); const values = state.pageData.trend;
     if (!values.keywords.trim()) return toast("请填写至少一个研究关键词。", "error");
@@ -2233,21 +2422,20 @@ function updateTrendStatus(root, status) {
   const launch = $("#trend-launch", root);
   const statusHost = $("#trend-status-content", root);
   if (!launch || !statusHost) return false;
-  const launchChanged = replaceMarkupIfChanged(launch, `<div class="action-row"><button id="trend-start" class="primary-button" ${status.can_start ? "" : "disabled"}>开始运行</button></div>`);
-  const statusChanged = replaceMarkupIfChanged(statusHost, statusCard(status, { kind: "trend", liveLogOpen: liveLogOpenState(statusHost) }));
+  const launchChanged = replaceMarkupIfChanged(launch, trendLaunch(status));
+  replaceTaskStatus(statusHost, statusCard(status, { kind: "trend" }));
   if (launchChanged) applyLocale(launch);
-  if (statusChanged) {
-    bindCommon(statusHost);
-    applyLocale(statusHost);
-  }
   return true;
 }
 
 async function refreshTrendStatus(root = $("#page-root"), token = state.renderToken) {
-  if (state.page !== "trend_tasks") return;
+  if (state.page !== "trend_tasks" || token !== state.renderToken || !$("#trend-status-content", root)) return;
+  const version = beginLocalRequest("trend-status");
+  const isCurrent = () => state.page === "trend_tasks" && token === state.renderToken
+    && isCurrentLocalRequest("trend-status", version);
   try {
     const status = await fetchStatus("trend");
-    if (token !== state.renderToken || !updateTrendStatus(root, status)) return;
+    if (!isCurrent() || !updateTrendStatus(root, status)) return;
     state.pageData.trendTaskActive = Boolean(status.is_active);
     // A running trend job keeps its progress card and launch button current
     // without forcing the operator to leave and re-enter the page.
@@ -2262,7 +2450,7 @@ async function refreshTrendStatus(root = $("#page-root"), token = state.renderTo
       if (startButton) startButton._adrTrendStartHandler = start;
     }
   } catch (error) {
-    if (!isAbortError(error) && state.page === "trend_tasks") {
+    if (!isAbortError(error) && !error.sessionExpired && isCurrent()) {
       toast(localeText(`状态刷新失败：${error.message}`, `Status refresh failed: ${localizedError(error)}`), "error");
       if (state.pageData.trendTaskActive) {
         scheduleRefresh("trend", () => refreshTrendStatus(), 15000);
@@ -2284,36 +2472,40 @@ function reportGroupKey(type, source) {
   return `${type}:${source}`;
 }
 
+const REPORT_PRELOAD_DEFAULT = 50;
+const REPORT_PRELOAD_MAX = 500;
 const SCROLL_SELECT_MODELS = new Map();
 
-function scrollSelect({ id, rows, selected, label, placeholder = "—", optionAttribute, valueAttribute }) {
+function scrollSelect({ id, rows, selected, selectedItem, label, placeholder = "—", optionAttribute, valueAttribute }) {
   if (!rows.length) {
     return `<div class="scroll-select is-empty" aria-disabled="true"><span>${escapeHtml(placeholder)}</span></div>`;
   }
   SCROLL_SELECT_MODELS.set(id, { rows, label, optionAttribute, valueAttribute });
-  const active = rows.find((item) => item.id === selected);
+  const active = selectedItem || rows.find((item) => item.id === selected);
   const selectedLabel = active ? label(active) : placeholder;
   return `<details class="scroll-select" data-scroll-select="${escapeAttribute(id)}" data-selected-id="${escapeAttribute(selected || "")}"><summary><span>${escapeHtml(selectedLabel)}</span><i class="dropdown-chevron" aria-hidden="true"></i></summary><div class="scroll-select-options" role="listbox"></div></details>`;
 }
 
-function bindScrollSelects(root) {
-  $$('[data-scroll-select]', root).forEach((selector) => selector.addEventListener("toggle", () => {
-    if (!selector.open || selector.dataset.optionsLoaded) return;
-    const model = SCROLL_SELECT_MODELS.get(selector.dataset.scrollSelect);
-    if (!model) return;
-    const selected = selector.dataset.selectedId;
-    $(".scroll-select-options", selector).innerHTML = model.rows.map((item) => (
-      `<button type="button" role="option" aria-selected="${item.id === selected ? "true" : "false"}" class="${item.id === selected ? "is-selected" : ""}" ${escapeAttribute(model.optionAttribute)}="${escapeAttribute(selector.dataset.scrollSelect)}" ${escapeAttribute(model.valueAttribute)}="${escapeAttribute(item.id)}">${escapeHtml(model.label(item))}</button>`
-    )).join("");
-    selector.dataset.optionsLoaded = "1";
-    applyLocale(selector);
-  }));
+function scrollSelectOptions(selector, model, rows) {
+  const { scrollSelect: id, selectedId } = selector.dataset;
+  return rows.map((item) => {
+    const selected = item.id === selectedId;
+    return `<button type="button" role="option" tabindex="-1" aria-selected="${selected}"${selected ? ' class="is-selected"' : ""} ${escapeAttribute(model.optionAttribute)}="${escapeAttribute(id)}" ${escapeAttribute(model.valueAttribute)}="${escapeAttribute(item.id)}">${escapeHtml(model.label(item))}</button>`;
+  }).join("");
 }
 
-function reportPicker(title, icon, category, rows, selected) {
-  if (!rows.length) {
-    return `<div class="report-picker"><h3>${escapeHtml(icon)} ${escapeHtml(title)}</h3><p class="report-count">${reportCountLabel(0)}</p><p class="muted">${localeText("暂无报告", "No reports")}</p></div>`;
-  }
+function bindScrollSelects(root) {
+  $$('[data-scroll-select]', root).forEach((selector) => bindListboxDropdown(selector, { populate: () => {
+    if (selector.dataset.optionsLoaded) return;
+    const model = SCROLL_SELECT_MODELS.get(selector.dataset.scrollSelect);
+    if (!model) return;
+    $(".scroll-select-options", selector).innerHTML = scrollSelectOptions(selector, model, model.rows);
+    selector.dataset.optionsLoaded = "1";
+    applyLocale(selector);
+  } }));
+}
+
+function reportPicker(title, icon, category, rows, selected, totals = {}) {
   const groups = new Map();
   rows.forEach((row) => {
     const source = String(row.source || "unknown");
@@ -2321,6 +2513,8 @@ function reportPicker(title, icon, category, rows, selected) {
     if (!groups.has(groupKey)) groups.set(groupKey, []);
     groups.get(groupKey).push(row);
   });
+  const selectedGroup = selected ? reportGroupKey(selected.type, selected.source) : "";
+  const active = groups.has(selectedGroup);
   const selections = state.pageData.reportSelections || {};
   const body = [...groups.entries()].sort(([, leftRows], [, rightRows]) => {
     const left = `${reportTypeLabel(leftRows[0].type)}:${leftRows[0].source_label || leftRows[0].source}`;
@@ -2328,7 +2522,8 @@ function reportPicker(title, icon, category, rows, selected) {
     return left.localeCompare(right);
   }).map(([groupKey, groupRows]) => {
     const saved = selections[groupKey];
-    const selectedHere = groupRows.some((item) => item.id === selected) ? selected : (groupRows.some((item) => item.id === saved) ? saved : groupRows[0].id);
+    const selectedItem = groupKey === selectedGroup ? selected : null;
+    const selectedHere = selectedItem?.id || (groupRows.some((item) => item.id === saved) ? saved : groupRows[0].id);
     const reportType = String(groupRows[0].type || "");
     const baseSourceLabel = reportType === "keyword_trend"
       ? reportTypeLabel(reportType)
@@ -2336,17 +2531,21 @@ function reportPicker(title, icon, category, rows, selected) {
     const sourceLabel = category === "other" && reportType !== "keyword_trend"
       ? `${reportTypeLabel(reportType)} · ${baseSourceLabel}`
       : baseSourceLabel;
-    const optionLabel = (item) => category === "other"
-      ? `${reportTypeLabel(item.type)} · ${item.label}`
-      : item.label;
-    return `<div class="report-picker-group"><div class="report-select-field"><span>${escapeHtml(sourceLabel)} <small>(${groupRows.length})</small></span>${scrollSelect({ id: groupKey, rows: groupRows, selected: selectedHere, label: optionLabel, optionAttribute: "data-report-select-option", valueAttribute: "data-report-id" })}</div><button class="secondary-button compact-button report-preview-button" data-preview-group="${escapeAttribute(groupKey)}">${localeText("预览", "Preview")}</button></div>`;
+    const total = formatNumber(Number(totals.group_totals?.[groupKey] ?? groupRows.length));
+    return `<div class="report-picker-group">
+      <div class="report-select-field">
+        <span class="report-select-heading"><span>${escapeHtml(sourceLabel)}</span> <small class="report-group-count">${escapeHtml(total)}</small></span>
+        ${scrollSelect({ id: groupKey, rows: groupRows, selected: selectedHere, selectedItem, label: (item) => item.label, optionAttribute: "data-report-select-option", valueAttribute: "data-report-id" })}
+      </div>
+    </div>`;
   }).join("");
-  return `<div class="report-picker"><h3>${escapeHtml(icon)} ${escapeHtml(title)}</h3><p class="report-count">${reportCountLabel(rows.length)}</p>${body}</div>`;
-}
-
-function formatReportSize(bytes) {
-  const size = Number(bytes);
-  return Number.isFinite(size) ? `${(size / 1024).toFixed(1)} KB` : "—";
+  const count = reportCountLabel(Number(totals.category_totals?.[category] ?? rows.length));
+  return `<div class="report-picker${active ? " is-selected" : ""}">
+    <div class="report-picker-heading">
+      <h3>${escapeHtml(icon)} ${escapeHtml(title)}</h3>
+      <span class="report-count">${count}</span>
+    </div>${body}
+  </div>`;
 }
 
 function findAdjacentDailyReport(report, rows, relation) {
@@ -2366,61 +2565,35 @@ function reportInfoHtml(report) {
   const metadata = report.type === "trend" && report.metadata && Object.keys(report.metadata).length
     ? `<details class="report-metadata"><summary>报告元数据</summary><div class="metric-grid compact-metrics">${report.metadata.keyword !== undefined ? `<div class="metric-card"><p>关键词</p><strong>${escapeHtml(report.metadata.keyword)}</strong></div>` : ""}${report.metadata.date_from && report.metadata.date_to ? `<div class="metric-card"><p>时间范围</p><strong>${escapeHtml(report.metadata.date_from)} → ${escapeHtml(report.metadata.date_to)}</strong></div>` : ""}${report.metadata.total_papers !== undefined ? `<div class="metric-card"><p>论文数量</p><strong>${escapeHtml(report.metadata.total_papers)}</strong></div>` : ""}</div></details>`
     : "";
-  return `<p class="report-file-info"><strong>${escapeHtml(reportTypeLabel(report.type))}</strong> · <code>${escapeHtml(report.source)}</code> · <code>${escapeHtml(report.name)}</code> · ${escapeHtml(formatReportSize(report.size_bytes))} · ${localeText("修改时间：", "Modified:")}${escapeHtml(formatTime(report.modified_at))}</p>${metadata}`;
+  return `<div class="report-file-info report-preview-file">
+    <div class="report-preview-identity">
+      <div class="report-preview-labels">
+        <strong>${escapeHtml(reportTypeLabel(report.type))}</strong>
+        ${report.source_label || report.source ? `<span translate="no">${escapeHtml(report.source_label || report.source)}</span>` : ""}
+      </div>
+      <code class="report-preview-filename" translate="no">${escapeHtml(report.name)}</code>
+    </div>
+    <dl class="report-preview-file-stats">
+      <div><dt>文件大小</dt><dd>${escapeHtml(formatBytes(report.size_bytes ?? NaN))}</dd></div>
+      <div><dt>修改时间</dt><dd><time datetime="${escapeAttribute(report.modified_at || "")}">${escapeHtml(formatTime(report.modified_at))}</time></dd></div>
+    </dl>
+  </div>${metadata}`;
 }
 
-function normalizeReportText(value) {
-  return String(value || "").replace(/\s+/g, " ").trim().toLocaleLowerCase();
-}
+// Report preview sanitization & iframe builders live in /assets/report-preview.js.
 
-function appendReportMarkup(rawHtml, markup, closingTag) {
-  const source = String(rawHtml || "");
-  const pattern = new RegExp(`</${closingTag}\\s*>`, "i");
-  return pattern.test(source)
-    ? source.replace(pattern, `${markup}</${closingTag}>`)
-    : `${source}${markup}`;
-}
-
-function buildMarkedReportHtml(rawHtml, papers) {
-  // Reports can be several hundred KB.  Parsing one with DOMParser, mutating
-  // it and serialising it again keeps the main application thread busy for a
-  // noticeable time on lower-power NAS clients.  Keep the report document
-  // intact and let its sandboxed iframe perform the small decoration after
-  // the browser has parsed it in the iframe context instead.
-  const candidates = Array.isArray(papers)
-    ? papers.filter((paper) => paper?.title && paper?.paper_id && paper?.source)
-    : [];
-  if (!candidates.length) return { html: String(rawHtml || ""), injected: false };
-  const serializedCandidates = JSON.stringify(candidates).replaceAll("<", "\\u003c");
-  // The report iframe is deliberately isolated from the management DOM, so
-  // its small preference controls do not pass through ``applyLocale``. Pass
-  // the active labels into the injected script instead of leaving Chinese
-  // tooltips behind in an otherwise English report view.
-  const serializedLabels = JSON.stringify(state.language === "en"
-    ? { like: "Like", dislike: "Not interested" }
-    : { like: "喜欢", dislike: "不感兴趣" }).replaceAll("<", "\\u003c");
-  const style = '<style id="adr-report-mark-style">.adr-report-mark-bar{float:right;display:flex;gap:4px;margin-left:12px}.adr-report-mark-btn{border:1px solid rgba(127,127,127,.45);border-radius:8px;background:rgba(255,255,255,.78);cursor:pointer;font-size:13px;line-height:1;padding:4px 7px;color:inherit}.adr-report-mark-btn:hover{background:rgba(255,255,255,.95)}.adr-report-mark-btn.active[data-preference=like]{background:#16a34a;border-color:#16a34a;color:#fff}.adr-report-mark-btn.active[data-preference=dislike]{background:#dc2626;border-color:#dc2626;color:#fff}</style>';
-  const script = `<script>(function(){if(window.__adrReportMarks)return;window.__adrReportMarks=true;var candidates=${serializedCandidates};var labels=${serializedLabels};function normalize(value){return String(value||'').replace(/\\s+/g,' ').trim().toLocaleLowerCase();}function button(preference,current){var item=document.createElement('button');item.type='button';item.className='adr-report-mark-btn'+(preference===current?' active':'');item.dataset.preference=preference;item.title=labels[preference]||preference;item.textContent=preference==='like'?'👍':'👎';return item;}function set(bar,pref){pref=pref==='like'||pref==='dislike'?pref:'none';bar.dataset.current=pref;bar.querySelectorAll('.adr-report-mark-btn').forEach(function(item){item.classList.toggle('active',item.dataset.preference===pref);});}document.querySelectorAll('.revision-label').forEach(function(node){var text=normalize(node.textContent);if(/^v\\d+$/.test(text)||text==='↻ 重试')node.remove();});var used={};document.querySelectorAll('.card.pass,.card.fail').forEach(function(card){var cardText=normalize(card.textContent);var index=-1;for(var i=0;i<candidates.length;i+=1){if(!used[i]&&cardText.indexOf(normalize(candidates[i].title))!==-1){index=i;break;}}if(index<0)return;var field=card.querySelector('.field');if(!field)return;var paper=candidates[index];used[index]=true;var current=paper.preference==='like'||paper.preference==='dislike'?paper.preference:'none';var bar=document.createElement('div');bar.className='adr-report-mark-bar';bar.dataset.source=String(paper.source);bar.dataset.paperId=String(paper.paper_id);bar.dataset.current=current;bar.append(button('like',current),button('dislike',current));field.insertBefore(bar,field.firstChild);});window.addEventListener('message',function(event){var data=event.data||{};if(data.type!=='adr-report-mark-state')return;document.querySelectorAll('.adr-report-mark-bar').forEach(function(bar){if(bar.dataset.source===String(data.source||'')&&bar.dataset.paperId===String(data.paper_id||''))set(bar,data.preference);});});document.addEventListener('click',function(event){var item=event.target&&event.target.closest?event.target.closest('.adr-report-mark-btn'):null;if(!item)return;event.preventDefault();var bar=item.closest('.adr-report-mark-bar');if(!bar)return;var wanted=item.dataset.preference===(bar.dataset.current||'none')?'none':item.dataset.preference;set(bar,wanted);parent.postMessage({type:'adr-report-mark',source:bar.dataset.source,paper_id:bar.dataset.paperId,preference:wanted},'*');});})();</script>`;
-  return {
-    html: appendReportMarkup(appendReportMarkup(rawHtml, style, "head"), script, "body"),
-    injected: true,
-  };
-}
-
-// Report navigation re-opens the same documents, and one report body can be
-// several hundred KB.  Keep the two most recent bodies briefly so switching
-// "previous/next" does not re-download the file; the short lifetime and the
-// page-change reset keep a repaired or regenerated report from being served
-// stale.
+// Previous/next navigation can reuse the sanitized report and math assets.
+// Each preview adds its current theme and control channel to that markup.
 const REPORT_HTML_CACHE = new Map();
 const REPORT_HTML_CACHE_LIMIT = 2;
+const REPORT_HTML_CACHE_MAX_CHARS = 4 * 1024 * 1024;
 const REPORT_HTML_CACHE_TTL_MS = 90_000;
 
 function clearReportHtmlCache() {
   REPORT_HTML_CACHE.clear();
 }
 
-async function fetchReportHtml(reportId) {
+async function fetchReportHtml(reportId, reportSignal) {
   const now = Date.now();
   const cached = REPORT_HTML_CACHE.get(reportId);
   if (cached && now - cached.fetchedAt < REPORT_HTML_CACHE_TTL_MS) {
@@ -2428,26 +2601,36 @@ async function fetchReportHtml(reportId) {
     REPORT_HTML_CACHE.set(reportId, cached);
     return cached.html;
   }
-  const response = await fetch(`/api/reports/${encodeURIComponent(reportId)}/file`, {
-    credentials: "same-origin",
-    signal: state.pageRequestController?.signal,
-  });
-  if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    throw new Error(localizedString(text || "读取报告失败。"));
-  }
-  const html = await response.text();
-  REPORT_HTML_CACHE.set(reportId, { html, fetchedAt: now });
-  while (REPORT_HTML_CACHE.size > REPORT_HTML_CACHE_LIMIT) {
-    REPORT_HTML_CACHE.delete(REPORT_HTML_CACHE.keys().next().value);
+  if (cached) REPORT_HTML_CACHE.delete(reportId);
+  const signals = [state.pageRequestController?.signal, reportSignal].filter(Boolean);
+  const signal = signals.length ? AbortSignal.any(signals) : undefined;
+  const rawHtml = await api(`/api/reports/${encodeURIComponent(reportId)}/file`, { signal });
+  signal?.throwIfAborted();
+  const html = buildReportMathHtml(rawHtml);
+  if (html.length <= REPORT_HTML_CACHE_MAX_CHARS) {
+    REPORT_HTML_CACHE.set(reportId, { html, fetchedAt: Date.now() });
+    while (REPORT_HTML_CACHE.size > REPORT_HTML_CACHE_LIMIT) {
+      REPORT_HTML_CACHE.delete(REPORT_HTML_CACHE.keys().next().value);
+    }
   }
   return html;
 }
 
 function reportDirectoryMarkup(reports, selected, showNonArxiv) {
   const otherReports = Array.isArray(reports.other) ? reports.other : [];
-  const browser = section("报告浏览", `<div class="toolbar"><label class="toggle-field"><span>显示非 arXiv 来源报告</span><input id="report-non-arxiv" type="checkbox" ${showNonArxiv ? "checked" : ""}/><i></i></label><button id="reports-refresh" class="secondary-button">刷新列表</button></div><div class="report-grid">${reportPicker(localeText("每日研究", "Daily Research"), "📅", "daily", reports.daily, selected)}${reportPicker(localeText("趋势研究", "Trend Research"), "🔬", "trend", reports.trend, selected)}${reportPicker(localeText("其他报告", "Other Reports"), "🗂", "other", otherReports, selected)}</div>`, { icon: "📚" });
-  return `${browser}${selected ? '<div id="report-preview" class="loading">正在加载报告预览…</div>' : section("报告预览", '<p class="report-empty-state">尚未生成可查看的报告。</p>')}`;
+  const toolbar = `<div class="toolbar">
+    <label class="toggle-field"><span>显示非 arXiv 来源报告</span><input id="report-non-arxiv" type="checkbox" ${showNonArxiv ? "checked" : ""}/><i></i></label>
+    <div class="report-directory-actions">
+      <button id="reports-refresh" type="button" class="secondary-button">${localeText("刷新", "Refresh")}</button>
+      <button id="reports-preview" type="button" class="secondary-button" ${selected ? 'aria-controls="report-preview"' : "disabled"}>${localeText("预览", "Preview")}</button>
+    </div>
+  </div>`;
+  const browser = section("报告浏览", `${toolbar}<div class="report-grid">
+    ${reportPicker(localeText("每日研究", "Daily Research"), "📅", "daily", reports.daily, selected, reports)}
+    ${reportPicker(localeText("趋势研究", "Trend Research"), "🔬", "trend", reports.trend, selected, reports)}
+    ${reportPicker(localeText("其他报告", "Other Reports"), "🗂", "other", otherReports, selected, reports)}
+  </div>`, { icon: "📚" });
+  return `${browser}${selected ? loadingSkeleton("正在加载报告预览…", "report", "report-preview") : ""}`;
 }
 
 function updateReportPickerSelection(root, report) {
@@ -2459,6 +2642,8 @@ function updateReportPickerSelection(root, report) {
     option.classList.toggle("is-selected", active);
   });
   const selector = $$('[data-scroll-select]', root).find((item) => item.dataset.scrollSelect === groupKey);
+  const currentPicker = selector?.closest(".report-picker");
+  $$(".report-picker", root).forEach((card) => card.classList.toggle("is-selected", card === currentPicker));
   if (selector) {
     const label = $("summary > span", selector);
     const model = SCROLL_SELECT_MODELS.get(groupKey);
@@ -2468,152 +2653,507 @@ function updateReportPickerSelection(root, report) {
   }
 }
 
-function bindReportDirectory(root, reports, token) {
-  const all = [...reports.daily, ...reports.trend, ...(reports.other || [])];
-  const chooseReport = (reportId) => {
-    const report = all.find((item) => item.id === reportId);
-    if (!report) return;
-    state.pageData.selectedReport = report.id;
-    state.pageData.reportSelections[reportGroupKey(report.type, report.source)] = report.id;
-    state.reportMarkAbortController?.abort();
-    state.reportMarkAbortController = null;
-    updateReportPickerSelection(root, report);
-    const preview = $("#report-preview", root);
-    if (preview) preview.outerHTML = '<div id="report-preview" class="loading">正在加载报告预览…</div>';
-    else {
-      const directory = $("#reports-directory", root);
-      if (directory) directory.insertAdjacentHTML("beforeend", '<div id="report-preview" class="loading">正在加载报告预览…</div>');
-    }
-    loadReportPreview(report, reports, token, chooseReport);
-  };
-  $("#report-non-arxiv", root)?.addEventListener("change", (event) => {
-    state.pageData.showNonArxiv = event.target.checked;
-    state.pageData.selectedReport = "";
-    state.pageData.reportSelections = {};
-    runLocalRefresh(refreshReportsDirectory(root, token));
-  });
-  $("#reports-refresh", root)?.addEventListener("click", () => {
-    state.pageData.selectedReport = "";
-    state.pageData.reportSelections = {};
-    // An explicit refresh must re-read files the worker may have just rewritten.
-    clearReportHtmlCache();
-    runLocalRefresh(refreshReportsDirectory(root, token));
-  });
-  const directory = $("#reports-directory", root);
-  bindScrollSelects(directory);
-  directory.addEventListener("click", (event) => {
-    const button = event.target.closest?.('[data-report-select-option]');
-    if (button && directory.contains(button)) chooseReport(button.dataset.reportId);
-  });
-  $$('[data-preview-group]', root).forEach((button) => button.addEventListener("click", () => {
-    const selector = $$('[data-scroll-select]', directory).find((item) => item.dataset.scrollSelect === button.dataset.previewGroup);
-    if (selector?.dataset.selectedId) chooseReport(selector.dataset.selectedId);
-  }));
-  return chooseReport;
+function bindReportGroupPaging(directory, reports, all, showNonArxiv, signal) {
+  const pagers = new Map();
+  for (const selector of $$('[data-scroll-select]', directory)) {
+    const groupKey = selector.dataset.scrollSelect;
+    const model = SCROLL_SELECT_MODELS.get(groupKey);
+    const category = groupKey.startsWith("daily:") ? "daily" : (groupKey.startsWith("trend:") ? "trend" : "other");
+    const options = $(".scroll-select-options", selector);
+    options.dataset.loadingLabel = localeText("正在读取报告…", "Loading reports…");
+    let offset = model.rows.length;
+    let total = Number(reports.group_totals?.[groupKey] ?? offset);
+    const supportsCursor = Boolean(reports.group_cursors);
+    let cursor = reports.group_cursors?.[groupKey] || null;
+    let pending = null;
+    const hasMore = () => !signal.aborted && (supportsCursor ? Boolean(cursor) : offset < total);
+
+    const load = () => {
+      if (pending || !hasMore()) return pending;
+      const query = new URLSearchParams({ non_arxiv: showNonArxiv ? "1" : "0", group: groupKey });
+      if (cursor) query.set("cursor", cursor);
+      else query.set("offset", offset);
+      options.setAttribute("aria-busy", "true");
+      pending = api(`/api/reports?${query}`, { signal }).then((result) => {
+        if (signal.aborted) return;
+        const items = Array.isArray(result.items) ? result.items : [];
+        if (supportsCursor) {
+          cursor = result.next_cursor || null;
+        } else {
+          offset += items.length;
+          total = items.length ? Number(result.total ?? total) : offset;
+        }
+
+        // A rewritten report can move to a new position within the archive.
+        const known = new Set(model.rows.map((row) => row.id));
+        const added = items.filter((item) => {
+          if (known.has(item.id)) return false;
+          known.add(item.id);
+          return true;
+        });
+        model.rows.push(...added);
+        reports[category].push(...added);
+        all.push(...added);
+        if (added.length && selector.dataset.optionsLoaded) {
+          const fragment = document.createRange().createContextualFragment(scrollSelectOptions(selector, model, added));
+          applyLocale(fragment);
+          options.append(fragment);
+        }
+      }).finally(() => {
+        options.removeAttribute("aria-busy");
+        pending = null;
+      });
+      return pending;
+    };
+
+    const loadNearEnd = () => {
+      if (!selector.open || !hasMore() || pending) return;
+      const remaining = options.scrollHeight - options.clientHeight - options.scrollTop;
+      if (remaining <= options.clientHeight / 2) runLocalRefresh(load());
+    };
+    selector.addEventListener("toggle", loadNearEnd, { signal });
+    options.addEventListener("scroll", loadNearEnd, { passive: true, signal });
+    pagers.set(groupKey, { hasMore, load });
+  }
+  return pagers;
 }
 
-async function refreshReportsDirectory(root = $("#page-root"), token = state.renderToken) {
+function bindReportDirectory(root, reports, token, showNonArxiv, signal) {
+  const all = [...reports.daily, ...reports.trend, ...(reports.other || [])];
+  const directory = $("#reports-directory", root);
+  bindScrollSelects(directory);
+  const pagers = bindReportGroupPaging(directory, reports, all, showNonArxiv, signal);
+  const retained = new Map();
+  const retain = (report) => retained.set(reportGroupKey(report.type, report.source), report);
+  if (reports.selection) retain(reports.selection.item);
+  const find = (id) => all.find((item) => item.id === id) || [...retained.values()].find((item) => item.id === id);
+  const previewReport = (report) => {
+    const readSelection = all.some((row) => row.id === report.id) ? null : (previewSignal) => (
+      reports.selection?.item.id === report.id
+        ? reports.selection
+        : api(reportSelectionUrl(report.id, showNonArxiv), { signal: previewSignal })
+    );
+    return loadReportPreview(
+      report, reports, token, chooseReport, pagers.get(reportGroupKey(report.type, report.source)), readSelection,
+    );
+  };
+  const chooseReport = (report) => {
+    if (signal.aborted || !report) return;
+    if (!all.some((row) => row.id === report.id)) retain(report);
+    state.pageData.selectedReport = report.id;
+    state.pageData.reportSelections[reportGroupKey(report.type, report.source)] = report.id;
+    state.reportActionAbortController?.abort();
+    state.reportActionAbortController = null;
+    updateReportPickerSelection(root, report);
+    const preview = $("#report-preview", root);
+    if (preview) preview.outerHTML = loadingSkeleton("正在加载报告预览…", "report", "report-preview");
+    else directory.insertAdjacentHTML("beforeend", loadingSkeleton("正在加载报告预览…", "report", "report-preview"));
+    void previewReport(report);
+  };
+  $("#report-non-arxiv", root)?.addEventListener("change", (event) => {
+    runLocalRefresh(refreshReportsDirectory(root, token, { showNonArxiv: event.target.checked }));
+  }, { signal });
+  $("#reports-refresh", root)?.addEventListener("click", () => {
+    const showNonArxiv = Boolean($("#report-non-arxiv", root)?.checked);
+    runLocalRefresh(refreshReportsDirectory(root, token, { showNonArxiv, forceRefresh: true }));
+  }, { signal });
+  directory.addEventListener("click", (event) => {
+    const button = event.target.closest?.('[data-report-select-option]');
+    if (button && directory.contains(button)) chooseReport(find(button.dataset.reportId));
+  }, { signal });
+  $("#reports-preview", directory).addEventListener("click", () => {
+    let preview = $("#report-preview", directory);
+    if (!preview || $(".error-message", preview)) {
+      chooseReport(find(state.pageData.selectedReport));
+      preview = $("#report-preview", directory);
+    }
+    if (!preview) return;
+    const heading = $(".section-heading h2", preview) || preview;
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+    preview.scrollIntoView({ block: "start" });
+  }, { signal });
+  return previewReport;
+}
+
+function reportSelectionUrl(id, showNonArxiv) {
+  return `/api/reports?${new URLSearchParams({ selected: id, non_arxiv: showNonArxiv ? "1" : "0" })}`;
+}
+
+async function refreshReportsDirectory(root, token, {
+  showNonArxiv = Boolean(state.pageData.showNonArxiv), forceRefresh = false,
+} = {}) {
   const host = $("#reports-directory", root);
   if (!host) return;
-  const requestVersion = beginLocalRequest("reports-directory");
-  state.reportMarkAbortController?.abort();
-  state.reportMarkAbortController = null;
-  const showNonArxiv = Boolean(state.pageData.showNonArxiv);
+  host._reportRefreshController?.abort();
+  const controller = new AbortController();
+  host._reportRefreshController = controller;
+  const signal = AbortSignal.any([state.pageRequestController.signal, controller.signal]);
+  const isCurrent = () => !signal.aborted && host.isConnected && token === state.renderToken;
   beginFragmentRefresh(host, "正在读取报告目录…");
   try {
-    const reports = await api(`/api/reports?non_arxiv=${showNonArxiv ? "1" : "0"}`);
-    if (token !== state.renderToken || state.page !== "reports" || !isCurrentLocalRequest("reports-directory", requestVersion)) return;
+    const requested = state.pageData.selectedReport || "";
+    const query = new URLSearchParams({ non_arxiv: showNonArxiv ? "1" : "0", paged: "1" });
+    if (requested) query.set("selected", requested);
+    if (forceRefresh) query.set("refresh", "1");
+    const reports = await api(`/api/reports?${query}`, { signal });
+    if (!isCurrent()) return;
     const all = [...reports.daily, ...reports.trend, ...(reports.other || [])];
-    let selected = state.pageData.selectedReport;
-    if (!selected || !all.some((item) => item.id === selected)) selected = all[0]?.id || "";
-    state.pageData.selectedReport = selected;
+    let checked = requested;
+    let selection = reports.selection;
+    // The existing directory stays usable during a refresh. Honor a choice
+    // made in it while the replacement directory was in flight.
+    while (state.pageData.selectedReport && state.pageData.selectedReport !== checked) {
+      checked = state.pageData.selectedReport;
+      if (all.some((item) => item.id === checked)) break;
+      selection = await api(reportSelectionUrl(checked, showNonArxiv), { signal });
+      if (!isCurrent()) return;
+    }
+    const selectedId = state.pageData.selectedReport;
+    reports.selection = selection?.item.id === selectedId ? selection : null;
+    const report = all.find((item) => item.id === selectedId) || reports.selection?.item || all[0];
+    if (forceRefresh) clearReportHtmlCache();
+    state.reportActionAbortController?.abort();
+    state.reportActionAbortController = null;
+    state.pageData.showNonArxiv = showNonArxiv;
+    state.pageData.selectedReport = report?.id || "";
     if (!state.pageData.reportSelections) state.pageData.reportSelections = {};
+    host._reportPagingController?.abort();
+    host._reportPagingController = new AbortController();
+    const pagingSignal = AbortSignal.any([state.pageRequestController.signal, host._reportPagingController.signal]);
     SCROLL_SELECT_MODELS.clear();
-    host.innerHTML = reportDirectoryMarkup(reports, selected, showNonArxiv);
+    host.innerHTML = reportDirectoryMarkup(reports, report, showNonArxiv);
     bindCommon(host);
-    const chooseReport = bindReportDirectory(root, reports, token);
+    const previewReport = bindReportDirectory(root, reports, token, showNonArxiv, pagingSignal);
     applyLocale(host);
     // The directory is usable as soon as its metadata arrives.  Load the
     // selected report independently so a large HTML preview never freezes
     // the picker or its current scroll position.
     finishFragmentRefresh(host);
-    const report = all.find((item) => item.id === selected);
-    if (report) await loadReportPreview(report, reports, token, chooseReport);
-  } finally {
-    if (token === state.renderToken && state.page === "reports" && isCurrentLocalRequest("reports-directory", requestVersion)) {
-      finishFragmentRefresh(host);
+    if (report) await previewReport(report);
+    else {
+      state.pageData.reportImmersive = false;
+      document.body.classList.remove("has-immersive-report");
     }
+  } catch (error) {
+    if (!isCurrent()) return;
+    const filter = $("#report-non-arxiv", root);
+    if (filter) filter.checked = Boolean(state.pageData.showNonArxiv);
+    throw error;
+  } finally {
+    if (isCurrent()) finishFragmentRefresh(host);
   }
 }
 
 async function renderReports(token) {
   const root = $("#page-root");
-  root.innerHTML = `${pageHeader()}<div id="reports-directory"><div class="loading">正在读取报告目录…</div></div>`;
+  if (state.reportViewerId) {
+    root.innerHTML = `${pageHeader()}${loadingSkeleton("正在加载报告预览…", "report", "report-preview")}`;
+    const report = await api(`/api/reports/${encodeURIComponent(state.reportViewerId)}/detail`);
+    if (token !== state.renderToken) return;
+    state.pageData.selectedReport = report.id;
+    await loadReportPreview(report, null, token);
+    return;
+  }
+  root.innerHTML = `${pageHeader()}<div id="reports-directory">${loadingSkeleton("正在读取报告目录…")}</div>`;
   await refreshReportsDirectory(root, token);
 }
 
-async function loadReportPreview(report, reports, token, chooseReport) {
+function reportZoteroUnavailable() {
+  if (!secretConfigured("ZOTERO_API_KEY")) {
+    return localeText("请先配置 Zotero API Key。", "Configure a Zotero API key first.");
+  }
+  if (!state.settings?.config?.zotero_save_collection_key) {
+    return localeText("请先在 Zotero 页面选择保存目标文件夹。", "Choose a destination collection on the Zotero page first.");
+  }
+  return "";
+}
+
+async function handleReportPaperAction(port, action, report, papers) {
+  const paper = papers.find((item) => action.card_token
+    ? item.card_token === action.card_token
+    : item.paper_id && item.source === action.source && item.paper_id === action.paper_id);
+  if (!paper) return;
+  if (action.type === "adr-report-zotero-save") {
+    const identity = paper.card_token ? { card_token: paper.card_token } : { source: paper.source, paper_id: paper.paper_id };
+    const reply = (saved, title = "", unavailable = "") => port.postMessage({ type: "adr-report-zotero-state", ...identity, saved, title, unavailable });
+    const unavailable = reportZoteroUnavailable();
+    if (unavailable) {
+      reply(false, "", unavailable);
+      toast(unavailable, "error");
+      return;
+    }
+    try {
+      const result = await api("/api/zotero/save-report-paper", { method: "POST", body: { report_token: report.id, ...identity } });
+      reply(true, localeText("已收入 Zotero", "Saved to Zotero"));
+      const itemState = result.duplicate
+        ? localeText("条目已存在", "Item already existed")
+        : localeText("条目已保存", "Item saved");
+      const collection = result.collection_name || result.collection_key || "Zotero";
+      const itemKey = result.item_key ? ` (${result.item_key})` : "";
+      const pdfState = result.pdf_attached
+        ? localeText("PDF 附件已附加", "PDF attachment added")
+        : localeText("PDF 附件未附加", "PDF attachment not added");
+      const pdfMessage = result.pdf_message ? ` · ${localizedString(result.pdf_message)}` : "";
+      toast(`${localeText("Zotero：论文条目：", "Zotero: paper item: ")}${itemState} · ${collection}${itemKey}；${pdfState}${pdfMessage}`, result.pdf_attached ? "success" : "error");
+    } catch (error) {
+      reply(false);
+      toast(localizedError(error), "error");
+    }
+    return;
+  }
+  if (action.type !== "adr-report-mark" || !paper.paper_id) return;
+  if (!["like", "dislike", "none"].includes(action.preference)) return;
+  const { source, paper_id, canonical_id, version, title, authors, categories } = paper;
+  try {
+    const saved = await api("/api/preferences", {
+      method: "PUT", body: { source, paper_id, canonical_id, version, title, authors, categories, preference: action.preference },
+    });
+    paper.preference = saved.preference;
+    port.postMessage({ type: "adr-report-mark-state", source, paper_id, preference: saved.preference });
+    toast("论文偏好已保存。 ");
+  } catch (error) {
+    port.postMessage({ type: "adr-report-mark-state", source, paper_id, preference: paper.preference || "none" });
+    toast(localizedError(error), "error");
+  }
+}
+
+const REPORT_PREVIEW_ICONS = Object.freeze({
+  ...NAVIGATION_ARROWS,
+  expand: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"></path></svg>',
+  compress: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"></path></svg>',
+  external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3"></path></svg>',
+});
+
+async function loadReportPreview(report, reports, token, chooseReport, pager, readSelection) {
   const preview = $("#report-preview");
   if (!preview) return;
   const requestVersion = beginLocalRequest("report-preview");
+  state.reportActionAbortController?.abort();
+  const reportActionController = new AbortController();
+  state.reportActionAbortController = reportActionController;
+  const { signal } = reportActionController;
+  signal.addEventListener("abort", () => {
+    if (state.page !== "reports") {
+      state.pageData.reportImmersive = false;
+      document.body.classList.remove("has-immersive-report");
+    }
+  }, { once: true });
+  const isCurrent = () => !signal.aborted && preview.isConnected && token === state.renderToken
+    && state.pageData.selectedReport === report.id && isCurrentLocalRequest("report-preview", requestVersion);
   try {
-    const [html, paperResponse] = await Promise.all([
-      fetchReportHtml(report.id),
-      ["daily", "supplement"].includes(report.type)
-        ? api(`/api/reports/${encodeURIComponent(report.id)}/papers`).catch(() => ({ items: [] }))
-        : Promise.resolve({ items: [] }),
-    ]);
-    if (token !== state.renderToken || state.pageData.selectedReport !== report.id || !isCurrentLocalRequest("report-preview", requestVersion)) return;
-    const marked = buildMarkedReportHtml(html, paperResponse.items || []);
-    const navigableRows = report.type === "daily"
-      ? reports.daily
-      : (report.type === "supplement" ? (reports.other || []).filter((item) => item.type === "supplement") : []);
-    const previous = navigableRows.length ? findAdjacentDailyReport(report, navigableRows, "previous") : null;
-    const next = navigableRows.length ? findAdjacentDailyReport(report, navigableRows, "next") : null;
-    const navigation = navigableRows.length ? `<div class="report-navigation"><button class="secondary-button compact-button" data-report-nav="${previous ? escapeAttribute(previous.id) : ""}" ${previous ? "" : "disabled"}>← 上一份报告</button><button class="secondary-button compact-button" data-report-nav="${next ? escapeAttribute(next.id) : ""}" ${next ? "" : "disabled"}>下一份报告</button></div>` : "";
+    const needsControls = can("configure") && ["daily", "supplement", "trend"].includes(report.type);
+    const htmlRequest = fetchReportHtml(report.id, signal);
+    const papersRequest = needsControls
+      ? api(`/api/reports/${encodeURIComponent(report.id)}/papers`, { signal }).catch(() => null)
+      : null;
+    const [html, selection] = await Promise.all([htmlRequest, readSelection?.(signal)]);
+    if (!isCurrent()) return;
+
+    const adjacent = (direction) => readSelection ? selection?.[direction] : findAdjacentDailyReport(
+      report,
+      report.type === "daily" ? reports.daily : (reports.other || []).filter((item) => item.type === "supplement"),
+      direction,
+    );
+    const navButtons = reports && ["daily", "supplement"].includes(report.type)
+      ? `
+        <button type="button" class="secondary-button report-tool-btn report-tool-icon-only"
+          data-report-nav="previous" title="上一份报告" aria-label="上一份报告"
+          ${adjacent("previous") || (!readSelection && pager?.hasMore()) ? "" : "disabled"}>${REPORT_PREVIEW_ICONS.previous}</button>
+        <button type="button" class="secondary-button report-tool-btn report-tool-icon-only"
+          data-report-nav="next" title="下一份报告" aria-label="下一份报告"
+          ${adjacent("next") ? "" : "disabled"}>${REPORT_PREVIEW_ICONS.next}</button>
+      `
+      : "";
+    const isImmersive = Boolean(state.pageData.reportImmersive);
+    const immersiveTitle = isImmersive ? "退出沉浸阅读" : "沉浸宽屏阅读";
+    const immersiveButton = `<button type="button" id="report-immersive-toggle"
+      class="secondary-button report-tool-btn report-tool-icon-only${isImmersive ? " is-active" : ""}"
+      aria-pressed="${isImmersive}" aria-label="沉浸宽屏阅读" title="${immersiveTitle}">${isImmersive ? REPORT_PREVIEW_ICONS.compress : REPORT_PREVIEW_ICONS.expand}</button>`;
+    const viewerLink = reports
+      ? `<a id="report-open-window" class="secondary-button report-tool-btn report-tool-icon-only" href="/reports/${encodeURIComponent(report.id)}" target="_blank" rel="noopener noreferrer" title="新窗口打开" aria-label="新窗口打开">${REPORT_PREVIEW_ICONS.external}</a>`
+      : `<a class="secondary-button report-tool-btn" href="/#content/reports">${localeText("报告浏览", "Report Browser")}</a>`;
+    const previewActions = `<div class="report-preview-actions">${navButtons}${immersiveButton}${viewerLink}</div>`;
     // ``#report-preview`` starts as a loading placeholder.  Drop that class
     // once real content arrives; retaining it wraps the full preview card in
     // a second, oversized dashed border.
     preview.className = "report-preview-host";
-    preview.innerHTML = section("报告预览", `${reportInfoHtml(report)}${navigation}<iframe class="report-frame" sandbox="allow-scripts allow-popups" referrerpolicy="no-referrer" title="报告预览"></iframe>`);
+    preview.innerHTML = section(
+      "报告预览",
+      `${reportInfoHtml(report)}<iframe class="report-frame" sandbox="allow-scripts allow-popups" referrerpolicy="no-referrer" title="报告预览"></iframe>`,
+      { className: `report-preview-card${isImmersive ? " is-immersive" : ""}`, actions: previewActions },
+    );
+    document.body.classList.toggle("has-immersive-report", isImmersive);
+    const card = $(".report-preview-card", preview);
+    const immersiveToggle = $("#report-immersive-toggle", preview);
+    const setImmersive = (nextState) => {
+      const enabled = Boolean(nextState);
+      state.pageData.reportImmersive = enabled;
+      card?.classList.toggle("is-immersive", enabled);
+      document.body.classList.toggle("has-immersive-report", enabled);
+      if (immersiveToggle) {
+        immersiveToggle.classList.toggle("is-active", enabled);
+        immersiveToggle.setAttribute("aria-pressed", String(enabled));
+        const tip = enabled ? "退出沉浸阅读" : "沉浸宽屏阅读";
+        state.originalAttributes.get(immersiveToggle)?.set("title", tip);
+        immersiveToggle.title = localizedString(tip);
+        immersiveToggle.innerHTML = enabled ? REPORT_PREVIEW_ICONS.compress : REPORT_PREVIEW_ICONS.expand;
+      }
+    };
+    immersiveToggle?.addEventListener("click", () => setImmersive(!state.pageData.reportImmersive));
+    window.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && state.pageData.reportImmersive) setImmersive(false);
+    }, { signal });
     const frame = $(".report-frame", preview);
-    frame.srcdoc = marked.html;
-    $$('[data-report-nav]', preview).forEach((button) => button.addEventListener("click", () => {
-      if (button.dataset.reportNav) chooseReport(button.dataset.reportNav);
-    }));
-    applyLocale(preview);
-    if (["daily", "supplement"].includes(report.type) && marked.injected) {
-      const markAbortController = new AbortController();
-      state.reportMarkAbortController = markAbortController;
-      window.addEventListener("message", async function onReportMark(event) {
-        if (event.source !== frame.contentWindow) return;
-        const action = event.data || {};
-        if (action.type !== "adr-report-mark") return;
-        const paper = (paperResponse.items || []).find((item) => String(item.source) === String(action.source || "") && String(item.paper_id) === String(action.paper_id || ""));
-        if (!paper || !["like", "dislike", "none"].includes(action.preference)) return;
+    async function navigateReport(button) {
+      const direction = button.dataset.reportNav;
+      let target = adjacent(direction);
+      if (!target && direction === "previous" && !readSelection && pager?.hasMore()) {
+        button.disabled = true;
         try {
-          const saved = await api("/api/preferences", { method: "PUT", body: { ...paper, preference: action.preference } });
-          paper.preference = saved.preference;
-          frame.contentWindow?.postMessage({ type: "adr-report-mark-state", source: paper.source, paper_id: paper.paper_id, preference: saved.preference }, "*");
-          toast("论文偏好已保存。 ");
-        } catch (error) {
-          frame.contentWindow?.postMessage({ type: "adr-report-mark-state", source: paper.source, paper_id: paper.paper_id, preference: paper.preference || "none" }, "*");
-          toast(localizedError(error), "error");
+          await pager.load();
+        } finally {
+          target = adjacent(direction);
+          button.disabled = !target && !pager.hasMore();
         }
-      }, { signal: markAbortController.signal });
+      }
+      if (target && isCurrent()) chooseReport(target);
     }
+    $$('[data-report-nav]', preview).forEach((button) => button.addEventListener("click", () => runLocalRefresh(navigateReport(button))));
+    applyLocale(preview);
+    // The sandbox has an opaque origin. Authenticate its ready message and
+    // send paper data on a port tied to the original report document.
+    let controlsToken = needsControls ? crypto.getRandomValues(new Uint32Array(4)).join("-") : "";
+    window.addEventListener("message", async (event) => {
+      if (!isCurrent() || event.source !== frame.contentWindow || event.origin !== "null") return;
+      const action = event.data || {};
+      if (action.type === "adr-report-open-arxiv") {
+        if (navigator.userActivation?.isActive === false) return;
+        const url = reportArxivUrl(action.url);
+        if (url) window.open(url, "_blank", "noopener,noreferrer");
+        return;
+      }
+      const [port] = event.ports;
+      if (action.type !== "adr-report-controls-ready" || !port || !controlsToken || action.token !== controlsToken) return;
+      controlsToken = "";
+      signal.addEventListener("abort", () => port.close(), { once: true });
+      const response = await papersRequest;
+      const papers = Array.isArray(response?.items)
+        ? response.items.filter((paper) => paper?.source && (paper.paper_id || paper.card_token))
+        : [];
+      if (!isCurrent()) {
+        port.close();
+        return;
+      }
+      port.onmessage = ({ data }) => {
+        if (data && isCurrent() && can("configure")) void handleReportPaperAction(port, data, report, papers);
+      };
+      port.postMessage({
+        candidates: papers.map(({ title, url, card_index, source, paper_id, card_token, preference }) => (
+          { title, url, card_index, source, paper_id, card_token, preference }
+        )),
+        labels: {
+          favorite: localeText("收藏论文", "Favorite paper"),
+          like: localeText("喜欢", "Like"),
+          dislike: localeText("不感兴趣", "Not interested"),
+          zotero: localeText("收入 Zotero", "Save to Zotero"),
+          preferenceUnavailable: localeText("缺少记录偏好所需的论文标识。", "A paper identifier is required to record preferences."),
+          preferenceReadFailed: localeText("暂时无法读取偏好，请刷新报告后重试。", "Paper preferences are temporarily unavailable. Refresh the report to retry."),
+          unavailable: response
+            ? localeText("无法识别这张卡片的论文。", "This card could not be matched to a paper.")
+            : localeText("论文操作加载失败，请刷新报告。", "Paper actions could not load. Refresh the report to retry."),
+        },
+        zoteroAvailable: !reportZoteroUnavailable(),
+      });
+    }, { signal });
+    frame.addEventListener("load", () => syncReportAppearance(frame), { signal });
+    frame.srcdoc = buildReportPreviewHtml(html, controlsToken);
   } catch (error) {
+    if (!isCurrent() || isAbortError(error)) return;
+    reportActionController.abort();
+    state.pageData.reportImmersive = false;
+    document.body.classList.remove("has-immersive-report");
     preview.className = "report-preview-host";
     preview.innerHTML = section("报告预览", `<p class="error-message">${escapeHtml(localizedError(error))}</p>`);
     applyLocale(preview);
   }
 }
 
+function favoritePaperTitle(row) {
+  const fallback = String(row.source || "").toLowerCase() === "arxiv" && row.paper_id
+    ? `https://arxiv.org/abs/${row.paper_id}`
+    : null;
+  const url = safeExternalUrl(row.url) || fallback;
+  return url
+    ? `<a href="${escapeAttribute(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(row.title || row.paper_id)}</a>`
+    : escapeHtml(row.title || row.paper_id);
+}
+
+// Inner content of #favorite-papers-region. The region itself is rendered by
+// renderFavorites() so that paging replaces its content instead of nesting a
+// second element with the same id.
+function favoritePapersMarkup(data, limit) {
+  const likedRows = Array.isArray(data.liked) ? data.liked : [];
+  const pager = remotePager({
+    total: Number(data.liked_total ?? data.counts?.like ?? likedRows.length), offset: Number(data.liked_offset ?? 0),
+    count: likedRows.length, limit, prevId: "favorite-page-prev", nextId: "favorite-page-next",
+  });
+  let list = '<p class="empty-state">暂无收藏论文。</p>';
+  if (likedRows.length) {
+    const columns = [
+      { label: "收藏时间", value: (row) => formatTime(row.updated_at) },
+      { label: "论文", html: favoritePaperTitle },
+      { label: "来源", html: (row) => `<span class="source-badge">${escapeHtml(row.source || "—")}</span>` },
+      { label: "论文标识", html: (row) => `<code class="paper-identifier">${escapeHtml(row.paper_id || "—")}</code>` },
+    ];
+    const head = columns.map((column) => `<th>${escapeHtml(column.label)}</th>`).join("");
+    const body = likedRows.map((row) => `<tr>${columns.map((column) => `<td><span class="table-cell-label">${escapeHtml(column.label)}</span>${column.html ? column.html(row) : escapeHtml(column.value(row))}</td>`).join("")}</tr>`).join("");
+    // Same card structure as pagedTableMarkup() so the favourite-specific
+    // column, link and narrow-width rules in app.css keep applying.
+    list = `<div class="favorite-papers-table"><div class="table-wrap">${tableScroll(`<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`)}${pager}</div></div>`;
+  }
+  return list;
+}
+
+async function loadFavoritePage(root, token, offset, limit) {
+  const host = $("#favorite-papers-region", root);
+  if (!host) return;
+  const isCurrent = () => host.isConnected && token === state.renderToken && state.page === "favorites";
+  host.innerHTML = loadingSkeleton("正在读取收藏论文…", "table");
+  applyLocale(host);
+  try {
+    const data = await api(`/api/favorites?offset=${offset}&limit=${limit}`);
+    if (!isCurrent()) return;
+    state.pageData.favoriteOffset = Number(data.liked_offset ?? offset);
+    state.pageData.favoritePageSize = limit;
+    host.innerHTML = favoritePapersMarkup(data, limit);
+    bindFavoritePaperPager(root, token, limit);
+    applyLocale(host);
+  } catch (error) {
+    if (!isCurrent() || isAbortError(error) || error.sessionExpired) return;
+    host.innerHTML = `<p class="error-message">${escapeHtml(localizedError(error))}</p><div class="action-row"><button id="favorite-page-retry" type="button" class="secondary-button compact-button">重试</button></div>`;
+    $("#favorite-page-retry", host)?.addEventListener("click", () => loadFavoritePage(root, token, offset, limit));
+    applyLocale(host);
+  }
+}
+
+function bindFavoritePaperPager(root, token, limit) {
+  const host = $("#favorite-papers-region", root);
+  if (!host) return;
+  const offset = Number(state.pageData.favoriteOffset || 0);
+  bindPageSize(host, (size) => loadFavoritePage(root, token, 0, size));
+  $("#favorite-page-prev", host)?.addEventListener("click", () => loadFavoritePage(root, token, Math.max(0, offset - limit), limit));
+  $("#favorite-page-next", host)?.addEventListener("click", () => loadFavoritePage(root, token, offset + limit, limit));
+}
+
 async function renderFavorites(token) {
   const root = $("#page-root");
-  root.innerHTML = `${pageHeader()}<div class="loading">正在读取收藏数据…</div>`;
-  const data = await api("/api/favorites");
+  root.innerHTML = `${pageHeader()}${loadingSkeleton("正在读取收藏数据…")}`;
+  const offset = Math.max(0, Number(state.pageData.favoriteOffset || 0));
+  const limit = state.pageData.favoritePageSize || DEFAULT_PAGE_SIZE;
+  const data = await api(`/api/favorites?offset=${offset}&limit=${limit}`);
   if (token !== state.renderToken) return;
+  state.pageData.favoriteOffset = Number(data.liked_offset ?? offset);
   const settingsCard = favoritesSettingsCard();
   if (!data.available) {
     root.innerHTML = `${pageHeader()}${section("收藏", '<p class="empty-state">SQLite 数据库尚未创建；运行一次每日研究或导入历史后即可查看。</p>', { icon: "⭐" })}${divider()}${settingsCard}`;
@@ -2621,35 +3161,19 @@ async function renderFavorites(token) {
     const likeCount = Number(data.counts?.like || 0);
     const dislikeCount = Number(data.counts?.dislike || 0);
     if (!likeCount && !dislikeCount) {
-      root.innerHTML = `${pageHeader()}${section("收藏", '<p class="empty-state">尚未标记论文。可直接在每日研究报告的论文卡片中使用 👍 或 👎。</p>', { icon: "⭐" })}${divider()}${settingsCard}`;
+      root.innerHTML = `${pageHeader()}${section("收藏", '<p class="empty-state">尚未标记论文。可在每日研究报告的论文卡片中标记收藏或不喜欢。</p>', { icon: "⭐" })}${divider()}${settingsCard}`;
     } else {
-      const likedRows = Array.isArray(data.liked) ? data.liked : [];
-      const paperTitle = (row) => {
-        const fallback = String(row.source || "").toLowerCase() === "arxiv" && row.paper_id
-          ? `https://arxiv.org/abs/${row.paper_id}`
-          : null;
-        const url = safeExternalUrl(row.url) || fallback;
-        return url
-          ? `<a href="${escapeAttribute(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(row.title || row.paper_id)}</a>`
-          : escapeHtml(row.title || row.paper_id);
-      };
-      const likedList = likedRows.length
-        ? `<p class="hint-text">按标记时间倒序展示；点击标题可打开论文页面。</p><div class="favorite-papers-table">${pagedTable("favorite-papers", [
-          { label: "收藏时间", value: (row) => formatTime(row.updated_at) },
-          { label: "论文", html: paperTitle },
-          { label: "来源", value: (row) => row.source || "—" },
-          { label: "论文标识", value: (row) => row.paper_id || "—" },
-        ], likedRows, { empty: "暂无 👍 收藏论文。" })}</div>`
-        : '<p class="empty-state">暂无 👍 收藏论文。</p>';
-      root.innerHTML = `${pageHeader()}${section("收藏的论文", `${metrics([{ label: "👍 收藏", value: formatNumber(likeCount), help: "正向偏好" }, { label: "👎 不喜欢", value: formatNumber(dislikeCount), help: "负向偏好" }])}${likedList}`, { icon: "⭐" })}${divider()}${section("收藏画像", `<div class="form-grid two"><div><p class="scroll-list-label">收藏作者 Top</p>${nativeScrollTable([{ label: "作者", key: "name" }, { label: "收藏次数", key: "count" }], data.authors || [], { empty: "暂无收藏作者统计", visibleRows: 10 })}</div><div><p class="scroll-list-label">收藏关键词</p>${nativeScrollTable([{ label: "关键词", key: "keyword" }, { label: "次数", key: "count" }], data.keywords || [], { empty: "暂无收藏关键词统计", visibleRows: 10 })}</div></div>`, { icon: "🧩" })}${divider()}${settingsCard}`;
+      root.innerHTML = `${pageHeader()}${section("收藏的论文", `${metrics([{ label: "👍 收藏", value: formatNumber(likeCount) }, { label: "👎 不喜欢", value: formatNumber(dislikeCount) }])}<div id="favorite-papers-region">${favoritePapersMarkup(data, limit)}</div>`, { icon: "⭐" })}${divider()}${section("收藏画像", `<div class="form-grid two"><div><p class="scroll-list-label">收藏作者 Top</p>${nativeScrollTable([{ label: "作者", key: "name" }, { label: "收藏次数", key: "count" }], data.authors || [], { empty: "暂无收藏作者统计", visibleRows: 10 })}</div><div><p class="scroll-list-label">收藏关键词</p>${nativeScrollTable([{ label: "关键词", key: "keyword" }, { label: "次数", key: "count" }], data.keywords || [], { empty: "暂无收藏关键词统计", visibleRows: 10 })}</div></div>`, { icon: "🧩" })}${divider()}${settingsCard}`;
     }
   }
   bindCommon(root);
   bindFavoriteActions(root);
+  bindFavoritePaperPager(root, token, limit);
 }
 
 function favoritesSettingsCard() {
-  return section("收藏设置", `${field({ label: "自动收藏及格论文", key: "auto_favorite_qualified_papers", type: "checkbox", fallback: true })}<div class="action-row"><button id="favorite-collect-qualified" type="button" class="primary-button">收藏所有通过论文</button></div>`, { icon: "⚙️", saveHint: false });
+  if (!can("configure")) return "";
+  return section("自动收藏及格论文", `<div class="action-row"><button id="favorite-collect-qualified" type="button" class="primary-button">收藏所有通过论文</button></div>`, { icon: "⚙️", saveHint: true, toggle: field({ label: "自动收藏及格论文", key: "auto_favorite_qualified_papers", type: "checkbox", fallback: true, compact: true }) });
 }
 
 function qualifiedFavoritesMessage(result) {
@@ -2667,7 +3191,10 @@ async function collectQualifiedFavorites(button) {
   try {
     const result = await api("/api/favorites/collect", { method: "POST", body: {} });
     toast(qualifiedFavoritesMessage(result), "success");
-    if (state.page === "favorites") await renderFavorites(state.renderToken);
+    if (state.page === "favorites") {
+      state.pageData.favoriteOffset = 0;
+      await renderFavorites(state.renderToken);
+    }
   } catch (error) {
     toast(error.message, "error");
   } finally {
@@ -2684,14 +3211,26 @@ function bindFavoriteActions(root) {
   });
 }
 
+function remotePager({ total, offset, count, limit, prevId, nextId }) {
+  const totalCount = Math.max(Number(total) || 0, offset + count);
+  const start = count ? offset + 1 : 0;
+  const end = offset + count;
+  const range = `${formatNumber(start)}–${formatNumber(end)}`;
+  return pagerMarkup({
+    size: limit, position: localeText(`第 ${range} 条`, `Showing ${range}`), detail: pagerCountLabel(totalCount),
+    previous: { attribute: "id", value: prevId, disabled: offset <= 0 },
+    next: { attribute: "id", value: nextId, disabled: end >= totalCount || !count },
+  });
+}
+
 function pagedItemsMarkup(id, items, empty = "暂无数据") {
-  const entry = state.tables[id] || { size: 5, page: 0 };
+  const entry = state.tables[id] || { size: DEFAULT_PAGE_SIZE, page: 0 };
   state.tables[id] = entry;
   const pages = Math.max(1, Math.ceil(items.length / entry.size));
   entry.page = Math.min(entry.page, pages - 1);
   const visible = items.slice(entry.page * entry.size, (entry.page + 1) * entry.size);
   if (!items.length) return `<p class="empty-state">${escapeHtml(empty)}</p>`;
-  return `${visible.join("")}<div class="pager"><label>${localeText("每页", "Rows per page")}<select data-table-size="${escapeAttribute(id)}"><option value="5" ${entry.size === 5 ? "selected" : ""}>${pageSizeLabel(5)}</option><option value="10" ${entry.size === 10 ? "selected" : ""}>${pageSizeLabel(10)}</option></select></label><span>${pagerSummary(entry.page + 1, pages, items.length)}</span><button class="secondary-button compact-button" data-table-prev="${escapeAttribute(id)}" ${entry.page === 0 ? "disabled" : ""}>${localeText("上一页", "Previous")}</button><button class="secondary-button compact-button" data-table-next="${escapeAttribute(id)}" ${entry.page >= pages - 1 ? "disabled" : ""}>${localeText("下一页", "Next")}</button></div>`;
+  return visible.join("") + localPager(id, entry, pages, items.length);
 }
 
 function pagedItems(key, items, empty = "暂无数据") {
@@ -2709,6 +3248,7 @@ function searchParamsFromState() {
   if (values.completed_to) params.set("completed_to", values.completed_to);
   if (values.min_score) params.set("min_score", values.min_score);
   if (values.liked_only) params.set("liked_only", "true");
+  params.set("summary", "1");
   return params;
 }
 
@@ -2727,43 +3267,110 @@ function sourceVariantCard(variant) {
   return `<article class="paper-variant"><h4>${escapeHtml(variant.source || "—")} · ${escapeHtml(formatTime(variant.completed_at) || localeText("未完成", "Incomplete"))}</h4>${statuses ? `<p class="muted">${escapeHtml(statuses)}</p>` : ""}${variant.tldr ? `<p><strong>TL;DR：</strong>${escapeHtml(variant.tldr)}</p>` : ""}${variant.abstract_cn ? `<p><strong>中文摘要：</strong>${escapeHtml(variant.abstract_cn)}</p>` : ""}${variant.extracted_keywords?.length ? `<p><strong>关键词：</strong>${escapeHtml(variant.extracted_keywords.join(" · "))}</p>` : ""}${analysis}${variant.last_error ? `<p class="error-message">${escapeHtml(localeText("问题：", "Issue: "))}${escapeHtml(variant.last_error)}</p>` : ""}${url || pdfUrl ? `<p>${url ? `<a href="${escapeAttribute(url)}" target="_blank" rel="noopener noreferrer">论文页面</a>` : ""}${url && pdfUrl ? " · " : ""}${pdfUrl ? `<a href="${escapeAttribute(pdfUrl)}" target="_blank" rel="noopener noreferrer">PDF</a>` : ""}</p>` : ""}${variant.report_path ? `<p class="muted">${escapeHtml(localeText("报告路径：", "Report path: "))}${escapeHtml(variant.report_path)}</p>` : ""}</article>`;
 }
 
-function paperCard(item) {
-  const score = item.total_score !== null && item.total_score !== undefined && item.total_score !== "" && Number.isFinite(Number(item.total_score)) ? Number(item.total_score).toFixed(1) : "—";
-  const badge = item.is_qualified === true ? "🟢" : item.is_qualified === false ? "⚪" : "·";
-  const sources = (item.sources || [item.source]).filter(Boolean).join(", ");
-  const preference = item.preference === "like" ? " 👍" : item.preference === "dislike" ? " 👎" : "";
+function paperDetailsMarkup(item) {
   const url = safeExternalUrl(item.url);
   const pdfUrl = safeExternalUrl(item.pdf_url);
+  const variants = (item.variants || []).map(sourceVariantCard).join("");
+  return `${item.authors?.length ? `<p><strong>作者：</strong>${escapeHtml(item.authors.slice(0, 12).join(", "))}</p>` : ""}${item.tldr ? `<p><strong>TL;DR：</strong>${escapeHtml(item.tldr)}</p>` : ""}${(item.merged_keywords || item.extracted_keywords)?.length ? `<p><strong>合并关键词：</strong>${escapeHtml((item.merged_keywords || item.extracted_keywords).join(" · "))}</p>` : ""}${item.categories?.length ? `<p class="muted">${escapeHtml(localeText("分类：", "Categories: "))}${escapeHtml(item.categories.join(" "))}</p>` : ""}${url || pdfUrl ? `<p>${url ? `<a href="${escapeAttribute(url)}" target="_blank" rel="noopener noreferrer">arXiv / 论文页面</a>` : ""}${url && pdfUrl ? " ｜ " : ""}${pdfUrl ? `<a href="${escapeAttribute(pdfUrl)}" target="_blank" rel="noopener noreferrer">PDF</a>` : ""}</p>` : ""}${variants ? `<div class="paper-variants"><h3>来源变体</h3>${variants}</div>` : ""}`;
+}
+
+function paperCard(item, summaryOnly) {
+  const score = item.total_score !== null && item.total_score !== undefined && item.total_score !== "" && Number.isFinite(Number(item.total_score)) ? Number(item.total_score).toFixed(1) : "—";
+  const qualification = item.is_qualified === true
+    ? localeText("已通过", "Qualified")
+    : item.is_qualified === false
+      ? localeText("未通过", "Not qualified")
+      : localeText("未评分", "Unscored");
+  const preference = item.preference === "like"
+    ? localeText("已收藏", "Favorited")
+    : item.preference === "dislike" ? localeText("不喜欢", "Disliked") : "";
+  const badges = `<span class="paper-status${item.is_qualified === true ? " is-positive" : ""}">${escapeHtml(qualification)}</span>${preference ? `<span class="paper-status${item.preference === "like" ? " is-positive" : ""}">${escapeHtml(preference)}</span>` : ""}`;
+  const sources = (item.sources || [item.source]).filter(Boolean).join(", ");
   const metadata = [
     localeText(`来源：${sources || "—"}`, `Source: ${sources || "—"}`),
     localeText(`完成：${formatTime(item.completed_at) || "—"}`, `Completed: ${formatTime(item.completed_at) || "—"}`),
     item.published_date ? localeText(`发布：${item.published_date}`, `Published: ${item.published_date}`) : "",
     item.strategy_id ? localeText(`策略：${item.strategy_id}`, `Strategy: ${item.strategy_id}`) : "",
   ].filter(Boolean).join(" ｜ ");
-  const variants = (item.variants || []).map(sourceVariantCard).join("");
-  return `<details class="paper-card"><summary><span class="score-pill">${score}</span><strong>${badge} ${escapeHtml(item.title)}${preference}</strong><small>${escapeHtml(metadata)}</small></summary><div class="paper-content">${item.authors?.length ? `<p><strong>作者：</strong>${escapeHtml(item.authors.slice(0, 12).join(", "))}</p>` : ""}${item.tldr ? `<p><strong>TL;DR：</strong>${escapeHtml(item.tldr)}</p>` : ""}${(item.merged_keywords || item.extracted_keywords)?.length ? `<p><strong>合并关键词：</strong>${escapeHtml((item.merged_keywords || item.extracted_keywords).join(" · "))}</p>` : ""}${item.categories?.length ? `<p class="muted">${escapeHtml(localeText("分类：", "Categories: "))}${escapeHtml(item.categories.join(" "))}</p>` : ""}${url || pdfUrl ? `<p>${url ? `<a href="${escapeAttribute(url)}" target="_blank" rel="noopener noreferrer">arXiv / 论文页面</a>` : ""}${url && pdfUrl ? " ｜ " : ""}${pdfUrl ? `<a href="${escapeAttribute(pdfUrl)}" target="_blank" rel="noopener noreferrer">PDF</a>` : ""}</p>` : ""}${variants ? `<div class="paper-variants"><h3>来源变体</h3>${variants}</div>` : ""}</div></details>`;
+  return `<details class="paper-card"><summary><span class="score-pill">${score}</span><strong>${escapeHtml(item.title)}</strong><small class="paper-statuses">${badges}</small><small>${escapeHtml(metadata)}</small></summary><div class="paper-content">${summaryOnly ? "" : paperDetailsMarkup(item)}</div></details>`;
+}
+
+function bindPaperDetail(card, item) {
+  const content = $(".paper-content", card);
+  const query = new URLSearchParams({ source: item.source || "", paper_id: item.paper_id || "" });
+  const endpoint = `/api/papers/${encodeURIComponent(item.entity_id)}?${query}`;
+  let loading = false;
+  let loaded = false;
+  async function load() {
+    if (!card.open || loading || loaded) return;
+    loading = true;
+    content.innerHTML = '<p class="muted" role="status">正在读取论文详情…</p>';
+    applyLocale(content);
+    try {
+      const detail = await api(endpoint);
+      if (!card.isConnected) return;
+      content.innerHTML = paperDetailsMarkup(detail);
+      loaded = true;
+    } catch (error) {
+      if (!card.isConnected || isAbortError(error) || error.sessionExpired) return;
+      const retry = error.status === 404 ? "" : '<button type="button" class="secondary-button compact-button">重试</button>';
+      content.innerHTML = `<p class="error-message" role="alert">${escapeHtml(localizedError(error))}</p>${retry}`;
+      $("button", content)?.addEventListener("click", load);
+    } finally {
+      loading = false;
+    }
+    applyLocale(content);
+  }
+  card.addEventListener("toggle", load);
+}
+
+const PAPER_SEARCH_UNAVAILABLE = '<p class="info-box">SQLite 数据库尚未创建；运行一次每日研究或导入历史后即可检索。</p>';
+
+function setPaperSearchSources(select, sources) {
+  if (!Array.isArray(sources)) return;
+  const selected = select.value;
+  const options = [...sources];
+  if (selected && !options.includes(selected)) options.unshift(selected);
+  if (select.options.length === options.length + 1
+      && options.every((source, index) => source === select.options[index + 1].value)) return;
+  select.replaceChildren(select.options[0], ...options.map((source) => new Option(source, source)));
+  select.value = selected;
 }
 
 async function renderPaperSearch(token) {
   const root = $("#page-root");
   const values = state.pageData.search || { query: "", source: "", completed_from: "", completed_to: "", min_score: "", liked_only: false, page: 0, size: 20 };
-  root.innerHTML = `${pageHeader()}${section("检索条件", `<div class="form-grid two"><label class="form-field"><span>关键词</span><input id="search-query" value="${escapeAttribute(values.query)}" placeholder="标题、摘要、TL;DR 或关键词" /></label><label class="form-field"><span>来源</span><select id="search-source"><option value="">全部来源</option></select></label><label class="form-field"><span>完成日期开始</span><input id="search-from" type="date" value="${escapeAttribute(values.completed_from)}" /></label><label class="form-field"><span>完成日期结束</span><input id="search-to" type="date" value="${escapeAttribute(values.completed_to)}" /></label><label class="form-field"><span>最低分数</span><input id="search-score" type="number" step="0.5" value="${escapeAttribute(values.min_score)}" /></label><label class="toggle-field"><span>仅收藏论文</span><input id="search-liked" type="checkbox" ${values.liked_only ? "checked" : ""}/><i></i></label></div><div class="action-row"><button id="search-run" class="primary-button">搜索</button></div>`, { icon: "🔍" })}<div id="search-results"></div>`;
-  const sourceSelect = $("#search-source");
+  const selectedSource = values.source ? `<option value="${escapeAttribute(values.source)}" selected>${escapeHtml(values.source)}</option>` : "";
+  root.innerHTML = `${pageHeader()}${section("检索条件", `<div class="form-grid two"><label class="form-field"><span>关键词</span><input id="search-query" value="${escapeAttribute(values.query)}" placeholder="标题、摘要、TL;DR 或关键词" /></label><label class="form-field"><span>来源</span><select id="search-source"><option value="">全部来源</option>${selectedSource}</select></label><label class="form-field"><span>完成日期开始</span><input id="search-from" type="date" value="${escapeAttribute(values.completed_from)}" /></label><label class="form-field"><span>完成日期结束</span><input id="search-to" type="date" value="${escapeAttribute(values.completed_to)}" /></label><label class="form-field"><span>最低分数</span><input id="search-score" type="number" step="0.5" value="${escapeAttribute(values.min_score)}" /></label><label class="toggle-field"><span>仅收藏论文</span><input id="search-liked" type="checkbox" ${values.liked_only ? "checked" : ""}/><i></i></label></div><div class="action-row"><button id="search-run" class="primary-button">搜索</button></div>`, { icon: "🔍" })}<div id="search-results"></div>`;
+  const sourceSelect = $("#search-source", root);
+  const target = $("#search-results", root);
+  const button = $("#search-run", root);
   decorateNativeSelects(root);
-  try {
-    const sourceProbe = await api("/api/papers?limit=5&offset=0");
-    if (token !== state.renderToken) return;
-    if (!sourceProbe.available) {
-      root.innerHTML = `${pageHeader()}${section("论文检索", '<p class="info-box">SQLite 数据库尚未创建；运行一次每日研究或导入历史后即可检索。</p>', { icon: "🔍" })}`;
-      return;
-    }
-    sourceSelect.insertAdjacentHTML("beforeend", (sourceProbe.sources || []).map((source) => `<option value="${escapeAttribute(source)}" ${values.source === source ? "selected" : ""}>${escapeHtml(source)}</option>`).join(""));
-    if (values.executed) await loadSearchResults(token);
-  } catch (error) { $("#search-results").innerHTML = `<p class="error-message">${escapeHtml(error.message)}</p>`; }
-  $("#search-run").addEventListener("click", () => {
+  button.addEventListener("click", () => {
     state.pageData.search = { ...values, query: $("#search-query").value, source: sourceSelect.value, completed_from: $("#search-from").value, completed_to: $("#search-to").value, min_score: $("#search-score").value, liked_only: $("#search-liked").checked, page: 0, size: values.size, executed: true };
-    loadSearchResults(token);
+    void loadSearchResults(token);
   });
+  $("#search-query", root).addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (!event.repeat) button.click();
+  });
+  if (values.executed) return loadSearchResults(token);
+
+  const sourcesVersion = beginLocalRequest("search-sources");
+  try {
+    const result = await api("/api/papers?sources_only=1");
+    if (token !== state.renderToken || !isCurrentLocalRequest("search-sources", sourcesVersion)) return;
+    if (result.available) setPaperSearchSources(sourceSelect, result.sources);
+    else if (!state.pageData.search?.executed) {
+      target.innerHTML = PAPER_SEARCH_UNAVAILABLE;
+      applyLocale(target);
+    }
+  } catch (error) {
+    if (token !== state.renderToken || state.pageData.search?.executed) return;
+    target.innerHTML = `<p class="error-message">${escapeHtml(error.message)}</p>`;
+    applyLocale(target);
+  }
 }
 
 async function loadSearchResults(token) {
@@ -2772,24 +3379,37 @@ async function loadSearchResults(token) {
   // may write the result list, otherwise an earlier response can replace a
   // later page while the pager state has already moved on.
   const requestVersion = beginLocalRequest("search-results");
-  target.innerHTML = '<div class="loading">正在检索 SQLite 历史库…</div>';
+  target.innerHTML = loadingSkeleton("正在检索 SQLite 历史库…");
   applyLocale(target);
   try {
     const values = state.pageData.search;
     const result = await api(`/api/papers?${searchParamsFromState()}`);
     if (token !== state.renderToken || !isCurrentLocalRequest("search-results", requestVersion)) return;
     if (!result.available) {
-      target.innerHTML = '<p class="info-box">SQLite 数据库尚未创建；运行一次每日研究或导入历史后即可检索。</p>';
+      target.innerHTML = PAPER_SEARCH_UNAVAILABLE;
       applyLocale(target);
-      return;
+      return result;
     }
+    beginLocalRequest("search-sources");
+    setPaperSearchSources($("#search-source"), result.sources);
     const pages = Math.max(1, Math.ceil(result.total / values.size));
-    const pager = pages > 1 ? `<div class="pager"><span>${state.language === "en" ? `Page ${values.page + 1} / ${pages} · 20 papers per page` : `第 ${values.page + 1} / ${pages} 页 · 每页 20 篇`}</span><button id="search-prev" class="secondary-button compact-button" ${values.page === 0 ? "disabled" : ""}>${localeText("上一页", "Previous")}</button><button id="search-next" class="secondary-button compact-button" ${values.page >= pages - 1 ? "disabled" : ""}>${localeText("下一页", "Next")}</button></div>` : "";
+    const pager = pages > 1 ? pagerMarkup({
+      position: pageNumberLabel(values.page + 1, pages),
+      detail: localeText(`每页 ${values.size} 篇`, `${values.size} papers per page`),
+      previous: { attribute: "id", value: "search-prev", disabled: values.page === 0 },
+      next: { attribute: "id", value: "search-next", disabled: values.page >= pages - 1 },
+    }) : "";
     const resultTitle = localeText(`检索结果（共 ${result.total} 篇匹配）`, `Search results (${result.total} matches)`);
-    target.innerHTML = section(resultTitle, `${result.items?.length ? result.items.map(paperCard).join("") : '<p class="empty-state">没有匹配的论文。</p>'}${pager}`);
+    const items = result.items || [];
+    const summaryOnly = result.summary === true;
+    target.innerHTML = section(resultTitle, `${items.length ? items.map((item) => paperCard(item, summaryOnly)).join("") : '<p class="empty-state">没有匹配的论文。</p>'}${pager}`);
+    if (summaryOnly) {
+      $$(".paper-card", target).forEach((card, index) => bindPaperDetail(card, items[index]));
+    }
     applyLocale(target);
     $("#search-prev")?.addEventListener("click", () => { values.page -= 1; loadSearchResults(token); });
     $("#search-next")?.addEventListener("click", () => { values.page += 1; loadSearchResults(token); });
+    return result;
   } catch (error) {
     if (token !== state.renderToken || !isCurrentLocalRequest("search-results", requestVersion)) return;
     target.innerHTML = `<p class="error-message">${escapeHtml(error.message)}</p>`;
@@ -2915,21 +3535,14 @@ async function renderKeywords(token) {
   const penaltiesEnabled = configValue("score_strategy", "core_relevance_v2") === "weighted_keyword_with_penalties_v1";
   const negativeEditor = penaltiesEnabled ? negativeKeywordEditor() : null;
   const negativeKeywordsSection = negativeEditor
-    ? `${divider()}${section("不关注关键词", weightedEntryEditor(negativeEditor), { icon: "➖", hint: "相关度越高，扣分越多；不计入及格线。" })}`
+    ? `${divider()}${section("不关注关键词", weightedEntryEditor(negativeEditor), { hint: "相关度越高，扣分越多；不计入及格线。" })}`
     : "";
-  root.innerHTML = `${pageHeader()}<section class="section-card"><p class="hint-text">研究背景会用于评分和参考文献关键词提取。</p><label class="form-field"><textarea data-field="research_context" data-scope="config" aria-label="研究背景" rows="6" placeholder="描述你的研究问题、方法与关注方向">${context}</textarea></label></section>${divider()}${section("主关键词", `${weightedEntryEditor(editor)}`, { icon: "🏷️", hint: "主关键词参与资格判定与排序；每个关键词可设置 0–1 的独立权重。" })}${negativeKeywordsSection}${divider()}${renderReferenceExtraction()}`;
+  root.innerHTML = `${pageHeader()}${section("研究背景", `<label class="form-field"><textarea data-field="research_context" data-scope="config" aria-label="研究背景" rows="6" placeholder="描述你的研究问题、方法与关注方向">${context}</textarea></label>`)}${divider()}${section("主关键词", `${weightedEntryEditor(editor)}`, { hint: "参与资格判定与排序。单词条权重为 0–1。" })}${negativeKeywordsSection}${divider()}${renderReferenceExtraction()}`;
   bindCommon(root);
   bindWeightedEntryEditor(root, editor);
   if (negativeEditor) bindWeightedEntryEditor(root, negativeEditor);
   const referenceToggle = $('[data-field="enable_reference_extraction"]', root);
   referenceToggle?.addEventListener("change", (event) => {
-    const dependent = $("#reference-extraction-dependent", root);
-    const disabledHint = $("#reference-extraction-disabled-hint", root);
-    if (dependent) {
-      dependent.hidden = !event.target.checked;
-      if (event.target.checked) applyLocale(dependent);
-    }
-    if (disabledHint) disabledHint.hidden = event.target.checked;
     if (event.target.checked) loadExtractedKeywords(root, token);
   });
   if (booleanValue(configValue("enable_reference_extraction", false), false)) loadExtractedKeywords(root, token);
@@ -2937,7 +3550,7 @@ async function renderKeywords(token) {
 
 async function loadExtractedKeywords(root, token) {
   const host = $("#extracted-keywords", root);
-  if (host) host.innerHTML = '<div class="loading">正在读取已提取关键词…</div>';
+  if (host) host.innerHTML = loadingSkeleton("正在读取已提取关键词…");
   try {
     const result = await api("/api/extracted-keywords");
     if (token !== state.renderToken || !booleanValue(configValue("enable_reference_extraction", false), false)) return;
@@ -2963,30 +3576,33 @@ function extractedKeywordList(items) {
 }
 
 function renderReferenceExtraction() {
-  const enabled = booleanValue(configValue("enable_reference_extraction", false), false);
-  const fields = `<div class="reference-extraction-fields"><div class="form-grid two">${field({ label: "最多关键词数量", key: "max_reference_keywords", type: "number", min: 1, max: 50, fallback: 10 })}${field({ label: "相似度阈值", key: "similarity_threshold", type: "range", min: 0, max: 1, step: 0.05, fallback: 0.75 })}</div><div class="form-grid three">${weightField("高重要度", "high", 1, 3)}${weightField("中重要度", "medium", 0.2, 5)}${weightField("低重要度", "low", 0.1, 2)}</div><div id="extracted-keywords"><div class="loading">正在读取已提取关键词…</div></div></div>`;
-  const content = `${field({ label: "启用参考文献关键词提取", key: "enable_reference_extraction", type: "checkbox", fallback: false })}<div id="reference-extraction-dependent" ${enabled ? "" : "hidden"}>${fields}</div><p id="reference-extraction-disabled-hint" class="hint-text" ${enabled ? "hidden" : ""}>关闭后不会展示或使用此前提取的关键词；缓存会保留，重新开启后可继续复用。</p>`;
-  return section("参考文献 PDF 关键词提取", content, { icon: "📚" });
+  const fields = `<div class="reference-extraction-fields"><div class="form-grid two">${field({ label: "最多关键词数量", key: "max_reference_keywords", type: "number", min: 1, max: 50, fallback: 10 })}${field({ label: "相似度阈值", key: "similarity_threshold", type: "range", min: 0, max: 1, step: 0.05, fallback: 0.75 })}</div><div class="form-grid three">${weightField("高重要度", "high", 1, 3)}${weightField("中重要度", "medium", 0.2, 5)}${weightField("低重要度", "low", 0.1, 2)}</div><div id="extracted-keywords">${loadingSkeleton("正在读取已提取关键词…")}</div></div>`;
+  const content = `<p class="hint-text">关闭时保留缓存。</p><div id="reference-extraction-dependent" hidden>${fields}</div>`;
+  return section("参考文献 PDF 关键词提取", content, {
+    toggle: field({ label: "启用参考文献关键词提取", key: "enable_reference_extraction", type: "checkbox", fallback: false, compact: true, controls: "reference-extraction-dependent" }),
+  });
 }
 
 function weightField(label, level, defaultWeight, defaultCount) {
   return `<div class="mini-card"><h3>${escapeHtml(label)}</h3>${field({ label: "权重", key: `ref_weight_${level}`, type: "number", min: 0, max: 5, step: 0.1, fallback: defaultWeight })}${field({ label: "数量", key: `ref_count_${level}`, type: "number", min: 0, max: 20, fallback: defaultCount })}</div>`;
 }
 
-function ensureSourceState() {
-  if (state.pageData.sources) return state.pageData.sources;
-  const config = state.settings.config || {};
-  const definitions = Array.isArray(config.extra_source_definitions) ? config.extra_source_definitions : [];
+function sourceFormValues() {
+  const configuredDefinitions = configValue("extra_source_definitions", []);
+  const definitions = Array.isArray(configuredDefinitions) ? configuredDefinitions : [];
   const builtins = state.settings.builtin_sources || [];
   const builtinCodes = new Set(builtins.map((item) => item.code));
-  state.pageData.sources = {
-    arxiv: (config.enabled_sources || []).includes("arxiv"),
-    domains: Array.isArray(config.domains) ? config.domains : ["quant-ph"],
-    extraEnabled: Boolean(config.extra_sources_enabled),
-    builtins: builtins.filter((item) => item.code === "prl" ? (config.enabled_sources || []).includes("prl") : definitions.some((definition) => definition.code === item.code)).map((item) => item.code),
+  const configuredSources = configValue("enabled_sources", []);
+  const enabledSources = Array.isArray(configuredSources) ? configuredSources : [];
+  const domains = configValue("domains", ["quant-ph"]);
+  const prlSelected = configValue("extra_source_prl_selected", enabledSources.includes("prl"));
+  return {
+    arxiv: enabledSources.includes("arxiv"),
+    domains: Array.isArray(domains) ? [...domains] : ["quant-ph"],
+    extraEnabled: Boolean(configValue("extra_sources_enabled", false)),
+    builtins: builtins.filter((item) => item.code === "prl" ? prlSelected : definitions.some((definition) => definition.code === item.code)).map((item) => item.code),
     custom: definitions.filter((definition) => !builtinCodes.has(definition.code)),
   };
-  return state.pageData.sources;
 }
 
 function sourceDefinition(code) {
@@ -3019,18 +3635,46 @@ function tagMultiSelect({ id, label, selected, choices, addLabel, emptyLabel, he
     : `<span class="tag-select-placeholder">${escapeHtml(emptyLabel)}</span>`;
   const available = choices.filter((item) => !selectedSet.has(String(item.value)));
   const picker = available.length
-    ? `<details class="tag-select-dropdown" data-tag-selector="${escapeAttribute(id)}"><summary><span>${escapeHtml(addLabel)}</span><i class="dropdown-chevron" aria-hidden="true"></i></summary><div class="tag-select-options" role="listbox" aria-label="${escapeAttribute(label)}">${available.map((item) => `<button type="button" role="option" data-tag-add="${escapeAttribute(id)}" data-tag-value="${escapeAttribute(item.value)}">${escapeHtml(item.label)}</button>`).join("")}</div></details>`
+    ? `<details class="tag-select-dropdown" data-tag-selector="${escapeAttribute(id)}"><summary><span>${escapeHtml(addLabel)}</span><i class="dropdown-chevron" aria-hidden="true"></i></summary><div class="tag-select-options" role="listbox" aria-label="${escapeAttribute(label)}">${available.map((item) => `<button type="button" role="option" tabindex="-1" aria-selected="false" data-tag-add="${escapeAttribute(id)}" data-tag-value="${escapeAttribute(item.value)}">${escapeHtml(item.label)}</button>`).join("")}</div></details>`
     : `<div class="tag-select-complete">${escapeHtml(localeText("已全部选择", "All selected"))}</div>`;
   return `<div class="form-field tag-select-field"><span>${escapeHtml(label)}${help ? `<span class="field-help">${escapeHtml(help)}</span>` : ""}</span><div class="tag-select-box"><div class="tag-select-chips">${chips}</div>${picker}</div></div>`;
 }
 
 function bindTagSelector(root, id, onAdd, onRemove) {
-  $$(`[data-tag-add="${id}"]`, root).forEach((button) => button.addEventListener("click", () => onAdd(String(button.dataset.tagValue || ""))));
-  $$(`[data-tag-remove="${id}"]`, root).forEach((button) => button.addEventListener("click", () => onRemove(String(button.dataset.tagValue || ""))));
+  const dropdown = $(`[data-tag-selector="${id}"]`, root);
+  if (dropdown) bindTableDropdown(dropdown, $(".tag-select-options", dropdown));
+  bindListboxDropdown(dropdown);
+  const change = (event, button, callback) => {
+    callback(String(button.dataset.tagValue || ""));
+    if (event.detail === 0) {
+      // Adding/removing a chip replaces its picker. Continue from the new
+      // control instead of leaving keyboard focus on the document body.
+      const next = $(`[data-tag-selector="${id}"] summary`, root) || $(`[data-tag-remove="${id}"]`, root);
+      next?.focus({ preventScroll: true });
+    }
+  };
+  $$(`[data-tag-add="${id}"]`, root).forEach((button) => button.addEventListener("click", (event) => change(event, button, onAdd)));
+  $$(`[data-tag-remove="${id}"]`, root).forEach((button) => button.addEventListener("click", (event) => change(event, button, onRemove)));
+}
+
+function renderArxivCollector() {
+  if (!can("manage_env")) return "";
+  const configuredUrl = String(state.settings?.env?.ARXIV_COLLECTOR_URL || "").trim();
+  const controls = "arxiv-collector-settings";
+  const fields = [
+    field({ label: localeText("采集服务地址", "Collector URL"), key: "ARXIV_COLLECTOR_URL", scope: "env",
+      placeholder: "https://collector.example.com", required: true }),
+    field({ label: localeText("采集服务令牌", "Collector token"), key: "ARXIV_COLLECTOR_TOKEN", scope: "env", type: "secret",
+      placeholder: localeText("输入令牌", "Enter token") }),
+  ].join("");
+  return section(localeText("共享 arXiv 采集服务", "Shared arXiv Collector"),
+    `<div id="${controls}" class="form-grid two" hidden>${fields}</div>`,
+    { id: "arxiv-collector", toggle: field({ label: localeText("使用共享 arXiv 采集服务", "Use shared arXiv collector"),
+      key: "ARXIV_COLLECTOR_ENABLED", scope: "env", type: "checkbox", fallback: Boolean(configuredUrl), compact: true, controls }) });
 }
 
 function renderSources() {
-  const data = ensureSourceState();
+  const data = sourceFormValues();
   // A report directory split only has meaning when there is a real secondary
   // source.  Keeping the toggle hidden for an empty master group mirrors the
   // Streamlit panel and avoids persisting a misleading no-op setting.
@@ -3047,12 +3691,30 @@ function renderSources() {
   );
   const categoryChoices = arxivCategories().map((item) => ({ value: item.code, label: item.label }));
   const customOpenAlex = openAlexEnabled
-    ? `<div class="source-custom source-custom-panel"><h3>自定义 OpenAlex 期刊来源</h3><p class="hint-text">通过 ISSN 添加需要跟踪的期刊；保存后会与内置来源一起参与额外数据源任务。</p>${customRows}<div class="form-grid two"><label class="form-field"><span>来源代码</span><input id="custom-code" placeholder="optica_express" /></label><label class="form-field"><span>展示名称</span><input id="custom-display" placeholder="Opt. Express" /></label><label class="form-field"><span>完整名称</span><input id="custom-full" placeholder="Optics Express" /></label><label class="form-field"><span>ISSN（逗号分隔）</span><input id="custom-issn" placeholder="1094-4087" /></label></div><div class="action-row"><button id="custom-add" class="secondary-button">添加来源</button></div></div>`
+    ? `<div class="source-custom source-custom-panel"><h3>自定义 OpenAlex 期刊来源</h3>${customRows}<div class="form-grid two"><label class="form-field"><span>来源代码</span><input id="custom-code" placeholder="optica_express" /></label><label class="form-field"><span>展示名称</span><input id="custom-display" placeholder="Opt. Express" /></label><label class="form-field"><span>完整名称</span><input id="custom-full" placeholder="Optics Express" /></label><label class="form-field"><span>ISSN（逗号分隔）</span><input id="custom-issn" placeholder="1094-4087" /></label></div><div class="action-row"><button id="custom-add" class="secondary-button">添加来源</button></div></div>`
     : "";
   const sourceReportGrouping = hasExtraSource
     ? `<div class="source-report-group">${field({ label: "按数据源分类整理报告", key: "reports_by_source", type: "checkbox", fallback: true })}</div>`
     : "";
-  return `${section("arXiv", `<label class="toggle-field"><span>启动 arXiv 来源</span><input id="source-arxiv" type="checkbox" ${data.arxiv ? "checked" : ""}/><i></i></label>${data.arxiv ? `<p class="hint-text">选择需要扫描的 arXiv 分类。</p>${tagMultiSelect({ id: "source-domains", label: "arXiv 分类", selected: data.domains, choices: categoryChoices, addLabel: localeText("添加分类", "Add category"), emptyLabel: localeText("尚未选择分类", "No categories selected") })}<div class="form-grid two">${field({ label: "请求超时（秒）", key: "arxiv_fetch_timeout_seconds", type: "number", min: 30, max: 1800, fallback: 180 })}${field({ label: "公告回看宽限（天）", key: "arxiv_announcement_lookback_grace_days", type: "number", min: 0, max: 30, fallback: 2 })}</div>` : ""}`)}${divider()}${section("额外数据源", `<label class="toggle-field"><span>启动额外数据源</span><input id="extra-enabled" type="checkbox" ${data.extraEnabled ? "checked" : ""}/><i></i></label>${data.extraEnabled ? `${tagMultiSelect({ id: "extra-builtins", label: "内置来源", selected: data.builtins, choices: builtinChoices, addLabel: localeText("添加内置来源", "Add built-in source"), emptyLabel: localeText("尚未选择内置来源", "No built-in sources selected") })}${sourceReportGrouping}${customOpenAlex}${data.builtins.includes("huggingface_papers") ? `<div class="form-grid two">${field({ label: "Hugging Face 可用性滞后（天）", key: "huggingface_papers_availability_lag_days", type: "number", min: 0, max: 30, fallback: 2 })}${field({ label: "回看宽限（天）", key: "huggingface_papers_lookback_grace_days", type: "number", min: 0, max: 30, fallback: 2 })}${field({ label: "请求超时（秒）", key: "huggingface_papers_request_timeout_seconds", type: "number", min: 5, max: 600, fallback: 30 })}${field({ label: "请求间隔（秒）", key: "huggingface_papers_request_interval_seconds", type: "number", min: 0, max: 60, step: 0.05, fallback: 0.25 })}</div>` : ""}` : '<p class="hint-text">开启后可选择内置来源；启用 OpenAlex 后可在此添加 ISSN 期刊来源。</p>'}`)}`;
+  const arxiv = section("arXiv", `<div id="arxiv-source-settings" class="advanced-settings-stack" hidden>
+    ${tagMultiSelect({ id: "source-domains", label: "arXiv 分类", selected: data.domains, choices: categoryChoices, addLabel: localeText("添加分类", "Add category"), emptyLabel: localeText("尚未选择分类", "No categories selected") })}
+    <div class="form-grid two">
+      ${field({ label: "请求超时（秒）", key: "arxiv_fetch_timeout_seconds", type: "number", min: 30, max: 1800, fallback: 180 })}
+      ${field({ label: "公告回看宽限（天）", key: "arxiv_announcement_lookback_grace_days", type: "number", min: 0, max: 30, fallback: 2 })}
+    </div>
+    ${field({
+      label: "arXiv 联系邮箱（可选）",
+      key: "arxiv_contact_email",
+      type: "email",
+      help: "仅在直接查询 arXiv 时发送此邮箱。共享 arXiv 采集服务使用自己的联系邮箱设置。",
+    })}
+  </div>`, {
+    toggle: toggleField("启动 arXiv 来源", `id="source-arxiv" ${data.arxiv ? "checked" : ""}`, { compact: true, controls: "arxiv-source-settings" }),
+  });
+  const extraSources = section("额外数据源", `<div id="extra-source-settings" class="advanced-settings-stack" hidden>${tagMultiSelect({ id: "extra-builtins", label: "内置来源", selected: data.builtins, choices: builtinChoices, addLabel: localeText("添加内置来源", "Add built-in source"), emptyLabel: localeText("尚未选择内置来源", "No built-in sources selected") })}${sourceReportGrouping}${customOpenAlex}${data.builtins.includes("huggingface_papers") ? `<div class="form-grid two">${field({ label: "Hugging Face 可用性滞后（天）", key: "huggingface_papers_availability_lag_days", type: "number", min: 0, max: 30, fallback: 2 })}${field({ label: "回看宽限（天）", key: "huggingface_papers_lookback_grace_days", type: "number", min: 0, max: 30, fallback: 2 })}${field({ label: "请求超时（秒）", key: "huggingface_papers_request_timeout_seconds", type: "number", min: 5, max: 600, fallback: 30 })}${field({ label: "请求间隔（秒）", key: "huggingface_papers_request_interval_seconds", type: "number", min: 0, max: 60, step: 0.05, fallback: 0.25 })}</div>` : ""}</div>`, {
+    toggle: toggleField("启动额外数据源", `id="extra-enabled" ${data.extraEnabled ? "checked" : ""}`, { compact: true, controls: "extra-source-settings" }),
+  });
+  return [arxiv, renderArxivCollector(), extraSources].filter(Boolean).join(divider());
 }
 
 function validatedCustomJournalSource(raw, data) {
@@ -3117,19 +3779,59 @@ function refreshSources(pageRoot) {
 
 function bindSources(pageRoot) {
   const root = $("#sources-settings", pageRoot) || pageRoot;
-  const data = ensureSourceState();
-  const refresh = () => refreshSources(pageRoot);
-  $("#source-arxiv", root)?.addEventListener("change", (event) => { data.arxiv = event.target.checked; markConfigurationDirty(); refresh(); });
-  $("#extra-enabled", root)?.addEventListener("change", (event) => { data.extraEnabled = event.target.checked; markConfigurationDirty(); refresh(); });
+  const data = sourceFormValues();
+  const updateDomains = () => {
+    const valid = new Set(arxivCategories().map((item) => item.code));
+    state.draft.config.domains = data.domains.filter((code) => valid.has(code));
+    markConfigurationDirty();
+    refreshSources(pageRoot);
+  };
+  const updateSources = (origin) => {
+    const definitions = [
+      ...data.builtins.filter((code) => code !== "prl").map(sourceDefinition).filter(Boolean),
+      ...data.custom,
+    ];
+    const prlSelected = data.builtins.includes("prl");
+    const enabled = data.arxiv ? ["arxiv"] : [];
+    if (data.extraEnabled) {
+      if (prlSelected) enabled.push("prl");
+      enabled.push(...definitions.map((item) => item.code));
+    }
+    Object.assign(state.draft.config, {
+      enabled_sources: enabled,
+      extra_sources_enabled: data.extraEnabled,
+      extra_source_prl_selected: prlSelected,
+      extra_source_definitions: definitions,
+    });
+    markConfigurationDirty(origin);
+  };
+  $("#source-arxiv", root)?.addEventListener("change", (event) => {
+    data.arxiv = event.target.checked;
+    updateSources(event.target);
+  });
+  $("#extra-enabled", root)?.addEventListener("change", (event) => {
+    data.extraEnabled = event.target.checked;
+    updateSources(event.target);
+  });
   bindTagSelector(root, "source-domains", (value) => {
     if (!value || data.domains.includes(value)) return;
-    data.domains.push(value); markConfigurationDirty(); refresh();
-  }, (value) => { data.domains = data.domains.filter((item) => item !== value); markConfigurationDirty(); refresh(); });
+    data.domains.push(value);
+    updateDomains();
+  }, (value) => { data.domains = data.domains.filter((item) => item !== value); updateDomains(); });
+  const refresh = () => {
+    updateSources();
+    refreshSources(pageRoot);
+  };
   bindTagSelector(root, "extra-builtins", (value) => {
     if (!value || data.builtins.includes(value)) return;
-    data.builtins.push(value); markConfigurationDirty(); refresh();
-  }, (value) => { data.builtins = data.builtins.filter((item) => item !== value); markConfigurationDirty(); refresh(); });
-  $$('[data-remove-custom]', root).forEach((button) => button.addEventListener("click", () => { data.custom.splice(Number(button.dataset.removeCustom), 1); markConfigurationDirty(); refresh(); }));
+    data.builtins.push(value); refresh();
+  }, (value) => { data.builtins = data.builtins.filter((item) => item !== value); refresh(); });
+  $(".source-custom .paged-items-host", root)?.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-remove-custom]");
+    if (!button) return;
+    data.custom.splice(Number(button.dataset.removeCustom), 1);
+    refresh();
+  });
   $("#custom-add", root)?.addEventListener("click", () => {
     try {
       const candidate = validatedCustomJournalSource({
@@ -3139,7 +3841,6 @@ function bindSources(pageRoot) {
         issn: $("#custom-issn").value.split(","),
       }, data);
       data.custom.push(candidate);
-      markConfigurationDirty();
       refresh();
     } catch (error) {
       toast(error.message, "error");
@@ -3154,12 +3855,67 @@ async function renderDataSources(_token) {
   bindSources(root);
 }
 
+const KEYWORD_LIBRARY_SOURCE_CONTROLS = [
+  { id: "manual", label: "手填词库", key: "use_manual_keyword_library" },
+  { id: "reference", label: "参考文献词库", key: "use_reference_keyword_library" },
+  { id: "zotero", label: "Zotero 词库", key: "use_zotero_keyword_library", help: "只用于 Zotero 排序，不影响资格或及格分。" },
+];
+
+function keywordLibrarySourceMarkup(status) {
+  const available = KEYWORD_LIBRARY_SOURCE_CONTROLS.filter((source) => {
+    const row = status?.[source.id];
+    if (!row || typeof row !== "object") return false;
+    if (typeof row.available === "boolean") return row.available;
+    return Number(row.items || 0) > 0 || Number(row.terms || 0) > 0;
+  });
+  const controls = available.map((source) => {
+    const row = status[source.id];
+    const count = Number(row.terms ?? row.term_count);
+    const countHint = Number.isFinite(count) && count > 0
+      ? localeText(`当前 ${formatNumber(count)} 个词条`, `${formatNumber(count)} terms available`)
+      : "";
+    return field({
+      label: source.label,
+      key: source.key,
+      type: "checkbox",
+      fallback: true,
+      help: [source.help ? localizedString(source.help) : "", countHint].filter(Boolean).join(" "),
+    });
+  }).join("");
+  const content = `${controls
+    ? `<div class="form-grid two keyword-library-source-controls">${controls}</div>`
+    : '<p class="empty-state">没有可用的关键词库来源。</p>'}<div class="action-row"><button type="button" id="keyword-source-status-refresh" class="secondary-button">刷新来源状态</button></div>`;
+  return section("词库来源", content, { icon: "🗃️" });
+}
+
+async function refreshKeywordLibrarySourceSettings(token, root = $("#page-root")) {
+  const host = $("#keyword-library-sources", root);
+  if (!host) return;
+  try {
+    const status = await api("/api/keyword-library/status");
+    if (token !== state.renderToken || state.page !== "scoring") return;
+    host.innerHTML = keywordLibrarySourceMarkup(status);
+    bindCommon(host);
+    $("#keyword-source-status-refresh", host)?.addEventListener("click", () => {
+      void refreshKeywordLibrarySourceSettings(token, root);
+    });
+    applyLocale(host);
+  } catch (error) {
+    if (token !== state.renderToken || state.page !== "scoring") return;
+    host.innerHTML = `<p class="issue-box">${escapeHtml(localeText("词库来源状态暂时不可用。", "Keyword source availability is temporarily unavailable."))} ${escapeHtml(localizedError(error))}</p><div class="action-row"><button type="button" id="keyword-source-status-refresh" class="secondary-button">刷新来源状态</button></div>`;
+    $("#keyword-source-status-refresh", host)?.addEventListener("click", () => {
+      void refreshKeywordLibrarySourceSettings(token, root);
+    });
+    applyLocale(host);
+  }
+}
+
 async function renderScoring(token) {
   const strategy = configValue("score_strategy", "core_relevance_v2");
   const authorEditor = authorBonusEditor();
   const root = $("#page-root");
   const strategyFields = (value) => `${strategyDescription(value)}${strategyQualificationNotice(value)}${renderStrategyFields(value)}${legacyFormulaPreview(value)}`;
-  root.innerHTML = `${pageHeader()}${section("评价策略", `<p class="hint-text">选择论文如何获得资格，以及通过后如何排序。新配置建议使用核心相关性 V2。</p>${field({ label: "评分策略", key: "score_strategy", type: "select", choices: [{ value: "core_relevance_v2", label: "核心相关性 V2（推荐）" }, { value: "legacy_weighted_keyword_v1", label: "加权关键词 V1（兼容）" }, { value: "weighted_keyword_with_penalties_v1", label: "加权关键词＋扣分 V1" }, { value: "learned_preference_v1", label: "偏好学习 V1（个性化）" }], fallback: "core_relevance_v2" })}<div id="scoring-strategy-fields">${strategyFields(strategy)}</div>`, { icon: "🧮" })}${divider()}${renderAuthorBonus(authorEditor)}`;
+  root.innerHTML = `${pageHeader()}${section("评价策略", `${field({ label: "评分策略", key: "score_strategy", type: "select", choices: [{ value: "core_relevance_v2", label: "核心相关性 V2（推荐）" }, { value: "legacy_weighted_keyword_v1", label: "加权关键词 V1（兼容）" }, { value: "weighted_keyword_with_penalties_v1", label: "加权关键词＋扣分 V1" }, { value: "learned_preference_v1", label: "偏好学习 V1（个性化）" }], fallback: "core_relevance_v2" })}<div id="scoring-strategy-fields">${strategyFields(strategy)}</div>`, { icon: "🧮" })}${divider()}<div id="keyword-library-sources">${loadingSkeleton("正在读取可用词库来源…")}</div>${divider()}${renderAuthorBonus(authorEditor)}`;
   bindCommon(root);
   $('[data-field="score_strategy"]', root)?.addEventListener("change", (event) => {
     const host = $("#scoring-strategy-fields", root);
@@ -3170,14 +3926,8 @@ async function renderScoring(token) {
     applyLocale(host);
   });
   bindWeightedEntryEditor(root, authorEditor);
-  $('[data-field="enable_author_bonus"]', root)?.addEventListener("change", (event) => {
-    const region = $("#author-bonus-entry-region", root);
-    if (region) {
-      region.hidden = !event.target.checked;
-      if (event.target.checked) applyLocale(region);
-    }
-  });
   bindLegacyFormulaPreview(root, strategy);
+  await refreshKeywordLibrarySourceSettings(token, root);
   if (strategy === "learned_preference_v1") {
     try {
       const learned = await api("/api/learned-preferences");
@@ -3188,19 +3938,436 @@ async function renderScoring(token) {
         return Number.isFinite(value) ? `${value >= 0 ? "+" : ""}${value.toFixed(2)}` : "—";
       };
       if (host) {
-        host.innerHTML = `<div class="form-grid two"><div><p class="scroll-list-label">学习关键词</p>${nativeScrollTable([{ label: "关键词", key: "term" }, { label: "权重", value: signedWeight }], learned.keywords || [], { empty: "暂无学习关键词", visibleRows: 10 })}</div><div><p class="scroll-list-label">学习作者</p>${nativeScrollTable([{ label: "作者", key: "term" }, { label: "权重", value: signedWeight }], learned.authors || [], { empty: "暂无学习作者", visibleRows: 10 })}</div></div><p class="hint-text">偏好项来自已保存的喜欢/不喜欢和历史记录；仅展示当前 SQLite 历史库中的结果。</p>`;
+        host.innerHTML = `<div class="form-grid two"><div><p class="scroll-list-label">学习关键词</p>${nativeScrollTable([{ label: "关键词", key: "term" }, { label: "权重", value: signedWeight }], learned.keywords || [], { empty: "暂无学习关键词", visibleRows: 10 })}</div><div><p class="scroll-list-label">学习作者</p>${nativeScrollTable([{ label: "作者", key: "term" }, { label: "权重", value: signedWeight }], learned.authors || [], { empty: "暂无学习作者", visibleRows: 10 })}</div></div><p class="hint-text">仅展示当前历史库中的偏好。</p>`;
         applyLocale(host);
       }
     } catch (error) { /* preference library is optional */ }
   }
 }
 
+function zoteroCollectionMarkup(collections) {
+  const normalized = [];
+  const byKey = new Map();
+  for (const item of Array.isArray(collections) ? collections : []) {
+    const key = String(item?.key || "").trim();
+    if (!key || byKey.has(key)) continue;
+    const node = { key, name: String(item?.name || key), parent: String(item?.parent || "").trim() };
+    normalized.push(node);
+    byKey.set(key, node);
+  }
+  if (!normalized.length) return '<p class="empty-state">尚无集合可选。</p>';
+
+  // Orphaned and self-parented rows become roots. Break malformed cycles at
+  // their final edge so every returned collection remains reachable once.
+  for (const node of normalized) {
+    if (!byKey.has(node.parent) || node.parent === node.key) node.parent = "";
+  }
+  for (const node of normalized) {
+    const path = new Set();
+    let cursor = node.key;
+    let previous = "";
+    while (cursor) {
+      if (path.has(cursor)) {
+        const cycleEntry = byKey.get(previous);
+        if (cycleEntry) cycleEntry.parent = "";
+        break;
+      }
+      path.add(cursor);
+      previous = cursor;
+      cursor = byKey.get(cursor)?.parent || "";
+    }
+  }
+
+  const byParent = new Map();
+  for (const node of normalized) {
+    if (!byParent.has(node.parent)) byParent.set(node.parent, []);
+    byParent.get(node.parent).push(node);
+  }
+  for (const children of byParent.values()) children.sort((a, b) => a.name.localeCompare(b.name));
+  const selected = new Set(configValue("zotero_collection_keys", []));
+  let branchId = 0;
+  function append(parent, depth = 0) {
+    return (byParent.get(parent) || []).map((node) => {
+      const children = byParent.get(node.key) || [];
+      const hasChildren = children.length > 0;
+      const childId = hasChildren ? `zotero-collection-branch-${branchId++}` : "";
+      const disclosure = hasChildren
+        ? `<button type="button" class="zotero-collection-expander" data-zotero-collection-toggle aria-expanded="false" aria-controls="${childId}" aria-describedby="${childId}-selected-count" aria-label="${escapeAttribute(`${localeText("展开", "Expand")} ${node.name}`)}"><span aria-hidden="true">›</span></button>`
+        : '<span class="zotero-collection-expander-placeholder" aria-hidden="true"></span>';
+      const nested = hasChildren ? `<ul class="zotero-collection-children" id="${childId}" hidden>${append(node.key, depth + 1)}</ul>` : "";
+      const countId = hasChildren ? ` id="${childId}-selected-count"` : "";
+      return `<li class="zotero-collection-node" data-zotero-collection-node="${escapeAttribute(node.key)}"><div class="zotero-collection-row" style="--collection-depth:${Math.min(depth, 8)}">${disclosure}<label class="zotero-collection-label"><input type="checkbox" data-zotero-collection="${escapeAttribute(node.key)}" aria-label="${escapeAttribute(node.name)}" ${selected.has(node.key) ? "checked" : ""}/><span class="zotero-collection-name">${escapeHtml(node.name)}</span><small${countId} class="zotero-collection-selected-count" data-selected-descendants hidden></small></label></div>${nested}</li>`;
+    }).join("");
+  }
+  return `<div class="zotero-collection-list"><ul class="zotero-collection-tree">${append("")}</ul></div>`;
+}
+
+function zoteroKeywordLibraryMarkup(result) {
+  const rows = Array.isArray(result.items) ? result.items : [];
+  const typeLabel = (row) => row.term_type === "author"
+    ? localeText("作者", "Author")
+    : localeText("关键词", "Keyword");
+  const weightLabel = (row) => {
+    const value = Number(row.weight);
+    return Number.isFinite(value) ? value.toFixed(2) : "—";
+  };
+  const columns = [
+    { label: localeText("词条", "Term"), key: "term" },
+    { label: localeText("类型", "Type"), value: typeLabel },
+    { label: localeText("权重", "Weight"), value: weightLabel },
+    { label: localeText("来源文献", "Paper"), value: (row) => row.item_title || row.item_key || "—" },
+    { label: localeText("更新时间", "Updated"), value: (row) => formatTime(row.observed_at) },
+  ];
+  const total = Number(result.total || 0);
+  const page = Math.max(1, Number(result.page || 1));
+  const pageSize = Math.max(1, Number(result.page_size || DEFAULT_PAGE_SIZE));
+  const pages = Math.max(1, Number(result.pages || Math.ceil(total / pageSize)));
+  const empty = total
+    ? localeText("没有匹配的关键词。", "No matching keywords.")
+    : localeText("关键词库尚无数据；保存配置后可开始同步。", "The keyword library is empty. Save your settings before starting a sync.");
+  const head = columns.map((column) => `<th scope="col">${escapeHtml(column.label)}</th>`).join("");
+  const body = rows.length
+    ? rows.map((row) => `<tr>${columns.map((column) => `<td><span class="table-cell-label">${escapeHtml(column.label)}</span>${escapeHtml(column.value ? column.value(row) : row[column.key] ?? "—")}</td>`).join("")}</tr>`).join("")
+    : `<tr><td class="empty-cell" colspan="${columns.length}">${escapeHtml(empty)}</td></tr>`;
+  const pager = total ? pagerMarkup({
+    size: pageSize, position: pageNumberLabel(page, pages), detail: pagerCountLabel(total),
+    previous: { attribute: "data-zotero-keyword-page", value: page - 1, disabled: page <= 1 },
+    next: { attribute: "data-zotero-keyword-page", value: page + 1, disabled: page >= pages },
+  }) : "";
+  return `<p class="hint-text">${escapeHtml(localeText(`共 ${formatNumber(total)} 条关键词记录。`, `${formatNumber(total)} keyword records.`))}</p><div class="table-wrap zotero-keyword-table">${tableScroll(`<table aria-label="${escapeAttribute(localeText("Zotero 关键词库", "Zotero Keyword Library"))}"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`)}${pager}</div>`;
+}
+
+function zoteroSyncResultText(result) {
+  if (!result || typeof result !== "object") return "";
+  if (result.skipped) return localeText("本次同步已跳过。", "This sync was skipped.");
+  return localeText(
+    `读取 ${formatNumber(result.items)} 篇文献 · 重新提取 ${formatNumber(result.extracted)} 篇 · 更新 ${formatNumber(result.terms)} 个词条`,
+    `Read ${formatNumber(result.items)} papers · re-extracted ${formatNumber(result.extracted)} · updated ${formatNumber(result.terms)} terms`,
+  );
+}
+
+function zoteroSyncProgressText(progress) {
+  if (!progress || typeof progress !== "object") return "";
+  const phase = String(progress.phase || "");
+  const phaseLabel = {
+    connect: localeText("正在读取 Zotero 文库", "Reading the Zotero library"),
+    extract: localeText("正在提取关键词", "Extracting keywords"),
+    completed: localeText("同步完成", "Sync completed"),
+    interrupted: localeText("同步已中断", "Sync interrupted"),
+  }[phase] || "";
+  const details = [];
+  const collections = Number(progress.collections);
+  const terms = Number(progress.terms_total);
+  if (Number.isFinite(collections) && collections > 0) {
+    details.push(localeText(`${formatNumber(collections)} 个文件夹`, `${formatNumber(collections)} collections`));
+  }
+  if (Number.isFinite(terms) && terms > 0) {
+    details.push(localeText(`${formatNumber(terms)} 个词条`, `${formatNumber(terms)} terms`));
+  }
+  return [phaseLabel, ...details].filter(Boolean).join(" · ");
+}
+
+function zoteroKeywordSyncMarkup(status) {
+  const taskState = String(status?.state || "idle");
+  if (taskState === "idle") return `<div class="status-card"><p class="empty-state">尚无 Zotero 关键词同步记录。</p></div>`;
+  const label = historyTaskStateLabel(taskState);
+  const timestamps = [
+    status.started_at ? `${localeText("开始：", "Started: ")}${formatTime(status.started_at)}` : "",
+    status.finished_at ? `${localeText("结束：", "Finished: ")}${formatTime(status.finished_at)}` : "",
+  ].filter(Boolean).join(" · ");
+  const details = zoteroSyncProgressText(status.progress);
+  const sync = status.progress || {};
+  const bar = taskProgressMarkup(localeText("文献处理进度", "Paper processing progress"), {
+    current: Number(sync.papers_reextracted || 0) + Number(sync.papers_reused || 0),
+    total: sync.papers_total,
+  }, taskState, { unit: localeText(" 篇文献", " papers") });
+  const result = status.result_summary
+    ? localizedString(status.result_summary)
+    : zoteroSyncResultText(status.result);
+  const problem = status.error_summary ? `<p class="issue-box">${escapeHtml(localizedString(status.error_summary))}</p>` : "";
+  return `<div class="status-card"><div class="status-line"><i class="status-dot ${escapeAttribute(taskState)}"></i><div><p class="eyebrow">${escapeHtml(localeText("Zotero 关键词同步", "Zotero keyword sync"))}</p><h3>${escapeHtml(label)}</h3><p class="muted">${escapeHtml(status.request_id ? `${localeText("任务 ID：", "Task ID: ")}${status.request_id}` : "")}</p></div></div>
+    ${timestamps ? `<p class="hint-text">${escapeHtml(timestamps)}</p>` : ""}
+    ${details ? `<p class="status-counters">${escapeHtml(details)}</p>` : ""}${bar}
+    ${result ? `<p class="status-counters">${escapeHtml(result)}</p>` : ""}${problem}</div>`;
+}
+
+async function refreshZoteroKeywordSyncStatus(root = $("#page-root"), token = state.renderToken) {
+  const host = $("#zotero-keyword-sync-status", root);
+  if (!host) return;
+  const requestVersion = beginLocalRequest("zotero-sync-status");
+  const isCurrent = () => token === state.renderToken && state.page === "zotero"
+    && isCurrentLocalRequest("zotero-sync-status", requestVersion);
+  try {
+    const status = await api("/api/zotero/sync/status");
+    if (!isCurrent()) return;
+    if (replaceMarkupIfChanged(host, zoteroKeywordSyncMarkup(status))) applyLocale(host);
+    const active = ["queued", "starting", "running"].includes(String(status?.state || ""));
+    host.dataset.active = String(active);
+    const syncButton = $("#zotero-keyword-sync", root);
+    const extractionEnabled = booleanValue(configValue("zotero_keywords_enabled", true), true);
+    if (syncButton) syncButton.disabled = active || !extractionEnabled;
+    if (status?.state === "succeeded" && status.request_id
+      && state.pageData.zoteroKeywordRefreshedRequest !== status.request_id) {
+      state.pageData.zoteroKeywordRefreshedRequest = status.request_id;
+      $("#zotero-keyword-refresh", root)?.click();
+    }
+    if (active) scheduleRefresh("zotero-keyword-sync", () => refreshZoteroKeywordSyncStatus(root, token), 5000);
+    else window.clearTimeout(state.timers.get("zotero-keyword-sync"));
+  } catch (error) {
+    if (!isCurrent()) return;
+    const markup = `<p class="issue-box">${escapeHtml(localeText("Zotero 关键词同步状态暂时不可用。", "Zotero keyword sync status is temporarily unavailable."))} ${escapeHtml(localizedError(error))}</p>`;
+    if (replaceMarkupIfChanged(host, markup)) applyLocale(host);
+  }
+}
+
+async function renderZotero(token) {
+  const root = $("#page-root");
+  root.innerHTML = [
+    pageHeader(),
+    section("同步范围", `<p class="hint-text">勾选父文件夹会包含其子文件夹。</p><div class="zotero-library-control"><label id="zotero-library-field" class="form-field"><span>文库</span><select id="zotero-library"><option value="">正在读取文库…</option></select></label><p id="zotero-library-summary" class="zotero-library-summary" hidden></p></div><div id="zotero-collections"><p class="empty-state">正在读取文件夹…</p></div><div class="action-row"><button class="secondary-button" id="zotero-refresh-libraries">刷新文库</button><button class="secondary-button" id="zotero-load">刷新文件夹</button></div>`),
+    section("Zotero 关键词库", `<p class="hint-text">关闭同步时保留词库。</p><div id="zotero-sync-settings" class="advanced-settings-stack" hidden>${field({ label: "每周自动同步", key: "zotero_auto_sync_enabled", type: "checkbox", fallback: false, help: "每周一增量同步；仅变更文献调用低成本 LLM。" })}${field({ label: "最大读取论文数量", key: "zotero_max_papers_per_sync", type: "number", min: 1, max: 2000, step: 1, fallback: 100, help: "手动与每周同步共用，独立于每日研究上限；范围为 1–2000。" })}${field({ label: "每篇文献关键词上限", key: "zotero_max_terms_per_item", type: "number", min: 1, max: 50, fallback: 12 })}<p class="hint-text">达到上限后保留未读取的旧关键词。</p></div><div class="action-row"><button type="button" class="primary-button" id="zotero-keyword-sync" hidden>立即同步</button><button type="button" class="secondary-button" id="zotero-sync-refresh">刷新状态</button></div><div id="zotero-keyword-sync-status" class="task-status-region">${loadingSkeleton("正在读取同步任务状态…")}</div><div class="zotero-keyword-library-toolbar"><form id="zotero-keyword-search-form" class="zotero-keyword-search"><label class="form-field"><span>搜索关键词</span><input id="zotero-keyword-query" type="search" maxlength="200" placeholder="输入关键词" /></label><label class="form-field"><span>词条类型</span><select id="zotero-keyword-type"><option value="">全部</option><option value="keyword">关键词</option><option value="author">作者</option></select></label><button type="submit" class="secondary-button">搜索</button><button type="button" class="secondary-button" id="zotero-keyword-refresh">刷新词库</button></form></div><div id="zotero-keyword-library">${loadingSkeleton("正在读取 Zotero 关键词库…")}</div>`, {
+      toggle: field({ label: "启用 Zotero 关键词提取", key: "zotero_keywords_enabled", type: "checkbox", fallback: true, compact: true, controls: "zotero-sync-settings zotero-keyword-sync" }),
+    }),
+    section("报告收藏", `<p class="hint-text">仅在报告中点击「收入 Zotero」时写入。</p><label class="form-field"><span>保存目标文件夹</span><select id="zotero-save-collection"><option value="">不保存到 Zotero</option></select></label>`),
+  ].join(divider());
+  bindCommon(root);
+  const librarySelect = $("#zotero-library", root);
+  const libraryField = $("#zotero-library-field", root);
+  const librarySummary = $("#zotero-library-summary", root);
+  const saveCollectionSelect = $("#zotero-save-collection", root);
+  const collectionHost = $("#zotero-collections", root);
+  let keywordPage = 1;
+  let keywordPageSize = state.pageData.zoteroKeywordPageSize || DEFAULT_PAGE_SIZE;
+  let keywordQuery = "";
+  let keywordType = "";
+  const keywordExtractionField = $('[data-field="zotero_keywords_enabled"]', root);
+  const updateKeywordSyncControls = () => {
+    const enabled = Boolean(keywordExtractionField?.checked);
+    const active = $("#zotero-keyword-sync-status", root)?.dataset.active === "true";
+    const syncButton = $("#zotero-keyword-sync", root);
+    if (syncButton) syncButton.disabled = active || !enabled;
+  };
+  keywordExtractionField?.addEventListener("change", updateKeywordSyncControls);
+  updateKeywordSyncControls();
+  function requireSaved() {
+    if (hasUnsavedConfiguration()) { toast(localeText("请先保存设置。", "Save settings first."), "error"); return false; }
+    return true;
+  }
+  let libraries = [];
+  let collectionRequestId = 0;
+  let keywordRequestId = 0;
+  function refreshSelectedCollectionCounts() {
+    $$('[data-zotero-collection-node]', collectionHost).forEach((node) => {
+      const toggle = node.querySelector(":scope > .zotero-collection-row [data-zotero-collection-toggle]");
+      const badge = node.querySelector(":scope > .zotero-collection-row [data-selected-descendants]");
+      if (!toggle || !badge) return;
+      const key = node.dataset.zoteroCollectionNode;
+      const count = $$('[data-zotero-collection]:checked', node)
+        .filter((checkbox) => checkbox.dataset.zoteroCollection !== key).length;
+      const collapsed = toggle.getAttribute("aria-expanded") !== "true";
+      badge.hidden = !collapsed || count === 0;
+      badge.textContent = count ? localeText(`${count} 个已选子文件夹`, `${count} selected subcollections`) : "";
+      if (count) badge.setAttribute("aria-label", localeText(`${count} 个已选子文件夹已折叠隐藏`, `${count} selected subcollections are hidden`));
+      else badge.removeAttribute("aria-label");
+    });
+  }
+  function refreshSaveCollectionOptions() {
+    const selected = $$('[data-zotero-collection]:checked', collectionHost);
+    const current = String(configValue("zotero_save_collection_key", "") || "");
+    saveCollectionSelect.innerHTML = `<option value="">${escapeHtml(localeText("不保存到 Zotero", "No destination selected"))}</option>${selected.map((item) => `<option value="${escapeAttribute(item.dataset.zoteroCollection)}">${escapeHtml($(".zotero-collection-name", item.closest("label"))?.textContent || item.dataset.zoteroCollection)}</option>`).join("")}`;
+    if (selected.some((item) => item.dataset.zoteroCollection === current)) saveCollectionSelect.value = current;
+    else if (current) {
+      state.draft.config.zotero_save_collection_key = "";
+      markConfigurationDirty(saveCollectionSelect);
+    }
+    refreshPrettySelect(saveCollectionSelect);
+  }
+  saveCollectionSelect.addEventListener("change", () => {
+    state.draft.config.zotero_save_collection_key = saveCollectionSelect.value;
+    markConfigurationDirty(saveCollectionSelect);
+  });
+  async function loadCollections(forceRefresh = false) {
+    const library = libraries.find((item) => `${item.kind}:${item.id}` === librarySelect.value);
+    if (!library) return;
+    const libraryKey = `${library.kind}:${library.id}`;
+    const requestId = ++collectionRequestId;
+    const button = $("#zotero-load", root);
+    button.disabled = true;
+    collectionHost.innerHTML = '<p class="empty-state">正在读取文件夹…</p>';
+    try {
+      const result = await api(`/api/zotero/collections?kind=${encodeURIComponent(library.kind)}&library_id=${encodeURIComponent(library.id)}${forceRefresh ? "&refresh=true" : ""}`);
+      if (token !== state.renderToken || librarySelect.value !== libraryKey || requestId !== collectionRequestId) return;
+      collectionHost.innerHTML = zoteroCollectionMarkup(result.items || []);
+      $$('[data-zotero-collection]', collectionHost).forEach((checkbox) => checkbox.addEventListener("change", () => {
+        state.draft.config.zotero_collection_keys = $$('[data-zotero-collection]:checked', collectionHost).map((item) => item.dataset.zoteroCollection);
+        markConfigurationDirty(checkbox);
+        refreshSelectedCollectionCounts();
+        refreshSaveCollectionOptions();
+      }));
+      $$('[data-zotero-collection-toggle]', collectionHost).forEach((toggle) => toggle.addEventListener("click", () => {
+        const expanded = toggle.getAttribute("aria-expanded") !== "true";
+        const branch = document.getElementById(toggle.getAttribute("aria-controls"));
+        if (!branch) return;
+        toggle.setAttribute("aria-expanded", String(expanded));
+        toggle.setAttribute("aria-label", `${localeText(expanded ? "折叠" : "展开", expanded ? "Collapse" : "Expand")} ${$(".zotero-collection-name", toggle.closest(".zotero-collection-row"))?.textContent || ""}`);
+        toggle.classList.toggle("is-expanded", expanded);
+        branch.hidden = !expanded;
+        refreshSelectedCollectionCounts();
+      }));
+      refreshSelectedCollectionCounts();
+      refreshSaveCollectionOptions();
+      applyLocale(collectionHost);
+      if (forceRefresh) toast(localeText("集合已读取。", "Collections loaded."), "success");
+    } catch (error) {
+      if (token === state.renderToken && librarySelect.value === libraryKey && requestId === collectionRequestId) {
+        collectionHost.innerHTML = `<p class="issue-box">${escapeHtml(localizedError(error))}</p>`;
+        applyLocale(collectionHost);
+        toast(localizedError(error), "error");
+      }
+    } finally {
+      if (requestId === collectionRequestId) button.disabled = false;
+    }
+  }
+  async function loadLibraries(forceRefresh = false) {
+    const button = $("#zotero-refresh-libraries", root);
+    button.disabled = true;
+    try {
+      const result = await api(`/api/zotero/libraries${forceRefresh ? "?refresh=true" : ""}`);
+      if (token !== state.renderToken) return;
+      libraries = (result.items || []).filter((item) => ["user", "group"].includes(item.kind) && /^\d+$/.test(String(item.id)));
+      const current = `${configValue("zotero_library_kind", "user")}:${configValue("zotero_library_id", "")}`;
+      const selected = libraries.find((item) => `${item.kind}:${item.id}` === current) || libraries[0];
+      librarySelect.innerHTML = libraries.map((item) => `<option value="${escapeAttribute(`${item.kind}:${item.id}`)}">${escapeHtml(item.kind === "user" ? localeText("个人文库", "My Library") : item.name)}</option>`).join("");
+      if (!selected) {
+        librarySelect.innerHTML = '<option value="">文库读取失败</option>';
+        libraryField.hidden = false;
+        librarySummary.hidden = true;
+        collectionHost.innerHTML = '<p class="empty-state">尚无集合可选。</p>';
+      } else {
+        librarySelect.value = `${selected.kind}:${selected.id}`;
+        const singlePersonalLibrary = libraries.length === 1 && selected.kind === "user";
+        libraryField.hidden = singlePersonalLibrary;
+        librarySummary.hidden = !singlePersonalLibrary;
+        librarySummary.textContent = singlePersonalLibrary
+          ? localeText("个人文库", "My Library")
+          : "";
+        if (current !== librarySelect.value) {
+          state.draft.config.zotero_library_kind = selected.kind;
+          state.draft.config.zotero_library_id = selected.id;
+          state.draft.config.zotero_collection_keys = [];
+          state.draft.config.zotero_save_collection_key = "";
+          markConfigurationDirty();
+        }
+        await loadCollections();
+      }
+      refreshPrettySelect(librarySelect);
+      applyLocale(root);
+    } catch (error) {
+      if (token !== state.renderToken) return;
+      librarySelect.innerHTML = '<option value="">文库读取失败</option>';
+      collectionHost.innerHTML = `<p class="issue-box">${escapeHtml(localizedError(error))}</p>`;
+      refreshPrettySelect(librarySelect);
+      applyLocale(collectionHost);
+      toast(localizedError(error), "error");
+    } finally { button.disabled = false; }
+  }
+  librarySelect.addEventListener("change", () => {
+    const selected = libraries.find((item) => `${item.kind}:${item.id}` === librarySelect.value);
+    if (!selected) return;
+    state.draft.config.zotero_library_kind = selected.kind;
+    state.draft.config.zotero_library_id = selected.id;
+    state.draft.config.zotero_collection_keys = [];
+    state.draft.config.zotero_save_collection_key = "";
+    markConfigurationDirty();
+    void loadCollections();
+  });
+  $("#zotero-load", root).addEventListener("click", () => loadCollections(true));
+  $("#zotero-refresh-libraries", root).addEventListener("click", () => loadLibraries(true));
+  async function loadKeywordLibrary() {
+    const host = $("#zotero-keyword-library", root);
+    const refreshButton = $("#zotero-keyword-refresh", root);
+    if (!host) return;
+    const requestId = ++keywordRequestId;
+    beginFragmentRefresh(host, "正在读取 Zotero 关键词库…");
+    if (refreshButton) refreshButton.disabled = true;
+    const params = new URLSearchParams({ source: "zotero", page: String(keywordPage), page_size: String(keywordPageSize) });
+    if (keywordType) params.set("term_type", keywordType);
+    if (keywordQuery) params.set("q", keywordQuery);
+    try {
+      const result = await api(`/api/zotero/keyword-library?${params.toString()}`);
+      if (token !== state.renderToken || state.page !== "zotero" || requestId !== keywordRequestId) return;
+      if (replaceMarkupIfChanged(host, zoteroKeywordLibraryMarkup(result))) {
+        bindPageSize(host, (size) => {
+          keywordPageSize = size;
+          state.pageData.zoteroKeywordPageSize = size;
+          keywordPage = 1;
+          return loadKeywordLibrary();
+        });
+        $$('[data-zotero-keyword-page]', host).forEach((button) => button.addEventListener("click", () => {
+          keywordPage = Math.max(1, Number(button.dataset.zoteroKeywordPage) || 1);
+          void loadKeywordLibrary();
+        }));
+        applyLocale(host);
+      }
+    } catch (error) {
+      if (token !== state.renderToken || state.page !== "zotero" || requestId !== keywordRequestId) return;
+      if (replaceMarkupIfChanged(host, `<p class="issue-box">${escapeHtml(localeText("关键词库读取失败。", "Could not load the keyword library."))} ${escapeHtml(localizedError(error))}</p>`)) applyLocale(host);
+    } finally {
+      if (requestId === keywordRequestId) {
+        finishFragmentRefresh(host);
+        if (refreshButton) refreshButton.disabled = false;
+      }
+    }
+  }
+  $("#zotero-keyword-search-form", root).addEventListener("submit", (event) => {
+    event.preventDefault();
+    keywordQuery = String($("#zotero-keyword-query", root).value || "").trim().slice(0, 200);
+    keywordType = String($("#zotero-keyword-type", root).value || "");
+    keywordPage = 1;
+    void loadKeywordLibrary();
+  });
+  $("#zotero-keyword-type", root).addEventListener("change", (event) => {
+    keywordType = String(event.target.value || "");
+    keywordPage = 1;
+    void loadKeywordLibrary();
+  });
+  $("#zotero-keyword-refresh", root).addEventListener("click", () => { void loadKeywordLibrary(); });
+  $("#zotero-keyword-sync", root).addEventListener("click", async (event) => {
+    if (!requireSaved()) return;
+    if (!(configValue("zotero_collection_keys", []) || []).length) {
+      toast(localeText("请先选择至少一个 Zotero 文件夹。", "Select at least one Zotero collection first."), "error");
+      return;
+    }
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.textContent = localeText("正在排队 Zotero 关键词同步…", "Queueing the Zotero keyword sync…");
+    try {
+      const result = await api("/api/tasks/zotero_keyword_sync", { method: "POST", body: { args: {} } });
+      toast(result.already_active
+        ? localeText("Zotero 关键词同步已在队列中或正在运行。", "A Zotero keyword sync is already queued or running.")
+        : localeText("Zotero 关键词同步已加入队列。", "Zotero keyword sync queued."), "success");
+      await refreshZoteroKeywordSyncStatus(root, token);
+    } catch (error) {
+      toast(localizedError(error), "error");
+      button.disabled = false;
+    } finally {
+      button.textContent = localeText("立即同步", "Sync now");
+    }
+  });
+  $("#zotero-sync-refresh", root).addEventListener("click", () => {
+    void refreshZoteroKeywordSyncStatus(root, token);
+  });
+  void loadKeywordLibrary();
+  void refreshZoteroKeywordSyncStatus(root, token);
+  await loadLibraries();
+}
+
 function strategyDescription(strategy) {
   const descriptions = {
-    core_relevance_v2: "先由模型为每个关键词给出内容相关度。资格只看主关键词：按主关键词权重计算平均相关度，并且至少一个主关键词达到“强匹配”门槛；两项都满足才通过。通过后，参考关键词和收藏作者只用于排序，不能让无关论文获得资格。",
-    legacy_weighted_keyword_v1: "将主关键词和参考关键词的得分按权重累加，再叠加专家作者加分；总分达到“基础分 + 权重系数 × 全部关键词总权重”即通过。参考词和作者加分同时影响资格与排序，适合复现旧报告或临时回退，但可能放大非核心信号。",
-    weighted_keyword_with_penalties_v1: "按加权关键词 V1 计算主关键词、参考关键词与作者加分，再按相关度和独立权重扣除不关注关键词。及格线仅由加分关键词权重决定。",
-    learned_preference_v1: "以加权关键词 V1 为基础，再加入从喜欢/不喜欢和历史通过记录学习到的关键词、作者偏好。每个学习项先限幅再衰减，且已直接配置的关键词不会重复计算；但学习项仍会改变总分，因此也可能改变资格。适合个人化筛选，不适合严格复现基准结果。",
+    core_relevance_v2: "主关键词的加权平均相关度和至少一个强匹配共同决定推荐资格；参考词和作者加分只影响合格论文排序。",
+    legacy_weighted_keyword_v1: "主关键词、参考关键词与作者加分按权重累计，达到及格线即推荐；这些信号同时影响资格与排序。",
+    weighted_keyword_with_penalties_v1: "在加权关键词 V1 上增加不关注关键词扣分；及格线只由加分项决定。",
+    learned_preference_v1: "在加权关键词 V1 上叠加经限幅和衰减的学习偏好；学习项会影响资格与排序。",
   };
   return `<p class="info-box">${escapeHtml(descriptions[strategy] || descriptions.core_relevance_v2)}</p>`;
 }
@@ -3218,7 +4385,7 @@ function strategyQualificationNotice(strategy) {
 function renderStrategyFields(strategy) {
   const maxKeywordScore = Math.max(1, Number(configValue("max_score_per_keyword", 10)) || 10);
   if (strategy === "core_relevance_v2") return `<div class="form-grid three">${field({ label: "核心相关性门槛", key: "core_relevance_threshold", type: "number", min: 0, max: maxKeywordScore, step: 0.5, fallback: 6 })}${field({ label: "核心词强匹配门槛", key: "core_keyword_min_score", type: "number", min: 0, max: maxKeywordScore, step: 0.5, fallback: 7 })}${field({ label: "参考词排序系数", key: "reference_ranking_weight", type: "number", min: 0, max: 5, step: 0.05, fallback: 0.25, help: "仅影响已合格论文的排序，不参与是否推荐。" })}</div>${field({ label: "每个关键词最高得分", key: "max_score_per_keyword", type: "number", min: 1, max: 100, fallback: 10 })}`;
-  if (strategy === "learned_preference_v1") return `<div class="form-grid two">${field({ label: "学习权重衰减系数", key: "learned_weight_dampening", type: "number", min: 0, max: 1, step: 0.05, fallback: 0.5 })}${field({ label: "学习单项限幅", key: "learned_term_weight_cap", type: "number", min: 0.1, max: 10, step: 0.1, fallback: 2 })}</div>${legacyStrategyFields()}<div id="learned-library"><div class="loading">正在读取偏好词库…</div></div>`;
+  if (strategy === "learned_preference_v1") return `<div class="form-grid two">${field({ label: "学习权重衰减系数", key: "learned_weight_dampening", type: "number", min: 0, max: 1, step: 0.05, fallback: 0.5 })}${field({ label: "学习单项限幅", key: "learned_term_weight_cap", type: "number", min: 0.1, max: 10, step: 0.1, fallback: 2 })}</div>${legacyStrategyFields()}<div id="learned-library">${loadingSkeleton("正在读取偏好词库…")}</div>`;
   return legacyStrategyFields();
 }
 
@@ -3292,28 +4459,16 @@ function authorBonusEditor() {
 }
 
 function renderAuthorBonus(editor = authorBonusEditor()) {
-  const enabled = booleanValue(configValue("enable_author_bonus", false), false);
-  return section("作者加分", `<p class="hint-text">为指定作者设置独立加分；核心相关性 V2 仅在论文已经合格后用于排序。</p>${field({ label: "启用作者加分", key: "enable_author_bonus", type: "checkbox", fallback: false })}<div id="author-bonus-entry-region" ${enabled ? "" : "hidden"}>${weightedEntryEditor(editor)}</div>`, { icon: "👤" });
+  return section("作者加分", `<p class="hint-text">核心相关性 V2 中，作者加分仅影响合格论文排序。</p><div id="author-bonus-entry-region" hidden>${weightedEntryEditor(editor)}</div>`, {
+    toggle: field({ label: "启用作者加分", key: "enable_author_bonus", type: "checkbox", fallback: false, compact: true, controls: "author-bonus-entry-region" }),
+  });
 }
 
-function llmSection(role, title, icon) {
-  const prefix = role === "cheap" ? "CHEAP_LLM" : "SMART_LLM";
-  const keyPrefix = role === "cheap" ? "cheap" : "smart";
-  const hint = role === "cheap"
-    ? "用于快速评分和关键词生成，选择速度快、成本低的模型。"
-    : "用于深度分析和内容理解，选择能力强的模型。";
-  const presets = [
-    ["openai", "OpenAI", "https://api.openai.com/v1"], ["deepseek", "DeepSeek", "https://api.deepseek.com/v1"], ["ollama", "Ollama（本地）", "http://127.0.0.1:11434/v1"], ["zhipu", "智谱 AI", "https://open.bigmodel.cn/api/paas/v4"], ["custom", "自定义", ""],
-  ];
-  const base = envValue(`${prefix}__BASE_URL`, "https://api.openai.com/v1");
-  const detected = presets.find(([id, _label, url]) => url && base.includes(url))?.[0] || "custom";
-  return section(title, `<p class="hint-text">${hint}</p><div class="form-grid two"><label class="form-field"><span>服务商预设</span><select id="${keyPrefix}-provider">${presets.map(([id, label]) => `<option value="${id}" ${id === detected ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}</select></label>${field({ label: "Base URL", key: `${prefix}__BASE_URL`, scope: "env", fallback: base, placeholder: "https://api.example.com/v1" })}${field({ label: "API Key", key: `${prefix}__API_KEY`, scope: "env", type: "secret" })}${field({ label: "模型名称", key: `${prefix}__MODEL_NAME`, scope: "env", fallback: role === "cheap" ? "gpt-4o-mini" : "gpt-4o" })}${field({ label: "Temperature", key: `${prefix}__TEMPERATURE`, scope: "env", type: "range", min: 0, max: 2, step: 0.1, fallback: 0.3 })}</div><div class="action-row"><button class="secondary-button" data-test-llm="${role}">测试连接</button><span id="${keyPrefix}-test-result" class="inline-result"></span></div>`, { icon });
-}
 
 function mineruSection() {
   const selected = configValue("pdf_parser_mode", "pymupdf") === "mineru";
   if (!selected) return "";
-  return `${divider()}${section("MinerU PDF 解析 API", `<p class="hint-text">MinerU 提供高质量云端 PDF 解析，Token 每 3 个月过期。点击测试可查看额度余量和过期时间。</p>${field({ label: "MinerU API Key", key: "MINERU_API_KEY", scope: "env", type: "secret", help: "登录 mineru.net 获取 API Token。" })}<div class="action-row"><button class="secondary-button" data-test-mineru="1">测试连接</button><span class="inline-result">点击测试可查看 Token 过期日期和剩余额度。</span><a href="https://mineru.net/apiManage/apiKey" target="_blank" rel="noreferrer">打开 MinerU API 控制面板 ↗</a><span id="mineru-test-result" class="inline-result"></span></div>`, { icon: "📄", hint: "仅在 PDF 解析器选择 MinerU 时显示。" })}`;
+  return section("MinerU PDF 解析 API", `<p class="hint-text">Token 有效期 3 个月；连接测试可查看额度和到期时间。</p>${field({ label: "MinerU API Key", key: "MINERU_API_KEY", scope: "env", type: "secret" })}<div class="action-row"><a href="https://mineru.net/apiManage/apiKey" target="_blank" rel="noreferrer">打开 MinerU API 控制面板 ↗</a><button class="secondary-button" data-test-mineru="1">测试连接</button><span id="mineru-test-result" class="inline-result"></span></div>`);
 }
 
 function thirdPartySection() {
@@ -3324,75 +4479,1071 @@ function thirdPartySection() {
   // consistent with what the worker will actually call.
   const openAlexEnabled = booleanValue(envValue("ENABLE_OPENALEX"), true);
   const semanticEnabled = booleanValue(envValue("ENABLE_SEMANTIC_SCHOLAR_TLDR"), true);
-  const openAlexFields = `<p class="hint-text">免费 API Key 可将每日 API 额度提高到匿名使用的 10 倍，并可查看用量。</p>${field({ label: "OpenAlex API Key", key: "OPENALEX_API_KEY", scope: "env", type: "secret" })}<div class="action-row"><button class="secondary-button" data-test-third="openalex">测试 OpenAlex 连接</button><a href="https://openalex.org/settings/api" target="_blank" rel="noreferrer">打开 OpenAlex API 控制台 ↗</a><span id="openalex-test-result" class="inline-result"></span></div>`;
-  const semanticFields = `<p class="hint-text">用于可选 TL;DR 增强。匿名额度由所有用户共享；API Key 初始限额为每秒 1 次，应用会自动按此节奏请求。</p>${field({ label: "将 TL;DR 翻译为中文", key: "TRANSLATE_SEMANTIC_SCHOLAR_TLDR", scope: "env", type: "checkbox", fallback: true, help: "关闭后报告显示来源原文，不请求 LLM 翻译。" })}${field({ label: "Semantic Scholar API Key", key: "SEMANTIC_SCHOLAR_API_KEY", scope: "env", type: "secret" })}<div class="action-row"><button class="secondary-button" data-test-third="semantic_scholar">测试 Semantic Scholar 连接</button><a href="https://www.semanticscholar.org/product/api#api-key-form" target="_blank" rel="noreferrer">打开 Semantic Scholar API 申请页 ↗</a><span id="semantic_scholar-test-result" class="inline-result"></span></div>`;
+  const openAlexFields = `<p class="hint-text">API Key 可将每日额度提升至匿名额度的 10 倍，并支持用量查询。</p>${field({ label: "OpenAlex API Key", key: "OPENALEX_API_KEY", scope: "env", type: "secret" })}<div class="action-row"><a href="https://openalex.org/settings/api" target="_blank" rel="noreferrer">打开 OpenAlex API 控制台 ↗</a><button class="secondary-button" data-test-third="openalex">测试 OpenAlex 连接</button><span id="openalex-test-result" class="inline-result"></span></div>`;
+  const semanticFields = `<p class="hint-text">匿名额度共享；API Key 默认每秒 1 次，应用会自动限速。</p>${field({ label: "将 TL;DR 翻译为中文", key: "TRANSLATE_SEMANTIC_SCHOLAR_TLDR", scope: "env", type: "checkbox", fallback: true })}${field({ label: "Semantic Scholar API Key", key: "SEMANTIC_SCHOLAR_API_KEY", scope: "env", type: "secret" })}<div class="action-row"><a href="https://www.semanticscholar.org/product/api#api-key-form" target="_blank" rel="noreferrer">打开 Semantic Scholar API 申请页 ↗</a><button class="secondary-button" data-test-third="semantic_scholar">测试 Semantic Scholar 连接</button><span id="semantic_scholar-test-result" class="inline-result"></span></div>`;
   const content = [
-    '<p class="hint-text">开启来源后才会调用对应服务；关闭时会隐藏其配置，已保存的密钥不会被清除。</p>',
-    `<div class="subsection"><div class="card-heading-row"><h3>📚 OpenAlex</h3><label class="toggle-field"><span>启用 OpenAlex 来源</span><input id="openalex-enabled" type="checkbox" ${openAlexEnabled ? "checked" : ""}/><i></i></label></div><p class="hint-text">关闭后不会请求 OpenAlex。开启后，还需在“数据源 → 额外数据源”中选择期刊来源。</p><div id="openalex-dependent" ${openAlexEnabled ? "" : "hidden"}>${openAlexFields}</div></div>`,
-    `<div class="subsection"><div class="card-heading-row"><h3>🧠 Semantic Scholar</h3><label class="toggle-field"><span>启用 Semantic Scholar TL;DR 增强</span><input id="semantic-enabled" type="checkbox" ${semanticEnabled ? "checked" : ""}/><i></i></label></div><p class="hint-text">关闭后不会请求 Semantic Scholar，也不会把其 TL;DR 用于后续处理。</p><div id="semantic-dependent" ${semanticEnabled ? "" : "hidden"}>${semanticFields}</div></div>`,
+    `<div class="subsection"><div class="card-heading-row"><h3>OpenAlex</h3>${toggleField("启用 OpenAlex 来源", `id="openalex-enabled" ${openAlexEnabled ? "checked" : ""}`, { compact: true, controls: "openalex-dependent" })}</div><div id="openalex-dependent" ${openAlexEnabled ? "" : "hidden"}>${openAlexFields}</div></div>`,
+    `<div class="subsection"><div class="card-heading-row"><h3>Semantic Scholar</h3>${toggleField("启用 Semantic Scholar TL;DR 增强", `id="semantic-enabled" ${semanticEnabled ? "checked" : ""}`, { compact: true, controls: "semantic-dependent" })}</div><div id="semantic-dependent" ${semanticEnabled ? "" : "hidden"}>${semanticFields}</div></div>`,
   ].join("");
-  return `${divider()}${section("第三方 API 密钥", content, { icon: "🔑" })}`;
+  return section("第三方论文来源 API", content);
 }
 
-async function renderApi(_token) {
-  const root = $("#page-root");
-  root.innerHTML = `${pageHeader()}${llmSection("cheap", "低成本 LLM", "💸")}${divider()}${llmSection("smart", "高性能 LLM", "🧠")}${mineruSection()}<div id="api-third-party">${thirdPartySection()}</div>`;
-  bindCommon(root);
-  $$("[data-test-llm]", root).forEach((button) => button.addEventListener("click", () => testLlm(button.dataset.testLlm)));
-  $("[data-test-mineru]", root)?.addEventListener("click", () => testConnection("mineru", {
-    api_key: state.draft.env.MINERU_API_KEY,
-  }, "mineru-test-result"));
-  const thirdPartyKeys = {
-    openalex: "OPENALEX_API_KEY",
-    semantic_scholar: "SEMANTIC_SCHOLAR_API_KEY",
-  };
-  $$("[data-test-third]", root).forEach((button) => button.addEventListener("click", () => {
-    const kind = button.dataset.testThird;
-    testConnection(kind, { api_key: state.draft.env[thirdPartyKeys[kind]] }, `${kind}-test-result`);
-  }));
-  const bindThirdPartyToggle = (selector, key, dependent) => $(selector, root)?.addEventListener("change", (event) => {
-    state.draft.env[key] = event.target.checked ? "true" : "false";
-    const fields = $(dependent, root);
-    if (fields) {
-      fields.hidden = !event.target.checked;
-      if (event.target.checked) applyLocale(fields);
-    }
-    markConfigurationDirty();
+function zoteroApiSection() {
+  return section("Zotero 文库 API", `${field({ label: "Zotero API Key", key: "ZOTERO_API_KEY", scope: "env", type: "secret" })}<div class="action-row"><a href="https://www.zotero.org/settings/keys/new" target="_blank" rel="noreferrer">创建 Zotero API Key ↗</a><button class="secondary-button" data-test-zotero="1">测试 Zotero 连接</button><span id="zotero-test-result" class="inline-result"></span></div>`);
+}
+
+const LLM_ROLES = Object.freeze([
+  { id: "cheap", prefix: "CHEAP_LLM", label: "低成本模型", hint: "用于评分、关键词等高频任务。" },
+  { id: "smart", prefix: "SMART_LLM", label: "高成本模型", hint: "用于深度分析等高质量任务。" },
+]);
+
+const LLM_API_PRESETS = Object.freeze([
+  { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1" },
+  { id: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1" },
+  { id: "custom", label: "自定义 OpenAI 兼容服务", baseUrl: "" },
+]);
+const LLM_SELECTED_MODEL_LIMIT = 100;
+
+function llmWorkspace() {
+  const value = configValue("llm_workspace", null);
+  if (value && typeof value === "object") return value;
+  // The server supplies the legacy compatibility view. Keep an incomplete
+  // response usable without inventing provider credentials in the browser.
+  return { version: 1, api_providers: [], subscription_models: {}, roles: Object.fromEntries(LLM_ROLES.map((meta) => [meta.id, {
+    auth_mode: String(envValue(`${meta.prefix}__AUTH_MODE`, "api_key")), provider_id: "", model: String(envValue(`${meta.prefix}__MODEL_NAME`, "")),
+  }])) };
+}
+
+function llmRole(role, workspace = llmWorkspace()) {
+  return workspace.roles?.[role] || { auth_mode: "api_key", provider_id: "", model: "" };
+}
+
+function copyLlmWorkspace() {
+  const next = JSON.parse(JSON.stringify(llmWorkspace()));
+  next.api_providers ||= [];
+  next.subscription_models ||= {};
+  next.roles ||= {};
+  return next;
+}
+
+function editLlmWorkspace(update, origin) {
+  if (!can("manage_env")) return;
+  const next = copyLlmWorkspace();
+  if (update(next) === false) return;
+  state.draft.config.llm_workspace = next;
+  state.draft.reloadLlmEdits?.push(update);
+  markConfigurationDirty(origin);
+}
+
+function llmProvider(id, workspace = llmWorkspace()) {
+  return (workspace.api_providers || []).find((item) => item.id === id);
+}
+
+function llmProviderKey(id) { return `LLM_PROVIDER_${String(id).toUpperCase()}__API_KEY`; }
+function llmProviderTitle(name) { return String(name ?? "").trim() || localeText("未命名供应商", "Unnamed provider"); }
+function llmRoleLabel(role) { return role === "cheap" ? localeText("低成本模型", "Low-cost model") : localeText("高成本模型", "High-cost model"); }
+
+function llmUi() {
+  if (!state.pageData.llmUi) {
+    const workspace = llmWorkspace();
+    state.pageData.llmUi = {
+      token: state.renderToken, providers: new Map(), subscriptions: new Map(),
+      activeAccount: null, accounts: [], accountReady: false, accountChanging: false, roleMemory: {},
+      subscriptionProvider: "openai_siwc", subscriptionProviders: [{ id: "openai_siwc", label: "ChatGPT" }],
+      legacyModels: Object.keys(workspace.subscription_models || {}).length ? []
+        : LLM_ROLES.filter((meta) => workspace.roles?.[meta.id]?.auth_mode === "subscription")
+          .map((meta) => workspace.roles[meta.id].model).filter(Boolean),
+    };
+  }
+  return state.pageData.llmUi;
+}
+
+function llmModelListState(kind, id) {
+  const map = kind === "provider" ? llmUi().providers : llmUi().subscriptions;
+  if (!map.has(id)) map.set(id, { models: [], query: "", limit: 80, loaded: false, loading: false, version: 0, message: "", error: false, open: false });
+  return map.get(id);
+}
+
+function llmSelectedModels(kind, id, workspace = llmWorkspace()) {
+  return kind === "provider" ? (llmProvider(id, workspace)?.models || []) : (workspace.subscription_models?.[id] || []);
+}
+
+function llmModelUsers(kind, id, model = null) {
+  return LLM_ROLES.filter((meta) => {
+    const role = llmRole(meta.id);
+    const usesSource = kind === "provider"
+      ? role.auth_mode === "api_key" && role.provider_id === id
+      : role.auth_mode === "subscription" && llmUi().activeAccount?.client_id === id;
+    return usesSource && (model === null || role.model === model);
   });
-  bindThirdPartyToggle("#openalex-enabled", "ENABLE_OPENALEX", "#openalex-dependent");
-  bindThirdPartyToggle("#semantic-enabled", "ENABLE_SEMANTIC_SCHOLAR_TLDR", "#semantic-dependent");
-  ["cheap", "smart"].forEach((role) => $("#" + role + "-provider", root)?.addEventListener("change", (event) => {
-    const urls = { openai: "https://api.openai.com/v1", deepseek: "https://api.deepseek.com/v1", ollama: "http://127.0.0.1:11434/v1", zhipu: "https://open.bigmodel.cn/api/paas/v4", custom: "" };
-    const key = `${role === "cheap" ? "CHEAP_LLM" : "SMART_LLM"}__BASE_URL`;
-    if (event.target.value !== "custom") {
-      state.draft.env[key] = urls[event.target.value];
-      const baseUrlInput = $(`[data-field="${key}"][data-scope="env"]`, root);
-      if (baseUrlInput) baseUrlInput.value = urls[event.target.value];
-      markConfigurationDirty();
-    }
-  }));
 }
 
-async function testLlm(role) {
-  const prefix = role === "cheap" ? "CHEAP_LLM" : "SMART_LLM";
-  const keyPrefix = role === "cheap" ? "cheap" : "smart";
-  await testConnection(`${role}_llm`, {
-    api_key: state.draft.env[`${prefix}__API_KEY`], base_url: envValue(`${prefix}__BASE_URL`), model: envValue(`${prefix}__MODEL_NAME`),
-  }, `${keyPrefix}-test-result`);
+function llmUsageMessage(users) {
+  const names = users.map((meta) => llmRoleLabel(meta.id)).join(localeText("、", ", "));
+  return localeText(`${names}正在使用，请先为该角色更换模型。`, `${names} is using this selection. Choose another model for that role first.`);
+}
+
+function llmRoleSource(role) {
+  return role.auth_mode === "subscription" ? "subscription" : role.provider_id ? `api:${role.provider_id}` : "";
+}
+
+function llmSourceOptions(roleId) {
+  const value = llmRoleSource(llmRole(roleId));
+  const providers = llmWorkspace().api_providers || [];
+  const missing = value.startsWith("api:") && !providers.some((provider) => value === `api:${provider.id}`);
+  return `<option value="">${escapeHtml(localeText("请选择来源", "Choose a source"))}</option>`
+    + (missing ? `<option value="${escapeAttribute(value)}" selected disabled>${localeText("供应商已移除", "Provider removed")}</option>` : "")
+    + providers.map((provider) => `<option translate="no" value="api:${escapeAttribute(provider.id)}" ${value === `api:${provider.id}` ? "selected" : ""}>${escapeHtml(provider.name)}</option>`).join("")
+    + `<option value="subscription" ${value === "subscription" ? "selected" : ""}>${localeText("ChatGPT 订阅（仅推理等级）", "ChatGPT subscription (reasoning effort only)")}</option>`;
+}
+
+function llmModelSelection(roleId) {
+  const role = llmRole(roleId);
+  const workspace = llmWorkspace();
+  const subscription = role.auth_mode === "subscription";
+  const active = llmUi().activeAccount;
+  const models = subscription ? (workspace.subscription_models?.[active?.client_id] || []) : (llmProvider(role.provider_id)?.models || []);
+  const selected = String(role.model || "");
+  const matching = models.includes(selected);
+  let problem = "";
+  if (!subscription && !role.provider_id) problem = localeText("请先选择来源，再选择模型。", "Choose a source, then a model.");
+  else if (subscription && llmUi().accountChanging) problem = localeText("正在切换账户，请稍候。", "Switching accounts. Please wait.");
+  else if (selected && !matching) problem = subscription
+    ? localeText("当前模型不在此账户的常用模型中，请重新选择。", "This model is not selected for the current account. Choose a model again.")
+    : localeText("当前模型不在供应商的已选模型中，请重新选择。", "This model is not selected for its provider. Choose a model again.");
+  else if (!models.length) problem = subscription
+    ? localeText("先在下方当前订阅账户的卡片中添加模型。", "Add models in the current subscription account card below first.")
+    : localeText("先在下方对应供应商中添加模型。", "Add models to this provider below first.");
+  const options = `<option value="" disabled hidden ${selected ? "" : "selected"}>${escapeHtml(localeText("请选择模型", "Choose a model"))}</option>`
+    + (selected && !matching ? `<option translate="no" value="${escapeAttribute(selected)}" selected disabled>${escapeHtml(selected)}</option>` : "")
+    + models.map((model) => `<option translate="no" value="${escapeAttribute(model)}" ${model === selected ? "selected" : ""}>${escapeHtml(model)}</option>`).join("");
+  return { options, problem, hasModels: models.length > 0, valid: Boolean(selected && matching && !(subscription && llmUi().accountChanging)), subscription };
+}
+
+function llmModelCard(meta) {
+  const selected = llmModelSelection(meta.id);
+  return `<article class="llm-model-card" data-llm-model-card="${meta.id}">
+    <div class="llm-model-heading"><div><h3>${escapeHtml(meta.label)}</h3><p>${escapeHtml(meta.hint)}</p></div></div>
+    <div class="llm-role-selectors">
+      <label class="form-field"><span>${localeText("来源", "Source")}</span><select data-llm-role-source="${meta.id}">${llmSourceOptions(meta.id)}</select></label>
+      <label class="form-field"><span>${localeText("模型", "Model")}</span><select data-llm-role-model="${meta.id}" ${selected.hasModels ? "" : "disabled"}>${selected.options}</select></label>
+    </div>
+    <p class="llm-role-problem" data-llm-role-problem="${meta.id}" ${selected.problem ? "" : "hidden"}>${escapeHtml(selected.problem)}</p>
+    <div class="llm-parameters"><div class="form-grid two llm-parameter-grid">
+      ${field({ label: "参数模式", key: `${meta.prefix}__PARAMETER_MODE`, scope: "env", type: "select", fallback: "auto", choices: [{ value: "auto", label: "自动（优先温度，不支持时用推理等级）" }, { value: "reasoning", label: "推理等级" }, { value: "temperature", label: "温度" }] })}
+      <div id="${meta.id}-reasoning-fields">${field({ label: "推理等级", key: `${meta.prefix}__REASONING_EFFORT`, scope: "env", type: "select", fallback: "medium", choices: ["none", "minimal", "low", "medium", "high", "xhigh", "max"] })}</div>
+      <div id="${meta.id}-temperature-fields">${field({ label: "温度", key: `${meta.prefix}__TEMPERATURE`, scope: "env", type: "range", min: 0, max: 2, step: 0.1, fallback: 0.3 })}</div>
+    </div></div>
+    <div class="action-row llm-test-row"><button type="button" class="secondary-button" data-test-llm="${meta.id}">${localeText("测试模型", "Test model")}</button><span id="${meta.id}-test-result" class="inline-result" role="status"></span></div>
+  </article>`;
+}
+
+function llmWorkspaceSection() {
+  return section("LLM 模型与授权", `<p class="hint-text llm-workspace-hint">${localeText("保存后，新任务使用所选模型。模型测试会发送一次简短推理请求，消耗少量 API 用量或订阅额度。", "New tasks use your selected models after saving. Model tests send a short inference request and consume a small amount of API usage or subscription allowance.")}</p><div class="llm-model-grid">${LLM_ROLES.map(llmModelCard).join("")}</div>`, { className: "llm-workspace" });
+}
+
+function syncLlmParameterFields(root, meta) {
+  const mode = String(envValue(`${meta.prefix}__PARAMETER_MODE`, "auto"));
+  const subscription = llmRole(meta.id).auth_mode === "subscription";
+  $(`#${meta.id}-reasoning-fields`, root).hidden = !subscription && mode === "temperature";
+  $(`#${meta.id}-temperature-fields`, root).hidden = subscription || mode === "reasoning";
+}
+
+function refreshLlmRoleChoices(root) {
+  LLM_ROLES.forEach((meta) => {
+    const select = $(`[data-llm-role-model="${meta.id}"]`, root);
+    if (!select) return;
+    const selection = llmModelSelection(meta.id);
+    const source = $(`[data-llm-role-source="${meta.id}"]`, root);
+    source.innerHTML = llmSourceOptions(meta.id);
+    refreshPrettySelect(source);
+    select.innerHTML = selection.options;
+    select.disabled = !selection.hasModels;
+    refreshPrettySelect(select);
+    const problem = $(`[data-llm-role-problem="${meta.id}"]`, root);
+    problem.textContent = selection.problem;
+    problem.hidden = !selection.problem;
+    syncLlmParameterFields(root, meta);
+  });
+}
+
+let openLlmModelPicker = null;
+let llmModelPositionFrame = 0;
+
+function llmModelPicker(kind, id) {
+  const entry = llmModelListState(kind, id);
+  const controlId = `llm-model-picker-${++listboxSequence}`;
+  return `<div class="llm-model-picker" data-model-picker="${kind}" data-model-owner="${escapeAttribute(id)}">
+    <div class="llm-model-toolbar"><div class="form-field"><span id="${controlId}-label">${localeText("添加模型", "Add model")}</span>
+      <div class="llm-model-combobox" data-model-combobox>
+        <input data-model-query role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="${controlId}-options" aria-labelledby="${controlId}-label" autocomplete="off" spellcheck="false" maxlength="256" value="${escapeAttribute(entry.query)}" placeholder="${localeText("选择模型，或输入模型名称后回车添加", "Choose a model or enter its ID and press Enter")}" />
+        <button type="button" class="llm-model-toggle" data-model-toggle aria-label="${localeText("展开模型列表", "Open model list")}" aria-controls="${controlId}-options" aria-expanded="false"><i class="dropdown-chevron" aria-hidden="true"></i></button>
+        <div class="llm-model-options" data-model-options id="${controlId}-options" role="listbox" aria-labelledby="${controlId}-label" hidden></div>
+      </div></div><button type="button" class="secondary-button" ${kind === "provider" ? "data-provider-fetch" : 'id="subscription-fetch-models" disabled'}>${localeText("获取模型", "Fetch models")}</button></div>
+    <p class="inline-result llm-catalogue-status" data-model-status role="status"></p><div class="llm-selected-models" data-model-selected role="list" aria-label="${localeText("已添加模型", "Added models")}"></div>
+  </div>`;
+}
+
+function closeLlmModelPicker(picker = openLlmModelPicker) {
+  if (!picker) return;
+  $('[data-model-options]', picker).hidden = true;
+  const input = $('[data-model-query]', picker);
+  input.setAttribute("aria-expanded", "false");
+  input.removeAttribute("aria-activedescendant");
+  $('[data-model-toggle]', picker).setAttribute("aria-expanded", "false");
+  $('[data-model-combobox]', picker).classList.remove("is-open", "opens-upward");
+  if (openLlmModelPicker === picker) openLlmModelPicker = null;
+}
+
+function positionLlmModelPicker(picker) {
+  if (!picker?.isConnected || $('[data-model-options]', picker).hidden) return;
+  const combo = $('[data-model-combobox]', picker);
+  const options = $('[data-model-options]', picker);
+  const rect = $('[data-model-query]', picker).getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const top = viewport?.offsetTop || 0;
+  const bottom = top + (viewport?.height || window.innerHeight);
+  const below = Math.max(0, bottom - rect.bottom - 12);
+  const above = Math.max(0, rect.top - top - 12);
+  const upward = below < Math.min(240, options.scrollHeight) && above > below;
+  combo.classList.toggle("opens-upward", upward);
+  options.style.maxHeight = `${Math.min(264, upward ? above : below)}px`;
+  options.style.width = `${Math.max(rect.width, Math.min(picker.getBoundingClientRect().right, window.innerWidth - 12) - rect.left)}px`;
+}
+
+function scheduleLlmModelPosition() {
+  if (!openLlmModelPicker?.isConnected || llmModelPositionFrame) return;
+  llmModelPositionFrame = requestAnimationFrame(() => {
+    llmModelPositionFrame = 0;
+    positionLlmModelPicker(openLlmModelPicker);
+  });
+}
+
+function showLlmModelPicker(picker) {
+  const input = $('[data-model-query]', picker);
+  if (input.disabled) return;
+  if (openLlmModelPicker && openLlmModelPicker !== picker) closeLlmModelPicker();
+  openLlmModelPicker = picker;
+  $('[data-model-combobox]', picker).classList.add("is-open");
+  $('[data-model-options]', picker).hidden = false;
+  input.setAttribute("aria-expanded", "true");
+  $('[data-model-toggle]', picker).setAttribute("aria-expanded", "true");
+  positionLlmModelPicker(picker);
+}
+
+function llmModelEditingAllowed(kind, id) {
+  if (!can("manage_env")) return false;
+  const ui = llmUi();
+  return kind === "provider" || Boolean(id && ui.accountReady && !ui.accountChanging && !ui.storageError && ui.activeAccount?.client_id === id);
+}
+
+function renderLlmModelOptions(picker) {
+  if (!picker) return;
+  const kind = picker.dataset.modelPicker;
+  const id = picker.dataset.modelOwner;
+  const entry = llmModelListState(kind, id);
+  const selected = llmSelectedModels(kind, id);
+  const selectedSet = new Set(selected);
+  const query = entry.query.trim();
+  const search = query.toLocaleLowerCase();
+  const filtered = entry.models.filter((item) => !selectedSet.has(item.id) && `${item.id} ${item.display_name}`.toLocaleLowerCase().includes(search));
+  const list = $('[data-model-options]', picker);
+  const scrollTop = list.scrollTop;
+  const activeModel = $('[data-model-option][aria-selected="true"]', list)?.dataset.modelId;
+  const canCreate = validLlmModelId(query) && !selectedSet.has(query) && !entry.models.some((item) => item.id === query);
+  const choices = filtered.slice(0, entry.limit).map((item, index) => `<button type="button" role="option" tabindex="-1" translate="no" id="${list.id}-${index}" aria-selected="false" data-model-option data-model-id="${escapeAttribute(item.id)}">${escapeHtml(item.id)}</button>`);
+  if (canCreate) choices.push(`<button type="button" role="option" tabindex="-1" translate="no" id="${list.id}-create" aria-selected="false" data-model-option data-model-create data-model-id="${escapeAttribute(query)}">${escapeHtml(localeText(`添加“${query}”`, `Add “${query}”`))}</button>`);
+  if (filtered.length > entry.limit) choices.push(`<button type="button" role="option" tabindex="-1" id="${list.id}-more" aria-selected="false" data-model-more>${localeText("显示更多模型", "Show more models")}</button>`);
+  list.innerHTML = choices.join("") || `<p class="empty-state">${escapeHtml(selectedSet.has(query) ? localeText("该模型已添加。", "This model is already added.") : entry.loading ? localeText("正在获取模型…", "Fetching models…") : query ? localeText("没有匹配的模型，可输入完整模型名称添加。", "No matching models. Enter a complete model ID to add it.") : localeText("获取模型后选择，或输入模型名称添加。", "Fetch models to choose one, or type a model ID to add it."))}</p>`;
+  list.scrollTop = scrollTop;
+  const input = $('[data-model-query]', picker);
+  const active = $$('[data-model-option]', list).find((option) => option.dataset.modelId === activeModel);
+  if (active) { active.setAttribute("aria-selected", "true"); input.setAttribute("aria-activedescendant", active.id); }
+  else input.removeAttribute("aria-activedescendant");
+  const allowed = llmModelEditingAllowed(kind, id);
+  input.disabled = $('[data-model-toggle]', picker).disabled = !allowed;
+  const selectedList = $('[data-model-selected]', picker);
+  // Keep selected rows and scroll state stable while filtering the catalogue.
+  const selectedSignature = JSON.stringify([selected, allowed, state.language]);
+  if (selectedList._adrSelectedModelSignature !== selectedSignature) {
+    const selectedScroll = selectedList.scrollTop;
+    selectedList.innerHTML = selected.map((model) => `<div class="llm-selected-model" role="listitem" translate="no"><span>${escapeHtml(model)}</span><button type="button" class="icon-danger" data-model-remove data-model-id="${escapeAttribute(model)}" aria-label="${escapeAttribute(localeText(`移除 ${model}`, `Remove ${model}`))}" ${allowed ? "" : "disabled"}>×</button></div>`).join("");
+    selectedList.hidden = !selected.length;
+    selectedList.scrollTop = selectedScroll;
+    selectedList._adrSelectedModelSignature = selectedSignature;
+  }
+  const message = $('[data-model-status]', picker);
+  message.textContent = entry.loading ? localeText("正在获取模型…", "Fetching models…")
+    : typeof entry.message === "function" ? entry.message() : localizedString(entry.message);
+  message.className = `inline-result llm-catalogue-status${entry.error ? " error" : ""}`;
+  const fetchButton = $('[data-provider-fetch], #subscription-fetch-models', picker);
+  fetchButton.disabled = entry.loading || !allowed || (kind === "subscription" && !(llmUi().activeAccount?.connected && llmUi().activeAccount?.authorized));
+  if (!allowed) closeLlmModelPicker(picker);
+  else positionLlmModelPicker(picker);
+}
+
+function llmProviderCard(provider) {
+  const entry = llmModelListState("provider", provider.id);
+  const key = llmProviderKey(provider.id);
+  const placeholder = secretConfigured(key) ? localeText("已配置；留空则保持不变", "Configured; leave blank to keep it") : localeText("请输入 API Key", "Enter API key");
+  return `<details class="llm-provider-card" data-llm-provider="${escapeAttribute(provider.id)}" ${entry.open ? "open" : ""}><summary><strong class="llm-provider-title" data-provider-title translate="no">${escapeHtml(llmProviderTitle(provider.name))}</strong></summary><div class="llm-provider-body">
+    <div class="form-grid two"><label class="form-field"><span>${localeText("供应商名称", "Provider name")}</span><input data-provider-name maxlength="80" value="${escapeAttribute(provider.name)}" /></label><label class="form-field"><span>Base URL</span><input data-provider-url type="url" maxlength="2048" value="${escapeAttribute(provider.base_url)}" placeholder="https://api.example.com/v1" /></label></div>
+    <div class="llm-provider-credentials"><label class="form-field"><span>API Key</span><input type="password" data-provider-key data-field="${escapeAttribute(key)}" data-scope="env" data-secret="1" autocomplete="new-password" value="${escapeAttribute(state.draft.env[key] || "")}" placeholder="${escapeAttribute(placeholder)}" /></label></div>
+    ${llmModelPicker("provider", provider.id)}
+    <div class="action-row llm-provider-actions"><button type="button" class="danger-button compact-button" data-provider-delete>${localeText("删除供应商", "Delete provider")}</button></div>
+  </div></details>`;
+}
+
+function llmProvidersSection() {
+  const providers = llmWorkspace().api_providers || [];
+  return section(localeText("API 供应商", "API Providers"), `<div class="llm-provider-add"><label class="form-field"><span>${localeText("添加供应商", "Add a provider")}</span><select id="llm-api-provider">${LLM_API_PRESETS.map((preset) => `<option value="${preset.id}">${escapeHtml(preset.id === "custom" ? localeText(preset.label, "Custom OpenAI-compatible service") : preset.label)}</option>`).join("")}</select></label><button type="button" class="primary-button" id="llm-provider-add">${localeText("添加供应商", "Add provider")}</button></div><div id="llm-providers">${providers.map(llmProviderCard).join("")}</div><p id="llm-providers-empty" class="empty-state" ${providers.length ? "hidden" : ""}>${localeText("尚未添加 API 供应商。", "No API providers added yet.")}</p>`, { id: "llm-providers", className: "llm-providers-section" });
+}
+
+function subscriptionCallbackPanel() {
+  return `<section id="subscription-callback" class="subscription-callback" aria-labelledby="subscription-callback-heading" hidden>
+    <h3 id="subscription-callback-heading"></h3>
+    <p id="subscription-callback-help" class="hint-text"></p>
+    <a id="subscription-authorization-link" target="_blank" rel="noopener noreferrer" hidden></a>
+    <form id="subscription-callback-form">
+      <div class="form-field"><input id="subscription-callback-url" type="url" autocomplete="off" spellcheck="false" maxlength="18000" required aria-label="${escapeAttribute(localeText("完整回调地址", "Full callback URL"))}" aria-describedby="subscription-callback-help" placeholder="${escapeAttribute(localeText("粘贴授权后地址栏中的完整地址", "Paste the full address shown after authorization"))}" /></div>
+      <div class="action-row"><button id="subscription-callback-submit" class="primary-button" type="submit">${localeText("完成授权", "Complete sign-in")}</button><span id="subscription-callback-result" class="inline-result" role="status" aria-live="polite"></span></div>
+    </form>
+  </section>`;
+}
+
+function subscriptionAuthorizationState() {
+  // Keep the pending UI through locale changes within this page. Callback
+  // codes are never retained in this state or browser storage.
+  return llmUi().authorization ||= { visible: false, starting: false, completing: false, url: "", retryUrl: "", callbackMode: "", error: "" };
+}
+
+function renderSubscriptionCallback(root) {
+  const panel = $('#subscription-callback', root);
+  if (!panel) return;
+  const authorization = subscriptionAuthorizationState();
+  panel.hidden = !authorization.visible;
+  const busy = authorization.starting || authorization.completing;
+  const canSubmit = Boolean(authorization.url);
+  const manual = authorization.callbackMode === "manual";
+  $('#subscription-callback-heading', panel).textContent = authorization.retryUrl
+    ? localeText("重新授权 ChatGPT", "Retry ChatGPT sign-in")
+    : manual ? localeText("粘贴回调地址完成授权", "Paste the callback URL to finish sign-in")
+    : localeText("回调页面打不开？在此完成授权", "Callback page unavailable? Complete sign-in here");
+  const help = $('#subscription-callback-help', panel);
+  help.hidden = !busy && !canSubmit;
+  help.textContent = manual
+    ? localeText("OpenAI 会跳回当前设备的 127.0.0.1。请在 5 分钟内复制地址栏中的完整地址，回到发起授权的面板提交。", "OpenAI returns to 127.0.0.1 on this device. Copy the full address and submit it in the panel that started sign-in within 5 minutes.")
+    : localeText("若回调页面打不开，请在 5 分钟内复制地址栏中的完整地址，回到发起授权的面板提交。", "If the callback page cannot open, copy its full address and submit it in the panel that started sign-in within 5 minutes.");
+  const link = $('#subscription-authorization-link', panel);
+  const linkUrl = authorization.retryUrl || authorization.url;
+  link.hidden = !linkUrl;
+  if (linkUrl) link.href = linkUrl;
+  else link.removeAttribute("href");
+  link.textContent = authorization.retryUrl
+    ? localeText("重新打开 OpenAI 授权页面", "Reopen the OpenAI authorization page")
+    : localeText("打开 OpenAI 授权页面", "Open the OpenAI authorization page");
+  const submit = $('#subscription-callback-submit', panel);
+  submit.disabled = busy || !canSubmit;
+  submit.hidden = !busy && !canSubmit;
+  const input = $('#subscription-callback-url', panel);
+  input.disabled = submit.disabled;
+  input.closest(".form-field").hidden = submit.hidden;
+  if (!authorization.visible) input.value = "";
+  const result = $('#subscription-callback-result', panel);
+  result.className = `inline-result${authorization.error ? " error" : ""}`;
+  result.textContent = authorization.starting ? localeText("正在打开授权页面…", "Opening the authorization page…")
+    : authorization.completing ? localeText("正在完成授权…", "Completing sign-in…") : localizedString(authorization.error);
+}
+
+function llmSubscriptionDetails() {
+  return section(localeText("订阅账户", "Subscription Accounts"), `<div id="llm-subscription-auth">
+    <p class="hint-text llm-subscription-intro">${localeText("两档模型共用当前账户，常用模型按账户保存。", "Both model roles use the current account. Model selections are saved per account.")}</p>
+    <div class="llm-subscription-toolbar"><label class="form-field"><span>${localeText("订阅服务", "Subscription service")}</span><select id="subscription-provider-select"><option value="openai_siwc">ChatGPT</option></select></label>
+      <div class="action-row llm-subscription-actions"><button class="primary-button" id="subscription-authorize" type="button" disabled>${localeText("授权 ChatGPT", "Authorize ChatGPT")}</button></div>
+    </div><p id="subscription-connection-state" class="hint-text" role="status">${localeText("正在读取授权状态…", "Loading authorization status…")}</p>
+    <div id="subscription-accounts" class="llm-subscription-accounts"></div>
+    <div id="subscription-chatgpt-help">${subscriptionCallbackPanel()}<p class="hint-text"><a href="https://chatgpt.com/#settings" target="_blank" rel="noreferrer">${localeText("ChatGPT 设置与额度", "ChatGPT settings and usage")} ↗</a></p></div>
+  </div>`, { id: "llm-subscription" });
+}
+
+function llmSubscriptionProvider(account) { return account?.provider || "openai_siwc"; }
+
+function renderLlmSubscriptionAccounts(root) {
+  const ui = llmUi();
+  const host = $('#subscription-accounts', root);
+  const accounts = ui.accounts.filter((account) => llmSubscriptionProvider(account) === ui.subscriptionProvider);
+  const activeId = ui.activeAccount?.client_id;
+  const signature = JSON.stringify([state.language, ui.subscriptionProvider, activeId, accounts]);
+  if (host._adrAccountsSignature !== signature) {
+    const previousPicker = $('#subscription-model-picker', host);
+    const visibleActive = accounts.find((account) => account.client_id === activeId);
+    if (previousPicker && previousPicker.firstElementChild?.dataset.modelOwner !== visibleActive?.client_id) closeLlmModelPicker(previousPicker.firstElementChild);
+    host.innerHTML = accounts.map((account) => {
+      const id = escapeAttribute(account.client_id);
+      const current = account.client_id === activeId;
+      const connected = account.connected && account.authorized;
+      return `<article class="llm-subscription-account${current ? " is-current" : ""}" data-subscription-account="${id}" data-subscription-provider="${escapeAttribute(llmSubscriptionProvider(account))}" ${current ? 'aria-current="true"' : ""} aria-labelledby="subscription-account-name-${id}">
+        <div class="llm-subscription-account-heading"><div class="llm-subscription-account-name"><h3 id="subscription-account-name-${id}" translate="no">${escapeHtml(account.label || "ChatGPT")}</h3></div><div class="action-row llm-subscription-account-toolbar"><button type="button" class="secondary-button" data-subscription-refresh="${id}">${localeText("刷新账户", "Refresh account")}</button>${account.connected ? `<button type="button" class="danger-button" data-subscription-disconnect="${id}">${localeText("断开账户", "Disconnect account")}</button>` : ""}</div></div>
+        ${connected ? "" : `<p class="hint-text llm-subscription-account-status">${localeText("需要重新授权", "Reauthorization needed")}</p>`}
+        <p class="inline-result llm-subscription-account-result" data-subscription-result="${id}" role="status" aria-live="polite" hidden></p>
+        <div class="action-row llm-subscription-account-actions">${!current ? `<button type="button" class="secondary-button" data-subscription-select="${id}">${localeText("设为当前账户", "Use this account")}</button>` : !connected && ui.subscriptionProvider === "openai_siwc" ? `<button type="button" class="primary-button" data-subscription-reauthorize="${id}">${localeText("重新授权", "Reauthorize")}</button>` : ""}</div>
+        ${current ? '<div id="subscription-model-picker"></div>' : ""}
+      </article>`;
+    }).join("");
+    const picker = $('#subscription-model-picker', host);
+    if (picker && previousPicker?.firstElementChild?.dataset.modelOwner === visibleActive?.client_id) picker.replaceWith(previousPicker);
+    host._adrAccountsSignature = signature;
+    applyLocale(host);
+  }
+  const disabled = !ui.accountReady || ui.accountChanging || ui.storageError;
+  $$('[data-subscription-select], [data-subscription-disconnect], [data-subscription-reauthorize]', host).forEach((button) => { button.disabled = Boolean(disabled); });
+  const authorization = subscriptionAuthorizationState();
+  if (authorization.starting || authorization.completing) $$('[data-subscription-reauthorize]', host).forEach((button) => { button.disabled = true; });
+  const refresh = ui.accountRefresh;
+  $$('[data-subscription-refresh]', host).forEach((button) => { button.disabled = Boolean(ui.accountChanging || refresh?.loading); });
+  $$('[data-subscription-result]', host).forEach((result) => {
+    const selected = refresh?.id === result.dataset.subscriptionResult;
+    result.textContent = selected ? refresh.loading ? localeText("正在刷新账户…", "Refreshing account…")
+      : refresh.error ? localizedString(refresh.error) : localeText("账户状态已刷新。", "Account status refreshed.") : "";
+    result.className = `inline-result llm-subscription-account-result${selected && refresh.error ? " error" : ""}`;
+    result.hidden = !result.textContent;
+  });
+  host.hidden = !accounts.length;
+  refreshLlmSubscriptionPicker(root);
+}
+
+function renderLlmSubscriptionControls(root) {
+  const ui = llmUi();
+  const accounts = ui.accounts.filter((account) => llmSubscriptionProvider(account) === ui.subscriptionProvider);
+  const active = accounts.find((account) => account.client_id === ui.activeAccount?.client_id);
+  const service = ui.subscriptionProviders.find((provider) => provider.id === ui.subscriptionProvider);
+  const valid = active?.connected && active?.authorized;
+  const authorize = $('#subscription-authorize', root);
+  const authorization = subscriptionAuthorizationState();
+  authorize.disabled = !ui.accountReady || ui.accountChanging || ui.storageError || authorization.starting || authorization.completing || ui.subscriptionProvider !== "openai_siwc";
+  authorize.dataset.newAccount = String(accounts.length > 0);
+  authorize.textContent = accounts.length ? localeText("添加账户", "Add account") : localeText(`授权 ${service?.label || "ChatGPT"}`, `Authorize ${service?.label || "ChatGPT"}`);
+  $('#subscription-chatgpt-help', root).hidden = ui.subscriptionProvider !== "openai_siwc";
+  const target = $('#subscription-connection-state', root);
+  if (ui.storageError) target.textContent = localeText("授权存储不可用或权限不安全，请检查本地订阅凭据目录。", "Credential storage is unavailable or insecure. Check the local subscription credential directory.");
+  else if (ui.accountChanging) target.textContent = localeText("正在更新账户，请稍候…", "Updating the account. Please wait…");
+  else if (ui.statusError) target.textContent = localeText("无法读取授权状态：", "Could not read authorization status: ") + localizedString(ui.statusError);
+  else if (ui.accountReady) target.textContent = valid
+    ? ""
+    : active ? localeText(`账户 ${active.label || service?.label} 需要重新授权。`, `Account ${active.label || service?.label} needs reauthorization.`)
+    : accounts.length ? localeText("请选择要使用的账户卡片。", "Choose an account card to use.")
+    : localeText(`尚未连接 ${service?.label || "ChatGPT"} 账户。`, `No ${service?.label || "ChatGPT"} account connected.`);
+  target.hidden = !target.textContent;
+  renderLlmSubscriptionAccounts(root);
+  renderSubscriptionCallback(root);
+}
+
+function llmPicker(root, kind, id) {
+  return $$('[data-model-picker]', root).find((picker) => picker.dataset.modelPicker === kind && picker.dataset.modelOwner === id);
+}
+
+function refreshLlmSelections(root) {
+  refreshLlmRoleChoices(root);
+  $$('[data-model-picker]', root).forEach(renderLlmModelOptions);
+}
+
+function invalidateLlmTest(root, role) {
+  beginLocalRequest(`llm-test-${role}`);
+  const result = $(`#${role}-test-result`, root);
+  if (result) { result.textContent = ""; result.className = "inline-result"; }
+  const button = $(`[data-test-llm="${role}"]`, root);
+  if (button) button.disabled = false;
+}
+
+function invalidateLlmProvider(root, id) {
+  const entry = llmModelListState("provider", id);
+  entry.version += 1; entry.models = []; entry.loading = false; entry.loaded = false;
+  entry.message = () => localeText("配置已变更，可重新获取模型。已选模型保持不变。", "Configuration changed. Fetch the catalogue again; selected models are retained.");
+  entry.error = false;
+  const card = $$('[data-llm-provider]', root).find((item) => item.dataset.llmProvider === id);
+  if (card) $('[data-provider-fetch]', card).disabled = false;
+  llmModelUsers("provider", id).forEach((meta) => invalidateLlmTest(root, meta.id));
+  renderLlmModelOptions(llmPicker(root, "provider", id));
+}
+
+function setLlmSelectedModel(root, kind, id, model, checked, origin) {
+  if (!llmModelEditingAllowed(kind, id)) return false;
+  const entry = llmModelListState(kind, id);
+  const users = llmModelUsers(kind, id, model);
+  const selected = llmSelectedModels(kind, id);
+  if (checked && selected.includes(model)) return true;
+  if (!checked && users.length) { entry.message = () => llmUsageMessage(users); entry.error = true; renderLlmModelOptions(llmPicker(root, kind, id)); return false; }
+  if (checked && !selected.includes(model) && selected.length >= LLM_SELECTED_MODEL_LIMIT) {
+    entry.message = () => localeText("每个供应商或账户最多选择 100 个常用模型。", "Select at most 100 models for each provider or account."); entry.error = true;
+    renderLlmModelOptions(llmPicker(root, kind, id)); return false;
+  }
+  const activeAccountId = llmUi().activeAccount?.client_id;
+  editLlmWorkspace((workspace) => {
+    const provider = kind === "provider" ? llmProvider(id, workspace) : null;
+    if (kind === "provider" && !provider) return false;
+    const current = llmSelectedModels(kind, id, workspace);
+    if (checked && !current.includes(model) && current.length >= LLM_SELECTED_MODEL_LIMIT) return false;
+    if (!checked && Object.values(workspace.roles).some((role) => role.model === model && (provider
+      ? role.auth_mode === "api_key" && role.provider_id === id
+      : role.auth_mode === "subscription" && activeAccountId === id))) return false;
+    const models = checked ? [...new Set([...current, model])] : current.filter((item) => item !== model);
+    if (provider) provider.models = models;
+    else workspace.subscription_models[id] = models;
+  }, origin);
+  entry.message = ""; entry.error = false;
+  refreshLlmSelections(root);
+  return true;
+}
+
+function validLlmModelId(value) { return typeof value === "string" && Boolean(value.trim()) && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value); }
+
+function bindLlmModelPicker(root, picker) {
+  const kind = picker.dataset.modelPicker;
+  const id = picker.dataset.modelOwner;
+  const input = $('[data-model-query]', picker);
+  const list = $('[data-model-options]', picker);
+  const combo = $('[data-model-combobox]', picker);
+  const activate = (option) => {
+    $$('[role="option"]', list).forEach((item) => item.setAttribute("aria-selected", String(item === option)));
+    if (!option) { input.removeAttribute("aria-activedescendant"); return; }
+    input.setAttribute("aria-activedescendant", option.id);
+    const bounds = list.getBoundingClientRect();
+    const row = option.getBoundingClientRect();
+    if (row.top < bounds.top) list.scrollTop -= bounds.top - row.top;
+    else if (row.bottom > bounds.bottom) list.scrollTop += row.bottom - bounds.bottom;
+  };
+  const add = (model) => {
+    if (!validLlmModelId(model)) {
+      const entry = llmModelListState(kind, id);
+      entry.message = () => localeText("请输入有效模型名称（最多 256 字符，不含控制字符）。", "Enter a valid model ID, up to 256 characters with no control characters."); entry.error = true;
+      renderLlmModelOptions(picker); return;
+    }
+    if (setLlmSelectedModel(root, kind, id, model, true, input)) {
+      input.value = "";
+      llmModelListState(kind, id).query = "";
+      closeLlmModelPicker(picker);
+      renderLlmModelOptions(picker);
+    }
+  };
+  input.addEventListener("input", (event) => {
+    const entry = llmModelListState(kind, id); entry.query = event.target.value; entry.limit = 80;
+    activate(null); list.scrollTop = 0;
+    renderLlmModelOptions(picker); showLlmModelPicker(picker);
+  });
+  input.addEventListener("click", () => showLlmModelPicker(picker));
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === "Escape") { event.preventDefault(); closeLlmModelPicker(picker); return; }
+    if (event.key === "Tab") { closeLlmModelPicker(picker); return; }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      const active = !list.hidden && $('[role="option"][aria-selected="true"]', list);
+      if (active) active.click();
+      else add(input.value.trim());
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
+    event.preventDefault(); showLlmModelPicker(picker);
+    const options = $$('[role="option"]', list);
+    if (!options.length) return;
+    const index = options.findIndex((option) => option.getAttribute("aria-selected") === "true");
+    const next = index < 0 ? (event.key === "ArrowUp" ? options.length - 1 : 0)
+      : Math.max(0, Math.min(options.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
+    activate(options[next]);
+  });
+  $('[data-model-toggle]', picker).addEventListener("click", (event) => {
+    event.preventDefault();
+    input.focus({ preventScroll: true });
+    if (list.hidden) showLlmModelPicker(picker);
+    else closeLlmModelPicker(picker);
+  });
+  combo.addEventListener("focusout", (event) => {
+    if (!combo.contains(event.relatedTarget)) closeLlmModelPicker(picker);
+  });
+  list.addEventListener("mousedown", (event) => event.preventDefault());
+  list.addEventListener("click", (event) => {
+    const option = event.target.closest('[data-model-option], [data-model-more]');
+    if (!option || !llmModelEditingAllowed(kind, id)) return;
+    input.focus({ preventScroll: true });
+    if (option.hasAttribute("data-model-more")) {
+      const previous = llmModelListState(kind, id).limit;
+      llmModelListState(kind, id).limit += 80;
+      renderLlmModelOptions(picker);
+      activate($$('[data-model-option]:not([data-model-create])', list)[previous]);
+    } else add(option.dataset.modelId);
+  });
+  $('[data-model-selected]', picker).addEventListener("click", (event) => {
+    const button = event.target.closest('[data-model-remove]');
+    if (!button) return;
+    setLlmSelectedModel(root, kind, id, button.dataset.modelId, false, button);
+    if (event.detail === 0) input.focus({ preventScroll: true });
+  });
+  $('[data-provider-fetch], #subscription-fetch-models', picker).addEventListener("click", () => {
+    closeLlmModelPicker(picker);
+    if (kind === "provider") void fetchLlmProviderModels(root, id);
+    else void fetchLlmSubscriptionModels(root);
+  });
+  renderLlmModelOptions(picker);
+}
+
+function llmProviderFingerprint(provider) {
+  return JSON.stringify([provider?.base_url, state.draft.env[llmProviderKey(provider?.id)], secretConfigured(llmProviderKey(provider?.id))]);
+}
+
+async function fetchLlmProviderModels(root, id) {
+  const ui = llmUi(); const token = ui.token;
+  const provider = llmProvider(id); if (!provider) return;
+  const entry = llmModelListState("provider", id);
+  if (entry.loading) return;
+  const card = $$('[data-llm-provider]', root).find((item) => item.dataset.llmProvider === id);
+  const button = $('[data-provider-fetch]', card);
+  const version = ++entry.version;
+  const fingerprint = llmProviderFingerprint(provider);
+  const ownsRequest = () => state.page === "api" && state.pageData.llmUi === ui && ui.token === token && ui.providers.get(id) === entry && entry.version === version && Boolean(llmProvider(id));
+  const isCurrent = () => ownsRequest() && llmProviderFingerprint(llmProvider(id)) === fingerprint;
+  entry.loading = true; entry.error = false; button.disabled = true; renderLlmModelOptions(llmPicker(root, "provider", id));
+  try {
+    const url = new URL(provider.base_url);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash || provider.base_url.length > 2048) throw new Error(localeText("请填写有效的 HTTP(S) Base URL，不含账户、查询参数或片段。", "Enter an HTTP(S) base URL without credentials, query parameters or a fragment."));
+    const data = await api("/api/llm/providers/models", { method: "POST", body: { provider_id: id, base_url: provider.base_url, api_key: state.draft.env[llmProviderKey(id)] || undefined } });
+    if (!isCurrent()) return;
+    const seen = new Set();
+    entry.models = (Array.isArray(data.models) ? data.models : []).slice(0, 5000).filter((item) => validLlmModelId(item?.id) && !seen.has(item.id) && seen.add(item.id)).map((item) => ({ id: item.id, display_name: String(item.display_name || item.id) }));
+    entry.loaded = true; entry.limit = 80;
+    entry.message = () => localeText(`已读取 ${entry.models.length} 个模型，可在下拉框中选择添加。`, `Loaded ${entry.models.length} models. Choose models from the dropdown to add them.`)
+      + (data.truncated ? localeText(" 目录较大，仅显示前 5000 个；其他模型可手动添加。", " The catalogue is limited to 5,000 entries; add other models manually.") : "");
+  } catch (error) {
+    if (!isCurrent()) return;
+    entry.error = true; entry.message = () => localeText("获取模型失败，已选模型保持不变：", "Could not fetch models; selected models are retained: ") + localizedError(error);
+  } finally {
+    if (ownsRequest()) { entry.loading = false; button.disabled = false; renderLlmModelOptions(llmPicker(root, "provider", id)); }
+  }
+}
+
+function bindLlmProvider(root, card) {
+  const id = card.dataset.llmProvider;
+  card.addEventListener("toggle", () => { if (llmProvider(id)) llmModelListState("provider", id).open = card.open; });
+  $('[data-provider-name]', card).addEventListener("input", (event) => {
+    const { value } = event.target;
+    editLlmWorkspace((workspace) => {
+      const provider = llmProvider(id, workspace);
+      if (!provider) return false;
+      provider.name = value;
+    }, event.target);
+    $('[data-provider-title]', card).textContent = llmProviderTitle(value);
+    refreshLlmRoleChoices(root);
+  });
+  $('[data-provider-url]', card).addEventListener("input", (event) => {
+    const { value } = event.target;
+    editLlmWorkspace((workspace) => {
+      const provider = llmProvider(id, workspace);
+      if (!provider) return false;
+      provider.base_url = value;
+    }, event.target);
+    invalidateLlmProvider(root, id);
+  });
+  $('[data-provider-key]', card).addEventListener("input", () => invalidateLlmProvider(root, id));
+  $('[data-provider-delete]', card).addEventListener("click", (event) => {
+    const users = llmModelUsers("provider", id);
+    if (users.length) {
+      const entry = llmModelListState("provider", id); entry.error = true; entry.message = () => llmUsageMessage(users);
+      renderLlmModelOptions(llmPicker(root, "provider", id)); return;
+    }
+    editLlmWorkspace((workspace) => {
+      if (!llmProvider(id, workspace) || Object.values(workspace.roles).some(
+        (role) => role.auth_mode === "api_key" && role.provider_id === id,
+      )) return false;
+      workspace.api_providers = workspace.api_providers.filter((item) => item.id !== id);
+    }, event.target);
+    delete state.draft.env[llmProviderKey(id)];
+    closeLlmModelPicker($('[data-model-picker]', card));
+    llmUi().providers.delete(id); releasePrettySelectObservers(card); card.remove();
+    $('#llm-providers-empty', root).hidden = Boolean(llmWorkspace().api_providers.length);
+    refreshLlmSelections(root);
+  });
+  bindLlmModelPicker(root, $('[data-model-picker]', card));
+}
+
+function refreshLlmAfterSave(root) {
+  $$('[data-llm-provider]', root).forEach((card) => {
+    const provider = llmProvider(card.dataset.llmProvider); if (!provider) return;
+    $('[data-provider-name]', card).value = provider.name;
+    $('[data-provider-url]', card).value = provider.base_url;
+    $('[data-provider-title]', card).textContent = llmProviderTitle(provider.name);
+    const key = llmProviderKey(provider.id);
+    $('[data-provider-key]', card).value = String(state.draft.env[key] || "");
+    $('[data-provider-key]', card).placeholder = secretConfigured(key) ? localeText("已配置；留空则保持不变", "Configured; leave blank to keep it") : localeText("请输入 API Key", "Enter API key");
+  });
+  refreshLlmSelections(root);
+}
+
+function refreshLlmSubscriptionPicker(root) {
+  const host = $('#subscription-model-picker', root);
+  if (!host) return;
+  const active = llmUi().activeAccount;
+  const id = active?.client_id || "";
+  if (host.firstElementChild?.dataset.modelOwner !== id) {
+    if (host.firstElementChild) closeLlmModelPicker(host.firstElementChild);
+    host.innerHTML = llmModelPicker("subscription", id);
+    bindLlmModelPicker(root, host.firstElementChild);
+  } else renderLlmModelOptions(host.firstElementChild);
+}
+
+async function refreshChatGPTSubscriptionControls(root, accountId = "") {
+  const ui = llmUi(); const token = ui.token;
+  const version = beginLocalRequest("subscription-controls");
+  const isCurrent = () => state.page === "api" && state.pageData.llmUi === ui && ui.token === token && isCurrentLocalRequest("subscription-controls", version);
+  const refresh = accountId ? { id: accountId, loading: true, error: "" } : null;
+  if (refresh) { ui.accountRefresh = refresh; renderLlmSubscriptionControls(root); }
+  try {
+    const status = await api("/api/subscriptions/status");
+    if (!isCurrent()) return;
+    const previous = ui.activeAccount?.client_id;
+    ui.accounts = Array.isArray(status.accounts) ? status.accounts : [];
+    ui.activeAccount = status.active || null; ui.accountReady = true; ui.storageError = Boolean(status.storage_error); ui.statusError = "";
+    const providers = Object.entries(status.providers || {}).filter(([, value]) => value?.implemented === true)
+      .map(([id, value]) => ({ id, label: id === "openai_siwc" ? "ChatGPT" : String(value.label || id) }));
+    ui.subscriptionProviders = providers.length ? providers : [{ id: "openai_siwc", label: "ChatGPT" }];
+    if (!ui.subscriptionProviders.some((provider) => provider.id === ui.subscriptionProvider)) ui.subscriptionProvider = ui.subscriptionProviders[0].id;
+    const providerSelect = $('#subscription-provider-select', root);
+    providerSelect.replaceChildren(...ui.subscriptionProviders.map((provider) => new Option(provider.label, provider.id, false, provider.id === ui.subscriptionProvider)));
+    refreshPrettySelect(providerSelect);
+    const active = ui.activeAccount;
+    const valid = Boolean(active?.connected && active?.authorized && !status.storage_error);
+    if (valid && ui.legacyModels.length && !Object.keys(llmWorkspace().subscription_models || {}).length) {
+      const models = [...new Set(ui.legacyModels)].filter(validLlmModelId).slice(0, 100);
+      editLlmWorkspace((workspace) => {
+        if (Object.keys(workspace.subscription_models).length) return false;
+        workspace.subscription_models[active.client_id] = models;
+      }, $('#llm-subscription-auth', root));
+      ui.legacyModels = [];
+    }
+    if (previous !== active?.client_id) LLM_ROLES.filter((meta) => llmRole(meta.id).auth_mode === "subscription").forEach((meta) => invalidateLlmTest(root, meta.id));
+    renderLlmSubscriptionControls(root); refreshLlmSelections(root);
+  } catch (error) {
+    if (!isCurrent()) return;
+    ui.statusError = localizedError(error);
+    if (refresh) refresh.error = ui.statusError;
+    ui.accountReady = false;
+    renderLlmSubscriptionControls(root);
+  } finally {
+    if (refresh) {
+      refresh.loading = false;
+      if (isCurrent()) renderLlmSubscriptionControls(root);
+    }
+  }
+}
+
+async function fetchLlmSubscriptionModels(root) {
+  const ui = llmUi(); const token = ui.token;
+  const active = ui.activeAccount;
+  if (!active?.client_id || !active.connected || !active.authorized || ui.accountChanging) return;
+  const id = active.client_id; const entry = llmModelListState("subscription", id);
+  if (entry.loading) return;
+  const version = ++entry.version; const button = $('#subscription-fetch-models', root);
+  const ownsRequest = () => state.page === "api" && state.pageData.llmUi === ui && ui.token === token && ui.subscriptions.get(id) === entry && entry.version === version;
+  const isCurrent = () => ownsRequest() && ui.activeAccount?.client_id === id && !ui.accountChanging;
+  entry.loading = true; entry.error = false; button.disabled = true; renderLlmModelOptions(llmPicker(root, "subscription", id));
+  try {
+    const data = await api(`/api/subscriptions/models?client_id=${encodeURIComponent(id)}`);
+    if (!isCurrent()) return;
+    if (data.client_id !== id) throw new Error(localeText("账户已变化，请重新获取模型。", "The account changed. Fetch its models again."));
+    const seen = new Set();
+    entry.models = (Array.isArray(data.models) ? data.models : []).slice(0, 5000).filter((item) => validLlmModelId(item?.slug) && !seen.has(item.slug) && seen.add(item.slug)).map((item) => ({ id: item.slug, display_name: String(item.display_name || item.slug) }));
+    entry.loaded = true; entry.limit = 80;
+    entry.message = () => localeText(`已读取 ${entry.models.length} 个模型，可在下拉框中选择添加。`, `Loaded ${entry.models.length} models. Choose models from the dropdown to add them.`);
+  } catch (error) {
+    if (!isCurrent()) return;
+    entry.error = true; entry.message = () => localeText("获取模型失败，原有选择已保留：", "Could not fetch models; your selections are retained: ") + localizedError(error);
+  } finally {
+    if (ownsRequest()) {
+      entry.loading = false;
+      if (isCurrent()) { button.disabled = false; renderLlmModelOptions(llmPicker(root, "subscription", id)); }
+    }
+  }
+}
+
+function bindLlmWorkspace(root) {
+  LLM_ROLES.forEach((meta) => {
+    syncLlmParameterFields(root, meta);
+    $('[data-llm-role-source="' + meta.id + '"]', root).addEventListener("change", (event) => {
+      const current = llmRole(meta.id); const source = event.target.value;
+      const memory = llmUi().roleMemory[meta.id] ||= {};
+      memory[llmRoleSource(current)] = current.model;
+      const subscription = source === "subscription";
+      const providerId = source.startsWith("api:") ? source.slice(4) : "";
+      const accountId = llmUi().activeAccount?.client_id;
+      const previousModel = memory[source];
+      editLlmWorkspace((workspace) => {
+        if (providerId && !llmProvider(providerId, workspace)) return false;
+        const models = llmSelectedModels(subscription ? "subscription" : "provider", subscription ? accountId : providerId, workspace);
+        const model = models.includes(previousModel) ? previousModel : "";
+        workspace.roles[meta.id] = { auth_mode: subscription ? "subscription" : "api_key", provider_id: providerId, model };
+      }, event.target);
+      invalidateLlmTest(root, meta.id); refreshLlmSelections(root);
+    });
+    $('[data-llm-role-model="' + meta.id + '"]', root).addEventListener("change", (event) => {
+      const source = llmRoleSource(llmRole(meta.id));
+      const accountId = llmUi().activeAccount?.client_id;
+      const { value } = event.target;
+      editLlmWorkspace((workspace) => {
+        const role = llmRole(meta.id, workspace);
+        const subscription = role.auth_mode === "subscription";
+        const models = llmSelectedModels(subscription ? "subscription" : "provider", subscription ? accountId : role.provider_id, workspace);
+        if (llmRoleSource(role) !== source || (value && !models.includes(value))) return false;
+        workspace.roles[meta.id] = { ...role, model: value };
+      }, event.target);
+      invalidateLlmTest(root, meta.id); refreshLlmSelections(root);
+    });
+    ["PARAMETER_MODE", "REASONING_EFFORT", "TEMPERATURE"].forEach((key) => {
+      const input = $(`[data-field="${meta.prefix}__${key}"]`, root);
+      input?.addEventListener(input.type === "range" ? "input" : "change", () => { syncLlmParameterFields(root, meta); invalidateLlmTest(root, meta.id); });
+    });
+    $('[data-test-llm="' + meta.id + '"]', root).addEventListener("click", (event) => { void testLlm(meta.id, `${meta.id}-test-result`, event.currentTarget); });
+  });
+  $$('[data-llm-provider]', root).forEach((card) => bindLlmProvider(root, card));
+  $('#llm-provider-add', root).addEventListener("click", (event) => {
+    if ((llmWorkspace().api_providers || []).length >= 32) return toast(localeText("最多添加 32 个 API 供应商。", "Add at most 32 API providers."), "error");
+    const preset = LLM_API_PRESETS.find((item) => item.id === $('#llm-api-provider', root).value) || LLM_API_PRESETS[2];
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const id = `api_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+    const provider = { id, name: preset.id === "custom" ? localeText("自定义供应商", "Custom provider") : preset.label, base_url: preset.baseUrl, models: [] };
+    editLlmWorkspace((workspace) => {
+      if (workspace.api_providers.length >= 32 || llmProvider(id, workspace)) return false;
+      workspace.api_providers.push(provider);
+    }, event.target);
+    const host = $('#llm-providers', root); host.insertAdjacentHTML("beforeend", llmProviderCard(provider));
+    const card = host.lastElementChild; bindCommon(card); bindLlmProvider(root, card); applyLocale(card);
+    $('#llm-providers-empty', root).hidden = true;
+    refreshLlmRoleChoices(root);
+    $("summary", card).focus({ preventScroll: true }); card.scrollIntoView({ block: "nearest" });
+  });
+}
+
+async function renderApiWorkspace(token) {
+  const root = $("#page-root"); const ui = llmUi();
+  ui.token = token;
+  for (const entry of [...ui.providers.values(), ...ui.subscriptions.values()]) { entry.version += 1; entry.loading = false; }
+  root.innerHTML = `${pageHeader()}${llmWorkspaceSection()}<div class="api-service-panel" id="api-panel-providers" data-api-panel="providers">${llmProvidersSection()}</div><div class="api-service-panel" id="api-panel-subscription" data-api-panel="subscription">${llmSubscriptionDetails()}</div><div class="api-service-panel" id="api-panel-services" data-api-panel="services"><div id="api-third-party">${thirdPartySection()}${zoteroApiSection()}${mineruSection()}</div></div>`;
+  bindCommon(root);
+  if (!can("manage_env")) {
+    root.insertAdjacentHTML("afterbegin", '<p class="info-box permission-notice">环境凭据与 LLM 工作区仅管理员和高级用户可修改。</p>');
+    $('#subscription-connection-state', root).textContent = localeText("订阅身份仅管理员和高级用户可查看和管理。", "Only administrators and advanced users can view and manage subscription identities.");
+    $('#subscription-chatgpt-help', root).hidden = true;
+    applyPermissions(root);
+    return;
+  }
+  bindLlmWorkspace(root);
+  runLocalRefresh(refreshChatGPTSubscriptionControls(root));
+  renderSubscriptionCallback(root);
+  const isSubscriptionPage = () => state.page === "api" && state.pageData.llmUi === ui;
+  const trustedAuthorizationUrl = (value) => {
+    const url = String(value || "");
+    return url.startsWith("https://auth.openai.com/api/accounts/authorize?") ? url : "";
+  };
+  async function beginLocalChatGPTSignIn(newAccount) {
+    const authorization = subscriptionAuthorizationState();
+    if (authorization.starting || authorization.completing) return;
+    // Open during the click event so browser popup blockers can permit it.
+    // Keep this panel available for NAS users whose loopback redirect cannot open.
+    const popup = window.open("about:blank", "_blank");
+    if (popup) popup.opener = null;
+    Object.assign(authorization, { visible: true, starting: true, completing: false, url: "", retryUrl: "", callbackMode: "", error: "" });
+    $('#subscription-callback-url', root).value = "";
+    renderLlmSubscriptionControls(root);
+    try {
+      const result = await api("/api/subscriptions/authorize/start", { method: "POST", body: { new_account: newAccount === true, language: state.language } });
+      const url = trustedAuthorizationUrl(result.authorization_url);
+      if (!url) throw new Error("授权入口来源不正确，已停止跳转。");
+      authorization.url = url;
+      authorization.callbackMode = result.callback_mode;
+      if (popup && !popup.closed) popup.location.replace(url);
+      else toast(localeText("浏览器未打开新页面，请点击面板中的 OpenAI 授权链接。", "The browser did not open a new page. Use the OpenAI authorization link in this panel."));
+    } catch (error) {
+      if (popup && !popup.closed) popup.close();
+      authorization.error = localizedError(error);
+    } finally {
+      authorization.starting = false;
+      if (isSubscriptionPage()) renderLlmSubscriptionControls(root);
+    }
+  }
+  $('#subscription-authorization-link', root).addEventListener("click", () => {
+    const authorization = subscriptionAuthorizationState();
+    if (!authorization.retryUrl) return;
+    Object.assign(authorization, { url: authorization.retryUrl, retryUrl: "", error: "" });
+    renderSubscriptionCallback(root);
+  });
+  $('#subscription-callback-form', root).addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const authorization = subscriptionAuthorizationState();
+    if (authorization.starting || authorization.completing || !authorization.url) return;
+    const callbackInput = $('#subscription-callback-url', root);
+    const callbackUrl = callbackInput.value.trim(); callbackInput.value = "";
+    authorization.completing = true; authorization.error = "";
+    renderLlmSubscriptionControls(root);
+    try {
+      await api("/api/subscriptions/authorize/complete", { method: "POST", body: { callback_url: callbackUrl } });
+      Object.assign(authorization, { visible: false, completing: false, url: "", retryUrl: "", error: "" });
+      if (isSubscriptionPage()) {
+        renderSubscriptionCallback(root);
+        await refreshChatGPTSubscriptionControls(root);
+        toast(localeText("ChatGPT 授权已完成，可以获取模型并保存设置。", "ChatGPT is connected. Fetch models and save your settings."));
+      }
+    } catch (error) {
+      authorization.error = error.payload?.detail || localizedError(error);
+      if (error.payload?.attempt_finished) {
+        authorization.url = "";
+        authorization.retryUrl = trustedAuthorizationUrl(error.payload.retry_authorization_url);
+        if (!authorization.retryUrl) {
+          authorization.error += " " + localeText("请重新发起授权。", "Start authorization again.");
+        }
+      }
+    } finally {
+      authorization.completing = false;
+      if (isSubscriptionPage()) {
+        renderLlmSubscriptionControls(root);
+        const input = $('#subscription-callback-url', root);
+        input.value = "";
+        if (authorization.retryUrl) $('#subscription-authorization-link', root).focus({ preventScroll: true });
+        else if (authorization.error && !input.disabled) input.focus({ preventScroll: true });
+      }
+    }
+  });
+  $('#subscription-authorize', root).addEventListener("click", (event) => {
+    const button = event.currentTarget; const newAccount = button.dataset.newAccount === "true"; button.disabled = true;
+    runLocalRefresh(beginLocalChatGPTSignIn(newAccount).finally(() => { if (root.isConnected && state.pageData.llmUi === ui) renderLlmSubscriptionControls(root); }));
+  });
+  $('#subscription-provider-select', root).addEventListener("change", (event) => {
+    ui.subscriptionProvider = event.target.value;
+    renderLlmSubscriptionControls(root);
+  });
+  $('#subscription-accounts', root).addEventListener("click", async (event) => {
+    const button = event.target.closest('[data-subscription-select], [data-subscription-disconnect], [data-subscription-reauthorize], [data-subscription-refresh]');
+    if (!button || button.disabled || ui.accountChanging) return;
+    const card = button.closest('[data-subscription-account]');
+    const id = card.dataset.subscriptionAccount;
+    const account = ui.accounts.find((item) => item.client_id === id && llmSubscriptionProvider(item) === ui.subscriptionProvider);
+    if (!account) return;
+    if (button.hasAttribute('data-subscription-refresh')) {
+      runLocalRefresh(refreshChatGPTSubscriptionControls(root, id));
+      return;
+    }
+    if (button.hasAttribute('data-subscription-reauthorize')) {
+      if (id !== ui.activeAccount?.client_id || ui.subscriptionProvider !== "openai_siwc") return;
+      button.disabled = true;
+      runLocalRefresh(beginLocalChatGPTSignIn(false).finally(() => { if (root.isConnected && state.pageData.llmUi === ui) renderLlmSubscriptionControls(root); }));
+      return;
+    }
+    const disconnect = button.hasAttribute('data-subscription-disconnect');
+    if (disconnect && !window.confirm(localeText(`断开账户 ${account.label || "ChatGPT"} 的订阅授权？`, `Disconnect the subscription authorization for ${account.label || "ChatGPT"}?`))) return;
+    ui.accountChanging = true;
+    beginLocalRequest("subscription-controls");
+    for (const entry of ui.subscriptions.values()) { entry.version += 1; entry.loading = false; }
+    renderLlmSubscriptionControls(root); refreshLlmRoleChoices(root);
+    try {
+      const result = await api(`/api/subscriptions/${disconnect ? "disconnect" : "select"}`, { method: "POST", body: { client_id: id } });
+      if (disconnect && !result.remote_revoked) toast("本地令牌已清除，但远端撤销未确认，请同时在 ChatGPT 设置中断开授权。", "error");
+    } catch (error) { toast(localizedError(error), "error"); }
+    finally {
+      ui.accountChanging = false;
+      if (state.page === "api" && state.pageData.llmUi === ui && ui.token === token) await refreshChatGPTSubscriptionControls(root);
+    }
+  });
+  $("[data-test-mineru]", root)?.addEventListener("click", () => testConnection("mineru", { api_key: state.draft.env.MINERU_API_KEY }, "mineru-test-result"));
+  const thirdPartyKeys = { openalex: "OPENALEX_API_KEY", semantic_scholar: "SEMANTIC_SCHOLAR_API_KEY" };
+  $$("[data-test-third]", root).forEach((button) => button.addEventListener("click", () => testConnection(button.dataset.testThird, { api_key: state.draft.env[thirdPartyKeys[button.dataset.testThird]] }, `${button.dataset.testThird}-test-result`)));
+  $("[data-test-zotero]", root)?.addEventListener("click", () => testConnection("zotero", { api_key: state.draft.env.ZOTERO_API_KEY }, "zotero-test-result"));
+  const bindThirdPartyToggle = (selector, key) => $(selector, root)?.addEventListener("change", (event) => {
+    state.draft.env[key] = event.target.checked ? "true" : "false";
+    markConfigurationDirty(event.target);
+  });
+  bindThirdPartyToggle("#openalex-enabled", "ENABLE_OPENALEX");
+  bindThirdPartyToggle("#semantic-enabled", "ENABLE_SEMANTIC_SCHOLAR_TLDR");
+}
+
+function llmTestPayload(role) {
+  const meta = LLM_ROLES.find((item) => item.id === role);
+  const selected = llmRole(role);
+  const shared = { model: selected.model, auth_mode: selected.auth_mode, parameter_mode: envValue(`${meta.prefix}__PARAMETER_MODE`, "auto"), reasoning_effort: envValue(`${meta.prefix}__REASONING_EFFORT`, "medium"), temperature: Number(envValue(`${meta.prefix}__TEMPERATURE`, 0.3)) };
+  if (selected.auth_mode === "subscription") return { ...shared, subscription_provider: "openai_siwc", subscription_account_id: llmUi().activeAccount?.client_id };
+  const provider = llmProvider(selected.provider_id);
+  return { ...shared, provider_id: provider?.id, base_url: provider?.base_url, api_key: provider ? state.draft.env[llmProviderKey(provider.id)] : undefined };
+}
+
+async function testLlm(role, resultId = `${role}-test-result`, button = null) {
+  if (button?.disabled) return;
+  const ui = llmUi(); const token = ui.token;
+  const version = beginLocalRequest(`llm-test-${role}`); const payload = llmTestPayload(role);
+  const signature = JSON.stringify(payload);
+  const result = $('#' + resultId);
+  const isCurrent = () => state.page === "api" && state.pageData.llmUi === ui && ui.token === token && isCurrentLocalRequest(`llm-test-${role}`, version) && JSON.stringify(llmTestPayload(role)) === signature;
+  if (button) button.disabled = true;
+  if (result) { result.textContent = localeText("正在测试…", "Testing…"); result.className = "inline-result"; }
+  try {
+    if (!llmModelSelection(role).valid) throw new Error(localeText("请先为该角色选择一个常用模型。", "Select a model for this role first."));
+    if (payload.auth_mode === "subscription" && (!ui.activeAccount?.connected || !ui.activeAccount?.authorized)) throw new Error(localeText("请先连接并授权 ChatGPT 账户。", "Connect and authorize a ChatGPT account first."));
+    const response = await api(`/api/connections/${role}_llm`, { method: "POST", body: payload });
+    if (result && isCurrent()) { result.textContent = localizedConnectionMessage(response.message || (response.ok ? localeText("连接正常", "Connection successful") : localeText("连接失败", "Connection failed"))); result.className = `inline-result ${response.ok ? "success" : "error"}`; }
+  } catch (error) {
+    if (result && isCurrent()) { result.textContent = localizedConnectionMessage(error.message); result.className = "inline-result error"; }
+  } finally {
+    if (button?.isConnected && isCurrentLocalRequest(`llm-test-${role}`, version)) button.disabled = false;
+  }
+}
+
+function localizedConnectionMessage(value) {
+  const message = String(value || "");
+  if (state.language === "en") return localizedString(message);
+  const translations = {
+    "ChatGPT subscription inference check completed successfully.": "ChatGPT 订阅推理测试通过。",
+    "ChatGPT subscription inference did not return the expected JSON object.": "ChatGPT 订阅推理测试未返回预期的 JSON 对象。",
+    "API Key, Base URL, and Model Name are all required.": "请填写 API Key、Base URL 和模型名称。",
+    "ChatGPT consent is unavailable or expired. Authorize locally first.": "ChatGPT 授权不可用或已过期，请先重新授权。",
+    "ChatGPT authorization expired; sign in again.": "ChatGPT 授权已过期，请重新登录授权。",
+    "ChatGPT subscription usage service is temporarily unavailable.": "ChatGPT 订阅用量服务暂时不可用，请稍后重试。",
+    "ChatGPT inference temporarily unavailable.": "ChatGPT 推理服务暂时不可用，请稍后重试。",
+    "ChatGPT subscription app quota reached. View ChatGPT Settings > Usage.": "ChatGPT 订阅应用额度已用尽，请查看 ChatGPT 设置中的用量。",
+    "ChatGPT subscription usage limit reached; see Settings > Usage.": "ChatGPT 订阅额度已用尽，请查看设置中的用量。",
+    "ChatGPT plan app limit reached for this worker run. Check ChatGPT Settings > Usage.": "本次运行已达到 ChatGPT 订阅应用额度限制，请查看 ChatGPT 设置中的用量。",
+    "SIWC stream ended before response.completed.": "ChatGPT 订阅响应在完成前中断，请重试。",
+    "SIWC inference was incomplete.": "ChatGPT 订阅推理未完整完成，请重试。",
+    "SIWC completed without output text.": "ChatGPT 订阅推理未返回文本。",
+    "ChatGPT subscription inference failed; check provider status.": "ChatGPT 订阅推理失败，请检查服务状态。",
+  };
+  if (translations[message]) return translations[message];
+  const success = message.match(/^Inference check completed successfully\. Model: (.+)$/);
+  if (success) return `推理测试通过。模型：${success[1]}`;
+  if (message.startsWith("Connection failed: ")) return `连接失败：${localizedConnectionMessage(message.slice(19))}`;
+  return localizedString(message);
 }
 
 async function testConnection(kind, payload, resultId) {
   const result = $("#" + resultId);
-  if (result) result.textContent = localeText("正在测试…", "Testing…");
+  if (result) { result.textContent = localeText("正在测试…", "Testing…"); result.className = "inline-result"; }
   try {
     const response = await api(`/api/connections/${encodeURIComponent(kind)}`, { method: "POST", body: payload });
     if (result) {
-      result.textContent = localizedString(response.message || (response.ok
+      result.textContent = localizedConnectionMessage(response.message || (response.ok
         ? localeText("连接正常", "Connection successful")
         : localeText("连接失败", "Connection failed")));
       result.className = `inline-result ${response.ok ? "success" : "error"}`;
     }
-  } catch (error) { if (result) { result.textContent = localizedError(error); result.className = "inline-result error"; } else toast(localizedError(error), "error"); }
+  } catch (error) { if (result) { result.textContent = localizedConnectionMessage(error.message); result.className = "inline-result error"; } else toast(localizedConnectionMessage(error.message), "error"); }
+}
+
+const CHANNEL_ICONS = Object.freeze({
+  email: '<rect x="3" y="5" width="18" height="14" rx="2"></rect><path d="m3 7 9 6 9-6"></path>',
+  wechat_work: '<path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z"></path>',
+  dingtalk: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path>',
+  telegram: '<path d="m22 2-7 20-4-9-9-4Z"></path><path d="M22 2 11 13"></path>',
+  slack: '<path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"></path>',
+  generic: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>',
+});
+
+function notificationChannelIcon(channelId) {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${CHANNEL_ICONS[channelId] || CHANNEL_ICONS.generic}</svg>`;
 }
 
 function renderNotifications() {
@@ -3400,12 +5551,27 @@ function renderNotifications() {
   const channel = (key, label, channelId, fields) => {
     const localizedLabel = state.language === "en" ? localizedString(label) : label;
     const enabledLabel = localeText(`启用${label}`, `Enable ${localizedLabel}`);
-    return `<details class="channel-card" ${configValue(key, false) ? "open" : ""}><summary>${escapeHtml(localizedLabel)}</summary>${field({ label: enabledLabel, key, type: "checkbox", fallback: false })}${fields}${testAction(channelId)}</details>`;
+    const enabled = booleanValue(configValue(key, false), false);
+    const cardId = `${state.page}:channel:${key}`;
+    const toggle = field({ label: enabledLabel, key, type: "checkbox", fallback: false, compact: true });
+    return `<div class="channel-card" data-card-id="${escapeAttribute(cardId)}">
+      <div class="channel-switch">${toggle}</div>
+      <details ${enabled ? "open" : ""}>
+        <summary>
+          <span class="channel-title"><span class="channel-icon">${notificationChannelIcon(channelId)}</span><span class="channel-name">${escapeHtml(localizedLabel)}</span></span>
+          <span class="save-hint" data-save-hint ${state.dirtyCardIds.has(cardId) ? "" : "hidden"}>有未保存修改</span>
+        </summary>
+        <div class="channel-body">${fields}${testAction(channelId)}</div>
+      </details>
+    </div>`;
   };
   const emailFields = `<div class="form-grid three">${field({ label: "SMTP 主机", key: "SMTP_HOST", scope: "env" })}${field({ label: "端口", key: "SMTP_PORT", scope: "env", type: "number", min: 1, max: 65535, fallback: 587 })}${field({ label: "使用 TLS", key: "SMTP_USE_TLS", scope: "env", type: "checkbox", fallback: true })}${field({ label: "用户名", key: "SMTP_USER", scope: "env" })}${field({ label: "密码", key: "SMTP_PASSWORD", scope: "env", type: "secret" })}${field({ label: "发件人", key: "SMTP_FROM", scope: "env" })}${field({ label: "收件人（逗号分隔）", key: "SMTP_TO", scope: "env" })}</div>`;
-  const mainBody = `<div class="form-grid two">${field({ label: "启用通知", key: "notifications_enabled", type: "checkbox", fallback: false })}${field({ label: "通知中展示论文数量", key: "notification_top_n", type: "number", min: 1, max: 50, fallback: 5 })}</div><div class="form-grid three">${field({ label: "任务成功通知", key: "notify_on_success", type: "checkbox", fallback: true })}${field({ label: "任务失败通知", key: "notify_on_failure", type: "checkbox", fallback: true })}${field({ label: "附加报告文件", key: "notify_attach_reports", type: "checkbox", fallback: false })}</div>`;
+  const mainBody = `<div class="form-grid two">${field({ label: "通知中展示论文数量", key: "notification_top_n", type: "number", min: 1, max: 50, fallback: 5 })}</div><div class="form-grid three">${field({ label: "任务成功通知", key: "notify_on_success", type: "checkbox", fallback: true })}${field({ label: "任务失败通知", key: "notify_on_failure", type: "checkbox", fallback: true })}${field({ label: "附加报告文件", key: "notify_attach_reports", type: "checkbox", fallback: false })}</div>`;
   const channels = section("通知渠道", `${channel("notify_email_enabled", "邮件", "email", emailFields)}${channel("notify_wechat_enabled", "企业微信", "wechat_work", field({ label: "Webhook URL", key: "WECHAT_WEBHOOK_URL", scope: "env", type: "secret" }))}${channel("notify_dingtalk_enabled", "钉钉", "dingtalk", `${field({ label: "Webhook URL", key: "DINGTALK_WEBHOOK_URL", scope: "env", type: "secret" })}${field({ label: "签名密钥（可选）", key: "DINGTALK_SECRET", scope: "env", type: "secret" })}`)}${channel("notify_telegram_enabled", "Telegram", "telegram", `<div class="form-grid two">${field({ label: "Bot Token", key: "TELEGRAM_BOT_TOKEN", scope: "env", type: "secret" })}${field({ label: "Chat ID", key: "TELEGRAM_CHAT_ID", scope: "env" })}</div>`)}${channel("notify_slack_enabled", "Slack", "slack", field({ label: "Webhook URL", key: "SLACK_WEBHOOK_URL", scope: "env", type: "secret" }))}${channel("notify_generic_webhook_enabled", "通用 Webhook", "generic", field({ label: "Webhook URL", key: "GENERIC_WEBHOOK_URL", scope: "env", type: "secret" }))}`, { icon: "📣" });
-  return `${section("通知设置", mainBody, { icon: "🔔" })}${divider()}${channels}`;
+  const settings = section("通知设置", `<div id="notification-settings" class="advanced-settings-stack" hidden>${mainBody}</div>`, {
+    toggle: field({ label: "启用通知", key: "notifications_enabled", type: "checkbox", fallback: false, compact: true, controls: "notification-settings notification-channels" }),
+  });
+  return `${settings}<div id="notification-channels" hidden>${channels}</div>`;
 }
 
 function notificationTestPayload(channel) {
@@ -3445,6 +5611,21 @@ async function renderNotificationsPage(_token) {
   const root = $("#page-root");
   root.innerHTML = `${pageHeader()}${renderNotifications()}`;
   bindCommon(root);
+  $$(".channel-card", root).forEach((card) => {
+    const toggle = $(".channel-switch input", card);
+    const details = $("details", card);
+    const summary = $("summary", details);
+    const syncDisclosure = () => {
+      summary.setAttribute("aria-disabled", String(!toggle.checked));
+      summary.tabIndex = toggle.checked ? 0 : -1;
+      if (!toggle.checked) details.open = false;
+    };
+    summary.addEventListener("click", (event) => {
+      if (!toggle.checked) event.preventDefault();
+    });
+    toggle.addEventListener("change", syncDisclosure);
+    syncDisclosure();
+  });
   $$('[data-test-notification]', root).forEach((button) => button.addEventListener("click", () => void sendNotificationTest(button)));
 }
 
@@ -3519,11 +5700,53 @@ function bindProxyNoProxyEditor(root) {
   }));
 }
 
+function proxyScopeChoices() {
+  const configured = (key) => !state.draft.clearEnv.has(key)
+    && (Boolean(String(state.draft.env[key] || "").trim()) || secretConfigured(key));
+  const notifications = ["WECHAT_WEBHOOK_URL", "DINGTALK_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "SLACK_WEBHOOK_URL", "GENERIC_WEBHOOK_URL"].some(configured);
+  // LLM routing also covers subscription sign-in and keyless local endpoints.
+  return [
+    { value: "proxy_arxiv", label: "ArXiv API", fallback: true },
+    { value: "proxy_openalex", label: "OpenAlex API", available: configured("OPENALEX_API_KEY") },
+    { value: "proxy_huggingface_papers", label: "Hugging Face Papers API" },
+    { value: "proxy_semantic_scholar", label: "Semantic Scholar API", available: configured("SEMANTIC_SCHOLAR_API_KEY") },
+    { value: "proxy_zotero", label: "Zotero API", available: configured("ZOTERO_API_KEY") },
+    { value: "proxy_llm_api", label: "LLM API" },
+    { value: "proxy_notifications", label: localeText("通知 Webhook", "Notification Webhooks"), available: notifications },
+    { value: "proxy_webdav", label: localeText("WebDAV 同步", "WebDAV Sync"), fallback: true, available: configured("WEBDAV_PASSWORD") },
+    { value: "proxy_update_check", label: localeText("检查更新", "Update Check") },
+  ].filter((item) => item.available !== false);
+}
+
+function proxyScopeEditor() {
+  const choices = proxyScopeChoices();
+  return `<div id="proxy-scope-editor">${tagMultiSelect({
+    id: "proxy-scope", label: localeText("代理范围", "Proxy Scope"), choices,
+    selected: choices.filter((item) => booleanValue(configValue(item.value, Boolean(item.fallback)))).map((item) => item.value),
+    addLabel: localeText("添加服务", "Add service"),
+    emptyLabel: localeText("尚未选择代理服务", "No services selected"),
+    help: localeText("未配置凭据的可选服务会隐藏。", "Optional services without credentials are hidden."),
+  })}</div>`;
+}
+
+function bindProxyScopeEditor(root) {
+  const change = (value, enabled) => {
+    if (!can("configure") || !proxyScopeChoices().some((item) => item.value === value)) return;
+    const host = $("#proxy-scope-editor", root);
+    state.draft.config[value] = enabled;
+    markConfigurationDirty(host);
+    releasePrettySelectObservers(host);
+    host.outerHTML = proxyScopeEditor();
+    bindProxyScopeEditor(root);
+    applyLocale($("#proxy-scope-editor", root));
+  };
+  bindTagSelector(root, "proxy-scope", (value) => change(value, true), (value) => change(value, false));
+}
+
 function renderProxySettings() {
-  const enabled = Boolean(configValue("proxy_enabled", false));
   const fields = `<div class="proxy-settings-stack">${field({ label: "代理地址", key: "proxy_url", fallback: "", placeholder: "http://127.0.0.1:7890", help: "支持 HTTP 和 SOCKS5 代理。" })}${proxyNoProxyEditor()}</div>`;
-  const dependent = `${fields}${divider()}<h3>🎯 代理范围</h3><div class="proxy-scope-list">${field({ label: "ArXiv API", key: "proxy_arxiv", type: "checkbox", fallback: true, help: "export.arxiv.org" })}${field({ label: "OpenAlex API", key: "proxy_openalex", type: "checkbox", fallback: false, help: "期刊论文数据源" })}${field({ label: "Hugging Face Papers API", key: "proxy_huggingface_papers", type: "checkbox", fallback: false, help: "可选补充论文流" })}${field({ label: "Semantic Scholar API", key: "proxy_semantic_scholar", type: "checkbox", fallback: false, help: "TL;DR 增强" })}${field({ label: "LLM API", key: "proxy_llm_api", type: "checkbox", fallback: false, help: "评分和分析" })}${field({ label: "通知 Webhook", key: "proxy_notifications", type: "checkbox", fallback: false, help: "通知推送" })}${field({ label: "WebDAV 同步", key: "proxy_webdav", type: "checkbox", fallback: true, help: "备份和恢复" })}${field({ label: "检查更新", key: "proxy_update_check", type: "checkbox", fallback: false, help: "GitHub Release" })}</div>`;
-  return section("网络代理设置", `${field({ label: "启用网络代理", key: "proxy_enabled", type: "checkbox", fallback: false })}<div id="proxy-dependent" ${enabled ? "" : "hidden"}>${dependent}</div>`, { icon: "🌐" });
+  const dependent = `${fields}${divider()}${proxyScopeEditor()}`;
+  return section("网络代理设置", `<div id="proxy-dependent" hidden>${dependent}</div>`, { icon: "🌐", toggle: field({ label: "启用网络代理", key: "proxy_enabled", type: "checkbox", fallback: false, compact: true, controls: "proxy-dependent" }) });
 }
 
 function keywordTrendDefaultDaysFields() {
@@ -3550,69 +5773,115 @@ function keywordTrendDefaultDaysFields() {
   })}</div>`;
 }
 
+function renderKeywordTracker() {
+  const root = $("#page-root");
+  const settings = `<div id="keyword-tracker-dependent" class="advanced-settings-stack" hidden>
+    ${keywordTrendDefaultDaysFields()}
+    <div class="form-grid two">
+      ${field({ label: "柱状图 Top-N", key: "keyword_chart_top_n", type: "number", min: 5, max: 50, fallback: 15 })}
+      ${field({ label: "趋势图 Top-N", key: "keyword_trend_top_n", type: "number", min: 3, max: 20, fallback: 5 })}
+    </div>
+    ${field({ label: "启用趋势报告", key: "keyword_report_enabled", type: "checkbox", fallback: true, controls: "keyword-report-frequency" })}
+    <div id="keyword-report-frequency" hidden>
+      ${field({
+        label: "报告频率", key: "keyword_report_frequency", type: "select", fallback: "weekly",
+        choices: [
+          { value: "daily", label: localeText("每日", "Daily") },
+          { value: "weekly", label: localeText("每周", "Weekly") },
+          { value: "monthly", label: localeText("每月", "Monthly") },
+          { value: "always", label: localeText("每次运行", "Every run") },
+        ],
+      })}
+    </div>
+  </div>`;
+  const normalization = section("AI 归一化", `<div id="keyword-normalization-dependent" class="form-grid two" hidden>
+    ${field({ label: "归一化批次大小", key: "keyword_normalization_batch_size", type: "number", min: 5, max: 100, fallback: 25 })}
+    ${field({
+      label: "归一化使用的 LLM", key: "keyword_normalization_llm_role", type: "select", fallback: "cheap",
+      choices: [{ value: "cheap", label: "低成本 LLM" }, { value: "smart", label: "高性能 LLM" }],
+    })}
+  </div>`, {
+    saveHint: true,
+    toggle: field({ label: "AI 归一化", key: "keyword_normalization_enabled", type: "checkbox", fallback: true, compact: true, controls: "keyword-normalization-dependent" }),
+  });
+  const tracker = section("关键词趋势追踪", settings, {
+    className: "advanced-settings-card",
+    saveHint: true,
+    toggle: field({ label: "启用关键词追踪", key: "keyword_tracker_enabled", type: "checkbox", fallback: true, compact: true,
+      controls: "keyword-tracker-dependent keyword-normalization-card",
+    }),
+  });
+  root.innerHTML = `${pageHeader()}${tracker}<div id="keyword-normalization-card" hidden>${divider()}${normalization}</div>`;
+  bindCommon(root);
+  const customDays = $("#keyword-trend-custom-days", root);
+  $('[data-field="keyword_trend_default_days_ui"]', root).addEventListener("change", (event) => {
+    customDays.hidden = event.currentTarget.value !== "custom";
+    if (!customDays.hidden) applyLocale(customDays);
+  });
+}
+
 function renderAdvanced() {
   const mineru = configValue("pdf_parser_mode", "pymupdf") === "mineru";
-  const tracker = Boolean(configValue("keyword_tracker_enabled", true));
-  const normalizationEnabled = tracker && Boolean(configValue("keyword_normalization_enabled", true));
-  const keywordReportEnabled = tracker && Boolean(configValue("keyword_report_enabled", true));
   const downloadLimit = Math.max(1, Math.floor(Number(configValue("pdf_download_max_bytes", 52428800)) / 1048576));
   const pdfParser = section("PDF 解析器", `<div class="advanced-settings-stack">${[
-    '<p class="hint-text">选择解析研究论文 PDF 的方式。</p>',
-    field({ label: "解析器模式", key: "pdf_parser_mode", type: "select", choices: [{ value: "pymupdf", label: "pymupdf" }, { value: "mineru", label: "mineru" }], fallback: "pymupdf", help: "mineru：云端 API（质量更高）｜pymupdf：本地（无需网络）。" }),
-    `<div id="mineru-model-version" ${mineru ? "" : "hidden"}>${field({ label: "MinerU 模型版本", key: "mineru_model_version", type: "select", choices: [{ value: "pipeline", label: "pipeline" }, { value: "vlm", label: "vlm" }], fallback: "pipeline", help: "pipeline：速度快｜vlm：更精准（消耗更多配额）。" })}</div>`,
+    field({ label: "解析器模式", key: "pdf_parser_mode", type: "select", choices: [{ value: "pymupdf", label: "pymupdf（本地，无需网络）" }, { value: "mineru", label: "mineru（云端 API，质量更高）" }], fallback: "pymupdf" }),
+    `<div id="mineru-model-version" ${mineru ? "" : "hidden"}>${field({ label: "MinerU 模型版本", key: "mineru_model_version", type: "select", choices: [{ value: "pipeline", label: "pipeline（速度快）" }, { value: "vlm", label: "vlm（更精准，消耗更多配额）" }], fallback: "pipeline" })}</div>`,
     field({ label: "PDF 下载大小上限（MB）", key: "pdf_download_max_mb_ui", type: "number", min: 1, max: 1024, fallback: downloadLimit, help: "深度分析下载的单个 PDF 上限；超限或非 PDF 响应会保留论文供后续重试。" }),
   ].join("")}</div>`, { icon: "📄", className: "advanced-settings-card" });
-  const concurrency = section("并发设置", `<p class="hint-text">LLM 评分的并行处理，注意 API 速率限制。</p><div class="form-grid two">${field({ label: "启用并发处理", key: "concurrency_enabled", type: "checkbox", fallback: false })}${field({ label: "工作线程数", key: "concurrency_workers", type: "number", min: 1, max: 10, fallback: 3, help: "推荐：3–5，过高可能触发速率限制。" })}</div>`, { icon: "⚡" });
-  const requestPool = section("LLM 请求池", `<p class="hint-text">全局限制 LLM 请求速率，避免并发任务触发 API 限流。</p><div class="form-grid three">${field({ label: "启用 LLM 请求池", key: "llm_request_pool_enabled", type: "checkbox", fallback: true })}${field({ label: "每分钟请求数", key: "llm_requests_per_minute", type: "number", min: 1, max: 600, fallback: 30 })}${field({ label: "慢等待日志阈值（秒）", key: "llm_request_pool_log_slow_wait_seconds", type: "number", min: 0, max: 120, step: 0.5, fallback: 5 })}</div>`, { icon: "🚦" });
+  const concurrency = section("并发设置", `<div id="concurrency-settings" class="form-grid two" hidden>${field({ label: "工作线程数", key: "concurrency_workers", type: "number", min: 1, max: 10, fallback: 3, help: "推荐：3–5，过高可能触发速率限制。" })}</div>`, { icon: "⚡", toggle: field({ label: "启用并发处理", key: "concurrency_enabled", type: "checkbox", fallback: false, compact: true, controls: "concurrency-settings" }) });
+  const requestPool = section("LLM 请求池", `<div id="llm-request-pool-settings" hidden><p class="hint-text">所有任务共用此限额。</p><div class="form-grid two">${field({ label: "每分钟请求数", key: "llm_requests_per_minute", type: "number", min: 1, max: 600, fallback: 30 })}${field({ label: "慢等待日志阈值（秒）", key: "llm_request_pool_log_slow_wait_seconds", type: "number", min: 0, max: 120, step: 0.5, fallback: 5 })}</div></div>`, { icon: "🚦", toggle: field({ label: "启用 LLM 请求池", key: "llm_request_pool_enabled", type: "checkbox", fallback: true, compact: true, controls: "llm-request-pool-settings" }) });
   const persistenceMeta = state.settings?.persistence || {};
   const persistenceSize = persistenceMeta.exists
     ? formatBytes(persistenceMeta.size_bytes)
     : localeText("尚未创建", "not created yet");
   const persistence = section("每日研究持久化", `<p class="hint-text">保存论文级评分与分析进度，用于断点续跑和失败恢复。</p>${field({ label: "启用每日深度分析", key: "daily_enable_deep_analysis", type: "checkbox", fallback: true })}${field({ label: "持久化数据库路径", key: "daily_research_db_path", fallback: "data/daily_research/daily_research.db" })}<p class="db-size-line">${escapeHtml(localeText("当前 SQLite 大小：", "Current SQLite size: "))}<strong>${escapeHtml(persistenceSize)}</strong></p>`, { icon: "💾" });
-  const featureToggles = section("功能开关", `${field({ label: "Token 用量追踪", key: "token_tracking_enabled", type: "checkbox", fallback: true })}${field({ label: "检查新版本并通知", key: "auto_update_enabled", type: "checkbox", fallback: true, help: "只检查 GitHub Release，不会自动拉取代码、重建镜像或重启容器。发现比当前版本更新的发布版时，经已启用的通知渠道提醒；若所有渠道未送达，后续检查会重试。" })}`, { icon: "📊" });
-  const keywordTracker = section("关键词趋势追踪", `<div class="advanced-settings-stack">${field({ label: "启用关键词追踪", key: "keyword_tracker_enabled", type: "checkbox", fallback: true })}<div id="keyword-tracker-dependent" class="advanced-settings-stack" ${tracker ? "" : "hidden"}>${field({ label: "AI 归一化", key: "keyword_normalization_enabled", type: "checkbox", fallback: true })}<div id="keyword-normalization-dependent" class="trend-dependent-fields advanced-settings-stack" ${normalizationEnabled ? "" : "hidden"}><div class="form-grid two">${field({ label: "归一化批次大小", key: "keyword_normalization_batch_size", type: "number", min: 5, max: 100, fallback: 25 })}${field({ label: "归一化使用的 LLM", key: "keyword_normalization_llm_role", type: "select", choices: [{ value: "cheap", label: "低成本 LLM" }, { value: "smart", label: "高性能 LLM" }], fallback: "cheap", help: "该选择会用于每日关键词标准化，并同步记录到 LLM 健康统计。" })}</div></div>${keywordTrendDefaultDaysFields()}<div class="form-grid two">${field({ label: "柱状图 Top-N", key: "keyword_chart_top_n", type: "number", min: 5, max: 50, fallback: 15 })}${field({ label: "趋势图 Top-N", key: "keyword_trend_top_n", type: "number", min: 3, max: 20, fallback: 5 })}</div>${field({ label: "启用趋势报告", key: "keyword_report_enabled", type: "checkbox", fallback: true })}<div id="keyword-report-frequency" ${keywordReportEnabled ? "" : "hidden"}>${field({ label: "报告频率", key: "keyword_report_frequency", type: "select", choices: ["daily", "weekly", "monthly", "always"], fallback: "weekly" })}</div></div></div>`, { icon: "🧩", className: "advanced-settings-card" });
-  const retryAndLogs = section("重试与日志", `<div class="form-grid three">${field({ label: "最大重试次数", key: "retry_max_attempts", type: "number", min: 1, max: 10, fallback: 3 })}${field({ label: "最短等待（秒）", key: "retry_min_wait", type: "number", min: 1, max: 60, fallback: 2 })}${field({ label: "最长等待（秒）", key: "retry_max_wait", type: "number", min: 5, max: 300, fallback: 30 })}</div>${field({ label: "运行锁超龄告警阈值（小时）", key: "run_lock_max_age_hours", type: "number", min: 1, max: 168, fallback: 12, help: "同一任务超过该时长时，后续同类任务会告警并跳过；不会按 PID 自动终止进程。" })}<div class="form-grid two">${field({ label: "日志轮转方式", key: "log_rotation_type", type: "select", choices: [{ value: "time", label: "time" }, { value: "size", label: "size" }], fallback: "time" })}${field({ label: "日志保留天数", key: "log_keep_days", type: "number", min: 1, max: 365, fallback: 30 })}</div>`, { icon: "♻️" });
-  return [pdfParser, concurrency, requestPool, persistence, featureToggles, keywordTracker, retryAndLogs, renderProxySettings()].join(divider());
+  const featureToggles = section("功能开关", `${field({ label: "Token 用量追踪", key: "token_tracking_enabled", type: "checkbox", fallback: true })}${field({ label: "检查新版本并通知", key: "auto_update_enabled", type: "checkbox", fallback: true, help: "只检查 GitHub Release，不自动更新；发现新版本时通过已启用渠道通知，未送达会重试。" })}`, { icon: "📊" });
+  const retryAndLogs = section("重试与日志", `<div class="form-grid three">${field({ label: "最大重试次数", key: "retry_max_attempts", type: "number", min: 1, max: 10, fallback: 3 })}${field({ label: "最短等待（秒）", key: "retry_min_wait", type: "number", min: 1, max: 60, fallback: 2 })}${field({ label: "最长等待（秒）", key: "retry_max_wait", type: "number", min: 5, max: 300, fallback: 30 })}</div>${field({ label: "运行锁超龄告警阈值（小时）", key: "run_lock_max_age_hours", type: "number", min: 1, max: 168, fallback: 12, help: "同类任务超过该时长会告警并跳过，不会自动终止进程。" })}<div class="form-grid two">${field({ label: "日志轮转方式", key: "log_rotation_type", type: "select", choices: [{ value: "time", label: "time" }, { value: "size", label: "size" }], fallback: "time" })}${field({ label: "日志保留天数", key: "log_keep_days", type: "number", min: 1, max: 365, fallback: 30 })}</div>`, { icon: "♻️" });
+  const reportPreload = section("报告预加载", `<div id="report-preload-settings" class="form-grid two" hidden>${field({
+    label: "每组预加载份数", key: "report_preload_count", type: "number", min: 1, max: REPORT_PRELOAD_MAX, fallback: REPORT_PRELOAD_DEFAULT,
+  })}</div>`, { toggle: field({
+    label: "启用报告预加载", key: "report_preload_enabled", type: "checkbox", fallback: true, compact: true, controls: "report-preload-settings",
+  }) });
+  return [pdfParser, concurrency, requestPool, persistence, reportPreload, featureToggles, retryAndLogs, renderProxySettings()].join(divider());
 }
 
 function bindAdvancedInteractions(root) {
-  const toggle = (selector, target, visible) => {
-    $(selector, root)?.addEventListener("change", (event) => {
-      const host = $(target, root);
-      if (host) {
-        const shown = visible(event);
-        host.hidden = !shown;
-        if (shown) applyLocale(host);
-      }
-    });
-  };
-  toggle('[data-field="pdf_parser_mode"]', "#mineru-model-version", (event) => event.target.value === "mineru");
-  toggle('[data-field="proxy_enabled"]', "#proxy-dependent", (event) => event.target.checked);
-  toggle('[data-field="keyword_tracker_enabled"]', "#keyword-tracker-dependent", (event) => event.target.checked);
-  toggle('[data-field="keyword_normalization_enabled"]', "#keyword-normalization-dependent", (event) => event.target.checked);
-  toggle('[data-field="keyword_report_enabled"]', "#keyword-report-frequency", (event) => event.target.checked);
-  toggle('[data-field="keyword_trend_default_days_ui"]', "#keyword-trend-custom-days", (event) => event.target.value === "custom");
+  $('[data-field="pdf_parser_mode"]', root)?.addEventListener("change", (event) => {
+    const host = $("#mineru-model-version", root);
+    if (!host) return;
+    host.hidden = event.currentTarget.value !== "mineru";
+    if (!host.hidden) applyLocale(host);
+  });
   bindProxyNoProxyEditor(root);
+  bindProxyScopeEditor(root);
 }
 
 async function renderAdvancedPage(token) {
   const root = $("#page-root");
+  root.innerHTML = `${pageHeader()}${loadingSkeleton(localeText("正在读取高级设置…", "Loading advanced settings…"))}`;
   // 持久化区块展示的是 SQLite 实时大小；打开页面时刷新一次设置，
   // 让数值反映任务刚写入后的真实占用。未保存的草稿覆盖仍然优先。
+  const previousSettings = state.settings;
   try {
-    state.settings = await api("/api/settings");
+    const settings = await api("/api/settings");
     if (token !== state.renderToken) return;
-  } catch (_) { /* 读取失败时沿用已缓存设置，页面保持可用 */ }
+    if (state.settings === previousSettings) state.settings = settings;
+  } catch (error) {
+    if (isAbortError(error)) return;
+    // 读取失败时沿用已缓存设置，页面保持可用。
+  }
+  if (token !== state.renderToken) return;
   root.innerHTML = `${pageHeader()}${renderAdvanced()}`;
   bindCommon(root);
   bindAdvancedInteractions(root);
 }
 
-function webdavScheduleTime(cron) {
-  const parts = String(cron || "").trim().split(/\s+/);
-  const minute = Number(parts[0]);
-  const hour = Number(parts[1]);
-  if (!Number.isInteger(hour) || hour < 0 || hour > 23 || !Number.isInteger(minute) || minute < 0 || minute > 59) return "23:00";
+function webdavDailyTime(cron) {
+  const daily = /^\s*(\d+)\s+(\d+)\s+\*\s+\*\s+\*\s*$/.exec(cron);
+  if (!daily) return null;
+  const minute = Number(daily[1]);
+  const hour = Number(daily[2]);
+  if (minute > 59 || hour > 23) return null;
   return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
 }
 
@@ -3623,16 +5892,48 @@ function webdavOperationMessage(operation, payload) {
   const summary = payload.result || {};
   const success = Number(summary.success || 0);
   const total = Number(summary.total || 0);
+  if (summary.error_code === "backup_too_large") {
+    return localeText(
+      "备份超过容量上限（单文件 512 MiB，合计 2 GiB）。上传可改用新的远程目录，恢复可缩小同步范围。",
+      "Backup size limit exceeded (512 MiB per file, 2 GiB total). Use a fresh remote directory for uploads or select fewer scopes for restore."
+    );
+  }
+  if (summary.error_code === "backup_object_unavailable") {
+    return localeText(
+      "远端备份文件已丢失或损坏。请补回本地副本后重试，或使用新的远程目录。",
+      "A backup file is missing or damaged on the server. Restore the local copy and retry, or use a new remote directory."
+    );
+  }
+  if (summary.error_code === "backup_lock_unavailable") {
+    return localeText(
+      "更新现有备份需要 WebDAV 服务支持强 ETag 或 LOCK。已保留远端备份。",
+      "Updating an existing backup requires strong ETags or LOCK support. The remote backup was preserved."
+    );
+  }
+  if (total === 0) return localeText("请选择同步范围。", "Select a sync scope.");
+
+  const notes = [];
+  if (summary.details) {
+    const itemsWith = (status) => Object.entries(summary.details).filter(([, item]) => item.status === status);
+    const missing = itemsWith("missing").map(([path]) => path);
+    const withheld = itemsWith("not_applied").map(([path]) => path);
+    const failed = itemsWith("failed").map(([path, item]) => {
+      const httpStatus = String(item.error || "").match(/HTTP \d{3}/)?.[0];
+      if (httpStatus) return `${path} (${httpStatus})`;
+      if (/Timeout/.test(item.error)) return `${path} (${localeText("连接超时", "timed out")})`;
+      return path;
+    });
+    if (missing.length) notes.push(localeText(`远程缺失 ${missing.join("、")}。`, `Missing on the server ${missing.join(", ")}.`));
+    if (withheld.length) notes.push(localeText(`未应用 ${withheld.join("、")}。`, `Left unchanged ${withheld.join(", ")}.`));
+    if (failed.length) notes.push(localeText(`恢复失败 ${failed.join("、")}。详情请查看 WebDAV 日志。`, `Restore failed for ${failed.join(", ")}. See the WebDAV logs for details.`));
+    const count = localeText(`已恢复 ${success}/${total} 项。`, `Restored ${success} of ${total} items.`);
+    return [count, ...notes].join(" ");
+  }
+
   const failed = Object.entries(summary.results || {}).filter(([, ok]) => !ok).map(([path]) => path);
-  const english = state.language === "en";
-  const verb = operation === "upload" ? (english ? "Upload" : "上传") : (english ? "Download" : "下载");
-  const detail = failed.length
-    ? (english ? `; failed: ${failed.join(", ")}` : `；失败项目：${failed.join("、")}`)
-    : "";
-  const elapsed = summary.elapsed_seconds !== undefined
-    ? (english ? ` in ${summary.elapsed_seconds} seconds` : `，耗时 ${summary.elapsed_seconds} 秒`)
-    : "";
-  return english ? `${verb} complete: ${success}/${total}${elapsed}${detail}` : `${verb}完成：${success}/${total}${elapsed}${detail}`;
+  if (failed.length) notes.push(localeText(`上传失败 ${failed.join("、")}。`, `Upload failed for ${failed.join(", ")}.`));
+  const count = localeText(`已同步 ${success}/${total} 项。`, `Synced ${success} of ${total} items.`);
+  return [count, ...notes].join(" ");
 }
 
 function localBackupMessage(result) {
@@ -3657,7 +5958,7 @@ function localBackupMessage(result) {
 }
 
 function restoreBackupMessage(result) {
-  const source = String(result?.source_member || localeText("备份文件", "backup file"));
+  const source = String(result?.name || result?.source_member || localeText("备份文件", "backup file"));
   const archived = String(result?.archived_previous || "").trim();
   if (!archived) return state.language === "en"
     ? `Restored: ${source}. No previous database needed archiving.`
@@ -3688,114 +5989,440 @@ function webdavOperationDraft() {
 }
 
 function localBackupDraft() {
+  if (!can("manage_env")) return {};
   const draft = webdavOperationDraft();
   draft.config.backup_local_retention_days = configValue("backup_local_retention_days", 7);
   draft.config.backup_local_same_day_max_count = configValue("backup_local_same_day_max_count", 0);
   return draft;
 }
 
+function configurationExportSection() {
+  if (!can("download_config")) return "";
+  const canExport = Boolean(state.auth?.enabled && state.auth?.authenticated);
+  const description = can("manage_env")
+    ? localeText("导出当前 config.json 与 .env，ZIP 包含凭据。请使用当前登录账户确认，并妥善保存导出的文件。", "Export config.json and .env as a ZIP containing credentials. Confirm with your signed-in account and keep the downloaded file private.")
+    : localeText("导出当前 config.json，不包含 .env。文件可能包含业务配置中的凭据，请使用当前登录账户确认并妥善保存。", "Export config.json without .env. Research settings may contain credentials; confirm with your signed-in account and keep the file private.");
+  return section("配置导出", `<p class="hint-text">${description}</p><button id="config-export" type="button" class="secondary-button" aria-expanded="false" aria-controls="config-export-form" ${canExport ? "" : "disabled"}>${localeText("导出配置", "Export configuration")}</button>${canExport ? "" : `<p class="hint-text">${localeText("启用身份验证并登录后才能导出配置。", "Enable authentication and sign in to export configuration.")}</p>`}<form id="config-export-form" class="configuration-export-form" hidden><div class="form-grid two"><label class="form-field"><span>${localeText("当前登录账户", "Signed-in account")}</span><input id="config-export-username" name="export_username" autocomplete="username" maxlength="64" required value="${escapeAttribute(state.auth?.username || "")}" /></label><label class="form-field"><span>${localeText("当前密码", "Current password")}</span><input id="config-export-password" name="export_password" type="password" autocomplete="current-password" maxlength="512" required /></label></div><div class="action-row"><button id="config-export-confirm" type="submit" class="primary-button">${localeText("验证并下载 ZIP", "Verify and download ZIP")}</button><button id="config-export-cancel" type="button" class="secondary-button">${localeText("取消", "Cancel")}</button><span id="config-export-result" class="inline-result" role="status" aria-live="polite"></span></div></form>`, { icon: "📦" });
+}
+
 function webdavSettings() {
-  const enabled = Boolean(configValue("webdav_enabled", false));
-  const backupEnabled = Boolean(configValue("backup_enabled", true));
   const database = configValue("daily_research_db_path", "data/daily_research/daily_research.db").split("/").pop();
   const historyLabel = localeText(`历史数据（${database}）`, `Historical data (${database})`);
   const scheduled = configValue("webdav_sync_mode", "after_report") === "scheduled";
-  const webdavDependent = `<div class="form-grid two">${field({ label: "WebDAV URL", key: "WEBDAV_URL", scope: "env", placeholder: "https://dav.example.com/dav/" })}${field({ label: "用户名", key: "WEBDAV_USERNAME", scope: "env" })}${field({ label: "密码", key: "WEBDAV_PASSWORD", scope: "env", type: "secret" })}</div><div class="action-row"><button class="secondary-button" data-webdav="test">测试连接</button><button class="secondary-button" data-webdav="upload">上传</button><button class="secondary-button" data-webdav="download">下载</button><span id="webdav-result" class="inline-result"></span></div><h3>⚙️ 同步设置</h3><div class="form-grid two">${field({ label: "远程目录", key: "webdav_remote_path", fallback: "/arxiv-daily-researcher/" })}${field({ label: "同步时机", key: "webdav_sync_mode", type: "select", choices: [{ value: "manual", label: "手动" }, { value: "scheduled", label: "定时" }, { value: "after_report", label: "报告完成后" }], fallback: "after_report" })}<label id="webdav-scheduled-time-field" class="form-field" ${scheduled ? "" : "hidden"}><span>定时同步时间<span class="field-help">每天在此时间执行同步。</span></span><input id="webdav-scheduled-time" type="time" value="${escapeAttribute(webdavScheduleTime(configValue("webdav_cron_schedule", "0 23 * * *")))}" /></label></div><h3>📂 同步范围</h3><div class="form-grid two">${field({ label: "配置文件", key: "webdav_sync_configs", type: "checkbox", fallback: true })}${field({ label: historyLabel, key: "webdav_sync_history", type: "checkbox", fallback: true })}${field({ label: "关键词数据", key: "webdav_sync_keywords", type: "checkbox", fallback: true })}${field({ label: "报告文件", key: "webdav_sync_reports", type: "checkbox", fallback: false })}</div>`;
-  const localBackupSettings = `<div id="local-backup-settings" class="form-grid two" ${backupEnabled ? "" : "hidden"}>${field({ label: "本地保存天数（0 永久保存）", key: "backup_local_retention_days", type: "number", min: 0, fallback: 7 })}${field({ label: "当天最多数量（0 不限）", key: "backup_local_same_day_max_count", type: "number", min: 0, fallback: 0 })}</div>`;
-  return `${section("配置导出", `<p class="hint-text">导出当前 config.json 与 .env。导出文件含凭据，请妥善保存。</p><button id="config-export" class="secondary-button">导出配置</button>`, { icon: "📦" })}${divider()}${section("WebDAV", `<p class="hint-text">按需同步配置、SQLite 历史、关键词和报告文件。</p>${field({ label: "启用 WebDAV 同步", key: "webdav_enabled", type: "checkbox", fallback: false })}<div id="webdav-dependent" ${enabled ? "" : "hidden"}>${webdavDependent}</div><p id="webdav-disabled-hint" class="hint-text" ${enabled ? "hidden" : ""}>启用后可展开连接凭据、同步设置和同步范围。</p>`, { icon: "☁️" })}${divider()}${section("本地备份", `<p class="hint-text">本地备份按保留策略自动整理；启用 WebDAV 后会在本地快照成功后增量镜像到远端。</p>${field({ label: "启用自动备份", key: "backup_enabled", type: "checkbox", fallback: true })}${localBackupSettings}<div class="action-row"><button id="backup-create" class="primary-button">生成本地备份</button><button id="backup-export" class="secondary-button">导出备份</button></div><div class="action-row"><label class="file-button">导入备份<input id="backup-file" type="file" accept=".zip,.gz,.db" hidden /></label><button id="backup-restore" class="secondary-button" disabled>上传并恢复</button><span id="backup-result" class="inline-result"></span></div><div id="backup-list"><div class="loading">正在读取备份列表…</div></div>`, { icon: "🗄️" })}`;
+  const cron = configValue("webdav_cron_schedule", "0 23 * * *");
+  const dailyTime = webdavDailyTime(cron);
+  const disabled = can("configure") ? "" : "disabled";
+  const scheduleControl = dailyTime === null
+    ? `<span>Cron 表达式<span class="field-help">例如每周一 09:00 填写 0 9 * * mon。</span></span>
+       <input type="text" data-field="webdav_cron_schedule" data-scope="config" value="${escapeAttribute(cron)}" spellcheck="false" autocapitalize="none" ${disabled} />`
+    : `<span>每日同步时间</span><input id="webdav-scheduled-time" type="time" value="${escapeAttribute(dailyTime)}" ${disabled} />`;
+  const webdavDependent = `
+    <div class="form-grid two">
+      ${field({ label: "WebDAV URL", key: "WEBDAV_URL", scope: "env", placeholder: "https://dav.example.com/dav/" })}
+      ${field({ label: "用户名", key: "WEBDAV_USERNAME", scope: "env" })}
+      ${field({ label: "密码", key: "WEBDAV_PASSWORD", scope: "env", type: "secret" })}
+    </div>
+    <div class="action-row">
+      <button class="secondary-button" data-webdav="test">测试连接</button>
+      <button class="secondary-button" data-webdav="upload">上传</button>
+      <button class="secondary-button" data-webdav="download">下载</button>
+      <button class="secondary-button" data-webdav="download_legacy">${localeText("下载旧版备份", "Download legacy backup")}</button>
+      <span id="webdav-result" class="inline-result" role="status"></span>
+    </div>
+    <h3>⚙️ 同步设置</h3>
+    <div class="form-grid two">
+      ${field({ label: "远程目录", key: "webdav_remote_path", fallback: "/arxiv-daily-researcher/" })}
+      ${field({ label: "同步时机", key: "webdav_sync_mode", type: "select", choices: [{ value: "manual", label: "手动" }, { value: "scheduled", label: "定时" }, { value: "after_report", label: "报告完成后" }], fallback: "after_report" })}
+      <label id="webdav-schedule-field" class="form-field" ${scheduled ? "" : "hidden"}>${scheduleControl}</label>
+    </div>
+    <h3>📂 同步范围</h3>
+    <div class="form-grid two">
+      ${field({ label: "配置文件", key: "webdav_sync_configs", type: "checkbox", fallback: true })}
+      ${field({ label: historyLabel, key: "webdav_sync_history", type: "checkbox", fallback: true })}
+      ${field({ label: "关键词数据", key: "webdav_sync_keywords", type: "checkbox", fallback: true })}
+      ${field({ label: "报告文件", key: "webdav_sync_reports", type: "checkbox", fallback: false })}
+    </div>`;
+  const localBackupSettings = `<div id="local-backup-settings" class="form-grid two" hidden>${field({ label: "本地保存天数（0 永久保存）", key: "backup_local_retention_days", type: "number", min: 0, fallback: 7 })}${field({ label: "当天最多数量（0 不限）", key: "backup_local_same_day_max_count", type: "number", min: 0, fallback: 0 })}</div>`;
+  const configExport = configurationExportSection();
+  const webdavCard = section("WebDAV", `<div id="webdav-dependent" hidden>${webdavDependent}</div>`, {
+    saveHint: true,
+    toggle: field({ label: "启用 WebDAV 同步", key: "webdav_enabled", type: "checkbox", fallback: false, compact: true, controls: "webdav-dependent" }),
+  });
+  const backupCard = section("本地备份", `<p class="hint-text">启用 WebDAV 后，快照会增量镜像到远端。</p>${localBackupSettings}
+    <div class="action-row backup-toolbar">
+      <button id="backup-import" type="button" class="secondary-button">导入备份</button>
+      <input id="backup-file" type="file" accept=".zip,.gz,.db,.sqlite,.sqlite3" hidden />
+      <button id="backup-create" type="button" class="primary-button">${localeText("生成备份", "Create backup")}</button>
+      <span id="backup-result" class="inline-result" role="status"></span>
+    </div>
+    <div id="backup-list" class="backup-table">${loadingSkeleton("正在读取备份列表…")}</div>`, {
+    saveHint: true,
+    toggle: field({ label: "启用自动备份", key: "backup_enabled", type: "checkbox", fallback: true, compact: true, controls: "local-backup-settings" }),
+  });
+  return [configExport, webdavCard, backupCard].filter(Boolean).join(divider());
 }
 
 async function renderBackupSync(token) {
   const root = $("#page-root");
   root.innerHTML = `${pageHeader()}${webdavSettings()}`;
   bindCommon(root);
-  $('[data-field="webdav_enabled"]', root)?.addEventListener("change", (event) => {
-    const enabled = event.target.checked;
-    const dependent = $("#webdav-dependent", root);
-    const hint = $("#webdav-disabled-hint", root);
-    if (dependent) {
-      dependent.hidden = !enabled;
-      if (enabled) applyLocale(dependent);
-    }
-    if (hint) hint.hidden = enabled;
-  });
+  if (!can("manage_env")) {
+    $("#webdav-dependent", root).insertAdjacentHTML("beforeend", `<p class="hint-text">${localeText("连接凭据与手动 WebDAV 操作需要高级用户或管理员权限；自动流程可使用已保存配置。", "Connection credentials and manual WebDAV actions require an advanced user or administrator. Automated workflows can use the saved settings.")}</p>`);
+  }
+  const scheduleField = $("#webdav-schedule-field", root);
   $('[data-field="webdav_sync_mode"]', root)?.addEventListener("change", (event) => {
-    const timeField = $("#webdav-scheduled-time-field", root);
-    if (timeField) {
-      const shown = event.target.value === "scheduled";
-      timeField.hidden = !shown;
-      if (shown) applyLocale(timeField);
-    }
-  });
-  $('[data-field="backup_enabled"]', root)?.addEventListener("change", (event) => {
-    const settings = $("#local-backup-settings", root);
-    if (settings) {
-      settings.hidden = !event.target.checked;
-      if (event.target.checked) applyLocale(settings);
-    }
+    scheduleField.hidden = event.target.value !== "scheduled";
   });
   $("#webdav-scheduled-time", root)?.addEventListener("change", (event) => {
-    const [hour, minute] = String(event.target.value || "").split(":").map(Number);
-    if (Number.isInteger(hour) && hour >= 0 && hour <= 23 && Number.isInteger(minute) && minute >= 0 && minute <= 59) {
-      state.draft.config.webdav_cron_schedule = `${minute} ${hour} * * *`;
-      markConfigurationDirty();
+    if (!can("configure")) return;
+    const input = event.target;
+    if (!input.value) {
+      input.value = webdavDailyTime(configValue("webdav_cron_schedule", "0 23 * * *")) ?? "";
+      return;
     }
+    const [hour, minute] = input.value.split(":").map(Number);
+    state.draft.config.webdav_cron_schedule = `${minute} ${hour} * * *`;
+    markConfigurationDirty(input);
   });
-  $("#config-export", root).addEventListener("click", () => { window.location.assign("/api/configuration/export"); });
-  $$("[data-webdav]", root).forEach((button) => button.addEventListener("click", async () => {
-    try { const result = await api("/api/webdav", { method: "POST", body: { operation: button.dataset.webdav, ...webdavOperationDraft() } }); $("#webdav-result").textContent = webdavOperationMessage(button.dataset.webdav, result); $("#webdav-result").className = `inline-result ${result.ok ? "success" : "error"}`; } catch (error) { toast(error.message, "error"); }
+  const exportForm = $("#config-export-form", root);
+  const exportButton = $("#config-export", root);
+  const exportPassword = $("#config-export-password", root);
+  const exportResult = $("#config-export-result", root);
+  const closeExportForm = () => {
+    exportForm.reset(); exportForm.hidden = true;
+    exportButton.setAttribute("aria-expanded", "false");
+    exportButton.focus({ preventScroll: true });
+  };
+  exportButton?.addEventListener("click", () => {
+    exportForm.hidden = false; exportResult.textContent = "";
+    exportButton.setAttribute("aria-expanded", "true");
+    exportPassword.focus({ preventScroll: true });
+  });
+  $("#config-export-cancel", root)?.addEventListener("click", closeExportForm);
+  exportForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const body = JSON.stringify({ username: $("#config-export-username", root).value, password: exportPassword.value });
+    exportPassword.value = "";
+    const submit = $("#config-export-confirm", root); submit.disabled = true;
+    exportResult.className = "inline-result";
+    exportResult.textContent = localeText("正在验证并准备下载…", "Verifying and preparing the download…");
+    try {
+      const response = await fetch("/api/configuration/export", {
+        method: "POST", credentials: "same-origin", cache: "no-store",
+        headers: { "Content-Type": "application/json" }, body,
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.detail || localeText("配置导出失败，请重试。", "Configuration export failed. Please retry."));
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const download = document.createElement("a"); download.href = url; download.download = "arxiv_researcher_config.zip";
+      document.body.append(download); download.click(); download.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      closeExportForm();
+      toast(localeText("配置 ZIP 已准备下载，请妥善保存其中的凭据。", "Your configuration ZIP is ready to download. Keep its credentials private."));
+    } catch (error) {
+      exportResult.className = "inline-result error";
+      exportResult.textContent = localizedString(error.message);
+      if (!exportForm.hidden) exportPassword.focus({ preventScroll: true });
+    } finally { submit.disabled = false; exportPassword.value = ""; }
+  });
+  const webdavButtons = $$("[data-webdav]", root);
+  webdavButtons.forEach((button) => button.addEventListener("click", async () => {
+    const enabledButtons = webdavButtons.filter((control) => !control.disabled);
+    const message = $("#webdav-result", root);
+    message.textContent = localeText("WebDAV 操作进行中…", "WebDAV operation in progress…");
+    message.className = "inline-result";
+    enabledButtons.forEach((control) => { control.disabled = true; });
+    try {
+      const operation = button.dataset.webdav;
+      const result = await api("/api/webdav", { method: "POST", body: { operation, ...webdavOperationDraft() } });
+      message.textContent = webdavOperationMessage(operation, result);
+      const status = result.ok
+        ? (operation === "test" || result.result?.success ? "success" : "")
+        : "error";
+      message.className = `inline-result ${status}`;
+    } catch (error) {
+      message.textContent = error.message;
+      message.className = "inline-result error";
+    } finally {
+      enabledButtons.forEach((control) => { control.disabled = false; });
+    }
   }));
-  $("#backup-create", root).addEventListener("click", async () => { try { const result = await api("/api/backups/create", { method: "POST", body: localBackupDraft() }); toast(localBackupMessage(result), result.created && !result.upload_error ? "success" : "error"); await refreshBackupList(root); } catch (error) { toast(error.message, "error"); } });
-  $("#backup-export", root).addEventListener("click", () => { window.location.assign("/api/backups/export"); });
-  $("#backup-file", root).addEventListener("change", (event) => { $("#backup-restore").disabled = !event.target.files?.[0]; });
-  $("#backup-restore", root).addEventListener("click", async () => {
-    const file = $("#backup-file").files?.[0]; if (!file) return;
-    if (!window.confirm(localeText(
-      "确认恢复该 SQLite 备份？当前数据库会被归档后替换。",
-      "Restore this SQLite backup? The current database will be archived and replaced.",
-    ))) return;
-    try { const result = await api("/api/backups/restore", { method: "POST", body: file, headers: { "X-File-Name": file.name } }); toast(restoreBackupMessage(result), "success"); await refreshBackupList(root); } catch (error) { $("#backup-result").textContent = error.message; $("#backup-result").className = "inline-result error"; }
-  });
+  bindLocalBackupActions(root, token);
   await refreshBackupList(root, token);
 }
 
+function backupRowMenu({ name }) {
+  const label = localeText(`备份操作 ${name}`, `Backup actions for ${name}`);
+  return `<details class="backup-menu table-action-menu" data-backup-name="${escapeAttribute(name)}">
+    <summary aria-label="${escapeAttribute(label)}" aria-expanded="false">${TABLE_ACTION_ICON}</summary>
+    <div class="table-action-options">
+      <button type="button" data-backup-action="rename">${localeText("重命名", "Rename")}</button>
+      <button type="button" data-backup-action="restore">${localeText("使用该备份恢复", "Restore this backup")}</button>
+      <a data-backup-action="export" href="/api/backups/${encodeURIComponent(name)}/export" download>${localeText("导出备份", "Export backup")}</a>
+      <button type="button" data-backup-action="delete" class="table-action-danger">${localeText("删除", "Delete")}</button>
+    </div>
+  </details>`;
+}
+
+function bindLocalBackupActions(root, token) {
+  const host = $("#backup-list", root);
+  const create = $("#backup-create", root);
+  const importButton = $("#backup-import", root);
+  const fileInput = $("#backup-file", root);
+  const result = $("#backup-result", root);
+  let busy = false;
+  const current = () => token === state.renderToken && state.page === "backup_sync" && host.isConnected;
+  const focusBackup = (name) => {
+    const menu = $$(".backup-menu", host).find((item) => item.dataset.backupName === name);
+    return menu ? $("summary", menu) : importButton;
+  };
+  const change = async ({ path, options, pending, complete, focus, feedback = result }) => {
+    if (busy) return;
+    busy = true;
+    create.disabled = importButton.disabled = true;
+    host.setAttribute("aria-busy", "true");
+    feedback.classList.remove("error");
+    feedback.textContent = pending;
+    let target;
+    try {
+      const response = await api(path, options);
+      if (!current()) return;
+      feedback.textContent = "";
+      complete(response);
+      await refreshBackupList(root, token);
+      target = focus?.(response);
+    } catch (error) {
+      if (current() && !isAbortError(error) && !error.sessionExpired) {
+        feedback.classList.add("error");
+        feedback.textContent = localizedError(error);
+        if (feedback === result && path !== "/api/backups/import") toast(error.message, "error");
+      }
+    } finally {
+      busy = false;
+      create.disabled = importButton.disabled = false;
+      host.removeAttribute("aria-busy");
+      if (current() && target?.isConnected) target.focus({ preventScroll: true });
+    }
+  };
+  create.addEventListener("click", () => change({
+    path: "/api/backups/create",
+    options: { method: "POST", body: localBackupDraft() },
+    pending: localeText("正在生成备份…", "Creating backup…"),
+    complete: (data) => toast(localBackupMessage(data), data.created && !data.upload_error ? "success" : "error"),
+    focus: () => create,
+  }));
+  importButton.addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = "";
+    if (!file) return;
+    void change({
+      path: "/api/backups/import",
+      options: { method: "POST", body: file, headers: { "X-File-Name": encodeURIComponent(file.name) } },
+      pending: localeText("正在导入备份…", "Importing backup…"),
+      complete: (data) => toast(localeText(`已导入备份 ${data.item.name}`, `Backup imported: ${data.item.name}`)),
+      focus: (data) => focusBackup(data.item.name),
+    });
+  });
+  bindTableActionMenus(host, () => busy);
+  host.addEventListener("click", (event) => {
+    if (!busy) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
+  host.addEventListener("click", (event) => {
+    if (event.target.closest?.("[data-backup-rename-cancel]")) {
+      const editor = $("#backup-rename-row", host);
+      const name = $("form", editor).dataset.backupName;
+      editor.remove();
+      focusBackup(name).focus({ preventScroll: true });
+      return;
+    }
+    const control = event.target.closest?.("[data-backup-action]");
+    if (!control) return;
+    const action = control.dataset.backupAction;
+    const menu = control.closest(".backup-menu");
+    const name = menu.dataset.backupName;
+    const path = `/api/backups/${encodeURIComponent(name)}`;
+    menu.open = false;
+    $("summary", menu).focus({ preventScroll: true });
+    if (action === "export") return;
+    result.textContent = "";
+    if (action === "rename") {
+      $("#backup-rename-row", host)?.remove();
+      menu.closest("tr").insertAdjacentHTML("afterend", `<tr id="backup-rename-row"><td colspan="4">
+        <form class="stack-form compact-form backup-rename-form" data-backup-name="${escapeAttribute(name)}">
+          <label class="form-field"><span>${localeText("新文件名", "New filename")}</span>
+            <input name="name" value="${escapeAttribute(name)}" autocomplete="off" spellcheck="false" required />
+          </label>
+          <div class="action-row">
+            <button type="submit" class="primary-button">${localeText("保存名称", "Save name")}</button>
+            <button type="button" class="secondary-button" data-backup-rename-cancel>${localeText("取消", "Cancel")}</button>
+            <span class="inline-result" role="status"></span>
+          </div>
+        </form>
+      </td></tr>`);
+      const editor = $("#backup-rename-row", host);
+      applyLocale(editor);
+      const input = $('input[name="name"]', editor);
+      const suffix = name.match(/(?:\.(?:db|sqlite3?))?\.gz$|\.(?:db|zip|sqlite3?)$/i)?.[0] || "";
+      input.focus();
+      input.setSelectionRange(0, name.length - suffix.length);
+      return;
+    }
+    if (action === "restore" && window.confirm(localeText(
+      `使用「${name}」恢复数据库？当前数据库会先归档，再由该备份替换。`,
+      `Restore the database from “${name}”? The current database will be archived and replaced.`,
+    ))) {
+      void change({
+        path: `${path}/restore`, options: { method: "POST" },
+        pending: localeText("正在恢复数据库…", "Restoring database…"),
+        complete: (data) => toast(restoreBackupMessage(data)),
+        focus: () => focusBackup(name),
+      });
+    }
+    if (action === "delete" && window.confirm(localeText(
+      `永久删除本地备份「${name}」？`, `Permanently delete the local backup “${name}”?`,
+    ))) {
+      void change({
+        path, options: { method: "DELETE" },
+        pending: localeText("正在删除备份…", "Deleting backup…"),
+        complete: () => toast(localeText(`已删除备份 ${name}`, `Backup deleted: ${name}`)),
+        focus: () => $(".backup-menu summary", host) || importButton,
+      });
+    }
+  });
+  host.addEventListener("submit", async (event) => {
+    const form = event.target.closest?.(".backup-rename-form");
+    if (!form) return;
+    event.preventDefault();
+    if (busy) return;
+    const original = form.dataset.backupName;
+    const name = form.elements.name.value.trim();
+    if (name === original) {
+      $("[data-backup-rename-cancel]", form).click();
+      return;
+    }
+    const submit = $('button[type="submit"]', form);
+    submit.disabled = true;
+    await change({
+      path: `/api/backups/${encodeURIComponent(original)}`, options: { method: "PATCH", body: { name } },
+      pending: localeText("正在重命名备份…", "Renaming backup…"),
+      complete: (data) => toast(localeText(`备份已重命名为 ${data.item.name}`, `Backup renamed to ${data.item.name}`)),
+      focus: (data) => focusBackup(data.item.name),
+      feedback: $(".inline-result", form),
+    });
+    submit.disabled = false;
+  });
+}
+
 async function refreshBackupList(root = $("#page-root"), token = state.renderToken) {
+  const version = beginLocalRequest("backup-list");
+  const current = () => token === state.renderToken && state.page === "backup_sync" && isCurrentLocalRequest("backup-list", version);
   try {
     const backups = await api("/api/backups");
-    if (token !== state.renderToken || state.page !== "backup_sync") return;
+    if (!current()) return;
     const host = $("#backup-list", root);
     if (!host) return;
-    host.innerHTML = pagedTable("backups", [{ label: "文件名", key: "name" }, { label: "大小", value: (row) => `${Math.round(Number(row.size_bytes) / 1024)} KB` }, { label: "时间", value: (row) => formatTime(row.modified_at) }], backups.items || [], { empty: "暂无本地备份" });
+    releasePrettySelectObservers(host);
+    host.innerHTML = pagedTable("backups", [
+      { label: "文件名", html: (row) => `<span translate="no">${escapeHtml(row.name)}</span>` },
+      { label: "大小", value: (row) => formatBytes(row.size_bytes) },
+      { label: "时间", value: (row) => formatTime(row.modified_at) },
+      { label: "操作", html: backupRowMenu },
+    ], backups.items || [], { empty: "暂无本地备份" });
     bindPagers(host);
+    decorateNativeSelects(host);
     applyLocale(host);
   } catch (error) {
     const host = $("#backup-list", root);
-    if (host) host.innerHTML = `<p class="error-message">${escapeHtml(error.message)}</p>`;
+    if (host && current() && !isAbortError(error) && !error.sessionExpired) {
+      releasePrettySelectObservers(host);
+      host.innerHTML = `<p class="error-message">${escapeHtml(error.message)}</p>`;
+    }
   }
 }
 
+function historySourceBreakdown(sourceBreakdown) {
+  if (!sourceBreakdown || typeof sourceBreakdown !== "object") return "";
+  const sources = Object.entries(sourceBreakdown)
+    .map(([name, value]) => ({ name, value: Number(value) }))
+    .filter(({ name, value }) => name && Number.isFinite(value) && value >= 0)
+    .sort((left, right) => right.value - left.value || left.name.localeCompare(right.name));
+  if (!sources.length) return "";
+
+  const palette = [
+    "var(--series-prompt)", "var(--series-cached)", "var(--series-completion)",
+    "hsl(11 55% var(--source-color-lightness))", "hsl(271 43% var(--source-color-lightness))",
+    "hsl(181 49% var(--source-color-lightness))", "hsl(322 43% var(--source-color-lightness))",
+    "hsl(31 58% var(--source-color-lightness))",
+  ];
+  const sourceTotal = sources.reduce((total, { value }) => total + value, 0);
+  const percent = localeFormatters().percent;
+  const stops = [];
+  let cumulative = 0;
+  const rows = sources.map(({ name, value }, index) => {
+    // Space additional hues by the golden angle to keep neighboring slices distinct.
+    const hue = (93 + (index - palette.length) * 137.508) % 360;
+    const color = palette[index] || `hsl(${hue} 45% var(--source-color-lightness))`;
+    if (value > 0) {
+      const start = (cumulative / sourceTotal) * 100;
+      cumulative += value;
+      const end = (cumulative / sourceTotal) * 100;
+      stops.push(`${color} ${start}%`, `${color} ${end}%`);
+    }
+    const share = sourceTotal > 0 ? value / sourceTotal : 0;
+    const shareLabel = share > 0 && share < 0.001 ? `&lt;${percent.format(0.001)}` : percent.format(share);
+    return `<tr class="source-breakdown-item">
+      <th scope="row"><span class="source-breakdown-name">
+        <i class="source-breakdown-swatch" style="--source-color:${color}" aria-hidden="true"></i><span>${escapeHtml(name)}</span>
+      </span></th>
+      <td>${formatNumber(value)}</td><td>${shareLabel}</td>
+    </tr>`;
+  }).join("");
+  const pie = stops.length
+    ? `<div class="source-breakdown-pie" style="--source-pie:conic-gradient(${stops.join(", ")})" aria-hidden="true"></div>`
+    : "";
+  return `<figure class="source-breakdown">
+    <figcaption class="source-breakdown-title" id="history-sources-title">${localeText("来源分布", "Source breakdown")}</figcaption>
+    <div class="source-breakdown-layout">
+      ${pie}
+      <table class="source-breakdown-list" aria-labelledby="history-sources-title">
+        <thead><tr><th scope="col">${localeText("来源", "Source")}</th><th scope="col">${localeText("数量", "Count")}</th><th scope="col">${localeText("占比", "Share")}</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  </figure>`;
+}
+
 function importSummary(summary) {
-  if (!summary) return '<p class="empty-state">尚无旧历史导入记录。</p>';
-  const metric = (label, key, fallback = 0) => ({ label, value: formatNumber(summary[key] ?? fallback), help: "" });
   const missingParts = [
     [localeText("报告卡", "report cards"), "missing_cards"], ["TL;DR", "missing_tldr"],
     [localeText("翻译", "translations"), "missing_translation"], [localeText("分析", "analyses"), "missing_analysis"],
   ].map(([label, key]) => [label, Number(summary[key] || 0)]).filter(([, value]) => value > 0);
-  const sources = summary.source_breakdown && typeof summary.source_breakdown === "object"
-    ? Object.entries(summary.source_breakdown).filter(([name, value]) => name && Number.isFinite(Number(value))).map(([name, value]) => `${escapeHtml(name)}${localeText("：", ": ")}${formatNumber(value)}`).join(" · ")
-    : "";
   const missing = missingParts.length
     ? `<p class="issue-box">${localeText("待补全：", "Missing data: ")}${missingParts.map(([label, value]) => `${escapeHtml(label)} ${formatNumber(value)}`).join(" · ")}</p>`
     : "";
-  return `<p class="hint-text">${localeText("完成时间：", "Completed: ")}${escapeHtml(formatTime(summary.finished_at))} · ${summary.full_repair_enabled ? localeText("完整导入流程", "Full import workflow") : localeText("仅导入已有 HTML 论文", "Imported existing HTML papers only")}</p>${metrics([metric("扫描报告", "reports_scanned"), metric("导入论文卡", "cards_selected", summary.cards_found), metric("写入投递记录", "delivered_ledger_rows"), metric("补充任务", "backlog_queued")])}${missing}${sources ? `<p class="hint-text">${localeText("来源分布：", "Source breakdown: ")}${sources}</p>` : ""}`;
+  const counts = [
+    [localeText("扫描报告", "Reports scanned"), summary.reports_scanned],
+    [localeText("导入论文卡", "Paper cards imported"), summary.cards_selected ?? summary.cards_found],
+    [localeText("写入投递记录", "Delivery records written"), summary.delivered_ledger_rows],
+    [localeText("补充任务", "Supplement tasks"), summary.backlog_queued],
+  ];
+  return `<dl class="history-result-metrics">${counts.map(([label, value]) =>
+    `<div><dt>${label}</dt><dd>${formatNumber(value ?? 0)}</dd></div>`).join("")}</dl>${missing}${historySourceBreakdown(summary.source_breakdown)}`;
 }
 
 function historyTaskStateLabel(value) {
   const labels = {
+    pending: localeText("待运行", "Not started"),
     queued: localeText("等待中", "Pending"),
     starting: localeText("正在接手", "Being claimed"),
     running: localeText("运行中", "Running"),
     succeeded: localeText("已完成", "Completed"),
+    partial: localeText("部分完成", "Partially completed"),
     failed: localeText("失败", "Failed"),
     rejected: localeText("已拒绝", "Rejected"),
     interrupted: localeText("已中断", "Interrupted"),
@@ -3812,145 +6439,439 @@ function historyIsLive(data) {
   return Boolean(data?.status?.is_active) || historyTasks(data).some((task) => ["queued", "starting", "running"].includes(task.state));
 }
 
-function historyFullRepairHint(enabled) {
-  return enabled
-    ? "导入后补全缺失数据并扫描遗漏。"
-    : "仅导入 HTML 中已有的论文。";
+const HISTORY_STEP_LABELS = {
+  legacy_import: "读取旧历史",
+  history_data_repair: "补全历史数据",
+  legacy_supplement: "生成旧历史补充报告",
+  history_omission_scan: "扫描历史遗漏",
+  history_url_repair: "修复历史链接",
+  supplement_report_migration: "迁移已有补充报告",
+  history_html_template_convert: "转换 HTML 报告模板",
+};
+const HISTORY_LIMIT_STEPS = new Set(["history_data_repair", "legacy_supplement", "history_omission_scan"]);
+const HISTORY_VISIBLE_TASKS = 5;
+
+function historyStepCard(key, parameters = "") {
+  const label = HISTORY_STEP_LABELS[key];
+  const checkbox = `<input type="checkbox" data-history-step="${key}"${parameters ? ` aria-labelledby="history-label-${key}"` : ""} />`;
+  if (!parameters) return `<label class="history-step history-step-choice">${checkbox}<span>${label}</span></label>`;
+  return `<div class="history-step">
+    <div class="history-step-heading">
+      <label class="history-step-checkbox">${checkbox}</label>
+      <button type="button" class="history-step-disclosure" data-history-config="${key}"
+        aria-expanded="false" aria-controls="history-config-${key}" disabled>
+        <span id="history-label-${key}">${label}</span><i class="dropdown-chevron" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="history-step-parameters" id="history-config-${key}" hidden>${parameters}</div>
+  </div>`;
 }
 
-const HISTORY_SCHEDULE_FIELDS = [
-  "history_maintenance_max_papers_per_run",
-  "history_maintenance_run_mode",
-  "history_maintenance_time_window_start",
-  "history_maintenance_time_window_end",
-];
-
-function historyScheduleHasUnsavedChanges() {
-  return HISTORY_SCHEDULE_FIELDS.some((key) => Object.prototype.hasOwnProperty.call(state.draft.config, key));
+function historyTaskForm() {
+  const config = state.settings?.config ?? {};
+  const timed = config.history_maintenance_run_mode === "time_window";
+  const limit = escapeAttribute(config.history_maintenance_max_papers_per_run ?? 200);
+  const start = escapeAttribute(config.history_maintenance_time_window_start ?? "00:00");
+  const end = escapeAttribute(config.history_maintenance_time_window_end ?? "06:00");
+  const importParameters = `<label class="form-field"><span>导入范围</span><select name="import_scope" disabled>
+    <option value="html">旧 HTML 报告</option><option value="all">HTML、JSON 和关键词</option>
+  </select></label>
+  <label class="history-step-extra" id="history-supplement-field" hidden>
+    <input type="checkbox" data-history-step="legacy_supplement" disabled />
+    <span>为缺少报告的论文生成补充报告</span>
+  </label>`;
+  const templateParameters = `<label class="form-field"><span>目标模板</span><select name="target_version" disabled>
+    <option value="v2">v2</option><option value="v1">v1</option>
+  </select></label>`;
+  return `<form id="history-task-form" aria-label="创建历史维护任务">
+    <div class="history-form-layout">
+      <fieldset>
+        <legend>维护项目</legend>
+        <div class="history-step-groups">
+          <div class="history-step-group" role="group" aria-labelledby="history-data-heading">
+            <h3 id="history-data-heading">历史数据</h3>
+            ${historyStepCard("legacy_import", importParameters)}
+            ${historyStepCard("history_data_repair")}
+            ${historyStepCard("history_omission_scan")}
+          </div>
+          <div class="history-step-group" role="group" aria-labelledby="history-report-heading">
+            <h3 id="history-report-heading">报告文件</h3>
+            ${historyStepCard("history_url_repair")}
+            ${historyStepCard("supplement_report_migration")}
+            ${historyStepCard("history_html_template_convert", templateParameters)}
+          </div>
+        </div>
+      </fieldset>
+      <fieldset class="history-run-fields">
+        <legend>运行设置</legend>
+        <div class="history-run-options">
+          <label class="form-field"><span>运行方式</span>
+            <select name="run_mode"><option value="idle">闲时运行</option><option value="time_window" ${timed ? "selected" : ""}>指定时间段运行</option></select>
+          </label>
+          <label class="form-field" id="history-paper-limit-field" hidden>
+            <span>每步论文上限 <small class="history-limit-note" id="history-limit-note">0 不限</small></span>
+            <input name="max_papers_per_step" type="number" min="0" step="1" value="${limit}" aria-describedby="history-limit-note" required disabled />
+          </label>
+        </div>
+        <div id="history-time-window" class="history-window-fields" ${timed ? "" : "hidden"}>
+          <label class="form-field"><span>指定时段开始</span><input name="time_window_start" type="time" value="${start}" required ${timed ? "" : "disabled"} /></label>
+          <label class="form-field"><span>指定时段结束</span><input name="time_window_end" type="time" value="${end}" required ${timed ? "" : "disabled"} /></label>
+        </div>
+      </fieldset>
+    </div>
+    <div class="history-form-submit"><button id="history-create-task" class="primary-button" type="submit" disabled>创建任务</button></div>
+  </form>`;
 }
 
-function historyQueueMessage() {
-  return localeText("历史维护任务已加入队列。", "History maintenance task queued.");
+function historyUrlRepairSummary(summary) {
+  const scanned = Number(summary.scanned_files || 0);
+  const changedFiles = Number(summary.changed_files || 0);
+  const changedLinks = Number(summary.changed_links || 0);
+  const issues = Array.isArray(summary.issues) ? summary.issues.length : 0;
+  return `<p class="hint-text">${localeText(
+    `扫描 ${scanned} 份报告，修改 ${changedFiles} 份，修复 ${changedLinks} 个链接。`,
+    `Scanned ${scanned} reports, changed ${changedFiles}, and repaired ${changedLinks} links.`
+  )}</p>${issues ? `<p class="hint-text">${localeText(`问题 ${issues} 个`, `Issues: ${issues}`)}</p>` : ""}`;
 }
 
-function requireSavedHistorySchedule() {
-  if (!historyScheduleHasUnsavedChanges()) return true;
-  toast(localeText("请先保存历史维护设置。", "Save history maintenance settings first."), "error");
-  return false;
+function historyTemplateConvertSummary(summary) {
+  const target = String(summary.target_version || "v2");
+  const scanned = Number(summary.scanned_files || 0);
+  const converted = Number(summary.converted_files || 0);
+  const unchanged = Number(summary.unchanged_files || 0);
+  const skipped = Number(summary.skipped_files || 0);
+  const issues = Array.isArray(summary.issues) ? summary.issues.length : 0;
+  const skipNote = skipped ? localeText(`，跳过 ${skipped} 份`, `, skipped ${skipped}`) : "";
+  return `<p class="hint-text">${escapeHtml(localeText(
+    `目标模板 ${target}，扫描 ${scanned} 份，转换 ${converted} 份，已是目标模板 ${unchanged} 份${skipNote}。`,
+    `Target template ${target}. Scanned ${scanned} reports, converted ${converted}, already matched ${unchanged}${skipNote}.`
+  ))}</p>${issues ? `<p class="hint-text">${localeText(`问题 ${issues} 个`, `Issues: ${issues}`)}</p>` : ""}`;
 }
 
-function historyActions(data) {
-  const pendingModes = new Set(historyTasks(data)
-    .filter((task) => ["queued", "starting", "running"].includes(task.state))
-    .map((task) => task.mode));
-  const fullRepair = Boolean(configValue("legacy_import_full_repair_enabled", false));
-  const runMode = String(configValue("history_maintenance_run_mode", "idle")) === "time_window" ? "time_window" : "idle";
-  const scheduleFields = `<div class="history-schedule-settings">${field({ label: "历史维护每次最多处理论文数（0 不限）", key: "history_maintenance_max_papers_per_run", type: "number", min: 0, max: 100000, step: 1, fallback: 200 })}${field({ label: "历史维护运行方式", key: "history_maintenance_run_mode", type: "select", fallback: "idle", choices: [{ value: "idle", label: "闲时运行" }, { value: "time_window", label: "指定时间段运行" }] })}<div id="history-time-window" class="form-grid two history-time-window" ${runMode === "time_window" ? "" : "hidden"}>${field({ label: "指定时段开始", key: "history_maintenance_time_window_start", type: "time", fallback: "00:00" })}${field({ label: "指定时段结束", key: "history_maintenance_time_window_end", type: "time", fallback: "06:00" })}</div></div>`;
-  return `${field({ label: "启用完整补全流程", key: "legacy_import_full_repair_enabled", type: "checkbox", fallback: false })}<p id="history-full-repair-hint" class="hint-text">${historyFullRepairHint(fullRepair)}</p><div class="action-row history-maintenance-actions"><button id="history-import" class="primary-button" ${pendingModes.has("legacy_import") ? "disabled" : ""}>读取旧历史</button><button id="history-repair" class="secondary-button compact-button" ${pendingModes.has("history_data_repair") ? "disabled" : ""}>补全历史数据</button><button id="history-omission" class="secondary-button compact-button" ${pendingModes.has("history_omission_scan") ? "disabled" : ""}>扫描历史遗漏</button></div><h3>运行设置</h3>${scheduleFields}<div class="action-row"><button id="history-migrate-supplements" class="secondary-button">迁移已有补充报告</button></div>`;
+function historyResultsMarkup(data) {
+  const importLabel = data?.last_url_repair || data?.last_template_convert
+    ? localeText("旧历史导入", "Legacy history import")
+    : "";
+  const results = [
+    data?.last_import?.finished_at && [importLabel, importSummary(data.last_import)],
+    data?.last_url_repair && [localeText("历史链接修复", "History link repair"), historyUrlRepairSummary(data.last_url_repair)],
+    data?.last_template_convert && [localeText("HTML 模板转换", "HTML template conversion"), historyTemplateConvertSummary(data.last_template_convert)],
+  ].filter(Boolean);
+  if (!results.length) return "";
+  return `<section class="history-diagnostics" aria-labelledby="history-results-title">
+    <h3 id="history-results-title">${localeText("最近维护结果", "Recent maintenance results")}</h3>
+    ${results.map(([label, markup]) => `<div class="history-result">${label ? `<h4>${label}</h4>` : ""}${markup}</div>`).join("")}
+  </section>`;
 }
 
-function historyStatusPanel(data, options = {}) {
-  const status = data?.status || {};
-  const tasks = historyTasks(data);
-  const latestResult = historyIsLive(data)
-    ? '<p class="hint-text">任务完成后显示最近导入结果。</p>'
-    : importSummary(data?.last_import);
-  return `${statusCard(status, { kind: "history", allowStop: false, liveLogOpen: options.liveLogOpen })}${divider()}<h3>最近一次导入结果</h3>${latestResult}${divider()}<h3>未完成任务</h3>${pagedTable("history-tasks", [{ label: "任务", value: (row) => localizedString(row.label || row.mode || "—") }, { label: "状态", value: (row) => historyTaskStateLabel(row.state) }, { label: "进度", value: (row) => localizedString(row.progress || "—") }, { label: "开始时间", value: (row) => formatTime(row.started_at || row.created_at) }, { label: "完成时间", value: (row) => formatTime(row.completed_at) }, { label: "问题摘要", value: (row) => localizedString(row.issue || "—") }, { label: "操作", html: (row) => row.retryable ? `<button class="secondary-button compact-button" data-history-retry="${escapeAttribute(row.request_id)}">重试</button>` : "—" }], tasks, { empty: "没有未完成的历史维护任务。" })}`;
+function historyTaskProgressText(value) {
+  if (state.language !== "en") return localizedString(value);
+  const clock = /^等待 (\d{2}:\d{2}–\d{2}:\d{2}) 时段及后端空闲$/.exec(value);
+  if (clock) return `Waiting for ${clock[1]} and an idle worker`;
+  return value.split(" · ").map((part) => localizedString(part)
+    .replace(/^检查 /, "Checking ")
+    .replace(/^已处理 /, "Processed ")
+    .replace(/^转换 (?=.+ → v[12]$)/, "Converting ")
+    .replace(/ 元数据不可用，已保留待重试$/, ": metadata unavailable. Waiting for retry.")
+  ).join(" · ");
 }
 
-function bindHistoryLaunchers(root) {
-  $("#history-import", root)?.addEventListener("click", async () => {
+function historyTaskIssueText(value) {
+  const remaining = /^(已达到论文上限，)?剩余 (\d+) 篇待处理。?$/.exec(value);
+  if (state.language !== "en" || !remaining) return localizedString(value);
+  const count = Number(remaining[2]);
+  return `${remaining[1] ? "Paper limit reached. " : ""}${formatNumber(count)} ${count === 1 ? "paper" : "papers"} remaining.`;
+}
+
+function historyTaskRecord(row) {
+  const args = row.args || {};
+  const grouped = row.mode === "history_maintenance";
+  const steps = Array.isArray(row.steps) && row.steps.length
+    ? row.steps
+    : (Array.isArray(args.steps) ? args.steps.map((key) => ({ key, state: "pending" })) : []);
+  const taskIssue = row.issue && !steps.some((step) => step.issue && (
+    row.issue === step.issue || row.issue === `${step.label} · ${step.issue}`
+  )) ? historyTaskIssueText(row.issue) : "";
+  const taskLabel = grouped ? localeText("历史维护任务", "History maintenance task") : localizedString(row.label || row.mode);
+  const fields = [];
+  if (grouped) {
+    const runMode = args.run_mode === "time_window"
+      ? `${args.time_window_start}–${args.time_window_end}`
+      : "闲时运行";
+    fields.push(["运行方式", runMode]);
+    if (typeof args.max_papers_per_step === "number") {
+      fields.push(["每步论文上限", args.max_papers_per_step === 0 ? "不限" : formatNumber(args.max_papers_per_step)]);
+    }
+    if (args.import_scope) fields.push(["导入范围", args.import_scope === "all" ? "HTML、JSON 和关键词" : "旧 HTML 报告"]);
+  }
+  if (args.target_version) fields.push(["目标模板", args.target_version]);
+  const done = steps.filter((step) => step.state === "succeeded").length;
+  const stepCount = localeText(`完成 ${done} / ${steps.length} 步`, `${done} of ${steps.length} complete`);
+  const liveStep = steps.some((step) => step.state === "running");
+  const countSuffix = row.progress_counts ? ` · ${row.progress_counts.current}/${row.progress_counts.total}` : "";
+  let phase = liveStep ? "" : (row.progress || "");
+  if (steps.length && phase === `${done}/${steps.length}`) phase = "";
+  if (countSuffix && phase.endsWith(countSuffix)) phase = phase.slice(0, -countSuffix.length);
+  const progress = phase
+    ? `<p class="history-record-progress">${escapeHtml(historyTaskProgressText(phase))}</p>`
+    : "";
+  const progressBar = steps.length ? "" : taskProgressMarkup(
+    localeText("当前进度", "Progress"), row.progress_counts, row.state || ""
+  );
+  const stepsMarkup = steps.length ? `<section>
+    <div class="history-record-section-heading"><h3>执行顺序</h3><span>${stepCount}</span></div>
+    ${taskProgressMarkup(localeText("子任务完成进度", "Step completion progress"), { current: done, total: steps.length }, row.state, { showCount: false })}
+    <ol class="history-record-steps" role="list">${steps.map((step, index) => {
+      const stepName = HISTORY_STEP_LABELS[step.key] || step.label || step.key;
+      const label = localizedString(stepName);
+      const phaseParts = step.progress_phase ? step.progress_phase.split(" · ") : [];
+      if (phaseParts[0] === stepName) phaseParts.shift();
+      const stepProgress = taskProgressMarkup(localeText(`${label}进度`, `Progress for ${label}`), step.progress_counts, step.state, { always: true });
+      return `<li${step.state === "running" ? ' aria-current="step"' : ""}>
+        <span class="history-step-number" aria-hidden="true" data-history-state="${escapeAttribute(step.state)}">${index + 1}</span>
+        <div>
+          <div class="history-record-step"><span>${escapeHtml(label)}</span>
+            ${step.state && !(row.state === "queued" && step.state === "pending")
+              ? `<span class="history-record-state" data-history-state="${escapeAttribute(step.state)}">${escapeHtml(historyTaskStateLabel(step.state))}</span>`
+              : ""}
+          </div>
+          ${phaseParts.length ? `<p class="history-record-progress">${escapeHtml(historyTaskProgressText(phaseParts.join(" · ")))}</p>` : ""}
+          ${stepProgress}
+          ${step.issue ? `<p class="history-record-issue">${escapeHtml(historyTaskIssueText(step.issue))}</p>` : ""}
+        </div>
+      </li>`;
+    }).join("")}</ol>
+  </section>` : "";
+  const paramsMarkup = fields.length ? `<section><h3>任务参数</h3>
+    <dl class="history-record-params">${fields.map(([name, value]) =>
+      `<div><dt>${name}</dt><dd>${escapeHtml(localizedString(value))}</dd></div>`).join("")}</dl>
+  </section>` : "";
+  const times = [["开始时间", row.started_at], ["完成时间", row.completed_at]].filter(([, value]) => value);
+  const timesMarkup = times.length ? `<dl class="history-record-times">${times.map(([label, value]) =>
+    `<div><dt>${label}</dt><dd><time datetime="${escapeAttribute(value)}">${escapeHtml(formatTime(value))}</time></dd></div>`).join("")}</dl>` : "";
+  const retry = row.retryable ? `<button class="secondary-button compact-button" type="button" data-history-retry="${escapeAttribute(row.request_id)}">重试</button>` : "";
+  return `<summary>
+    <span class="history-record-icon">${taskStatusIcon("history")}</span>
+    <span class="history-record-title">
+      <strong>${escapeHtml(taskLabel)}</strong>
+      <span class="history-record-meta">
+        ${row.created_at ? `<time class="history-record-date" datetime="${escapeAttribute(row.created_at)}">${escapeHtml(formatTime(row.created_at))}</time>` : ""}
+        <span class="history-record-state" data-history-state="${escapeAttribute(row.state)}">${escapeHtml(historyTaskStateLabel(row.state))}</span>
+      </span>
+    </span>
+    <i class="dropdown-chevron" aria-hidden="true"></i>
+  </summary>
+  <div class="history-record-content">
+    ${progress}${progressBar}
+    ${stepsMarkup || paramsMarkup ? `<div class="history-record-columns">${stepsMarkup}${paramsMarkup}</div>` : ""}
+    ${taskIssue ? `<p class="history-record-issue">${escapeHtml(taskIssue)}</p>` : ""}
+    ${timesMarkup || retry ? `<div class="history-record-footer">${timesMarkup}${retry}</div>` : ""}
+  </div>`;
+}
+
+function renderHistoryTaskRecords(host, rows) {
+  const limit = Number(host.dataset.historyLimit || HISTORY_VISIBLE_TASKS);
+  const list = $("#history-task-list", host);
+  const existing = new Map(Array.from(list.children, (detail) => [detail.dataset.historyTaskId, detail]));
+  const newRequest = state.pageData.historyNewRequest;
+  const recent = [...rows].sort((left, right) => String(right.created_at || "").localeCompare(String(left.created_at || "")));
+  let next = list.firstElementChild;
+  for (const row of recent.slice(0, limit)) {
+    const detail = existing.get(row.request_id) || document.createElement("details");
+    const active = detail.contains(document.activeElement) ? document.activeElement : null;
+    const retryFocused = active?.hasAttribute("data-history-retry");
+    detail.className = "history-record";
+    detail.dataset.historyTaskId = row.request_id;
+    if (replaceMarkupIfChanged(detail, historyTaskRecord(row))) {
+      applyLocale(detail);
+      if (active) ((retryFocused && $("[data-history-retry]", detail)) || $("summary", detail)).focus({ preventScroll: true });
+    }
+    if (detail !== next) list.insertBefore(detail, next);
+    next = detail.nextElementSibling;
+    if (row.request_id === newRequest) {
+      detail.open = true;
+      state.pageData.historyNewRequest = null;
+    }
+    existing.delete(row.request_id);
+  }
+  existing.forEach((detail) => detail.remove());
+  const entry = $(".history-task-entry", host);
+  const isEmpty = recent.length === 0;
+  $("[data-history-empty]", entry).hidden = !isEmpty;
+  entry.classList.toggle("empty-state", isEmpty);
+  $("[data-history-more]", host).hidden = recent.length <= limit;
+  host._historyRows = rows;
+}
+
+function bindHistoryTaskForm(root) {
+  const openButton = $("#history-open-task-form", root);
+  const creationCard = $("#history-task-creation", root);
+  const form = $("#history-task-form", root);
+  const submit = $("#history-create-task", form);
+  const visibleWindow = $("#history-time-window", form);
+  const limitField = $("#history-paper-limit-field", form);
+  const supplementField = $("#history-supplement-field", form);
+  const settings = form.elements;
+  const stepInputs = new Map($$("[data-history-step]", form).map((input) => [input.dataset.historyStep, input]));
+  const disclosures = $$("[data-history-config]", form).map((button) => ({
+    button,
+    input: stepInputs.get(button.dataset.historyConfig),
+    panel: document.getElementById(button.getAttribute("aria-controls")),
+  }));
+  let submitting = false;
+
+  function showForm(open) {
+    creationCard.hidden = !open;
+    openButton.setAttribute("aria-expanded", String(open));
+  }
+
+  openButton.addEventListener("click", () => showForm(creationCard.hidden));
+
+  function setExpanded(disclosure, expanded) {
+    disclosure.panel.hidden = !expanded;
+    disclosure.button.setAttribute("aria-expanded", String(expanded));
+  }
+
+  for (const disclosure of disclosures) {
+    disclosure.button.addEventListener("click", () => setExpanded(disclosure, disclosure.panel.hidden));
+  }
+
+  function selectedSteps() {
+    return Object.keys(HISTORY_STEP_LABELS).filter((key) => {
+      const input = stepInputs.get(key);
+      return input.checked && !input.disabled;
+    });
+  }
+
+  function syncFields() {
+    for (const disclosure of disclosures) {
+      disclosure.button.disabled = !disclosure.input.checked;
+      if (!disclosure.input.checked) setExpanded(disclosure, false);
+    }
+    settings.import_scope.disabled = !stepInputs.get("legacy_import").checked;
+    settings.target_version.disabled = !stepInputs.get("history_html_template_convert").checked;
+    supplementField.hidden = stepInputs.get("legacy_supplement").disabled =
+      settings.import_scope.disabled || settings.import_scope.value !== "all";
+    const steps = selectedSteps();
+    limitField.hidden = settings.max_papers_per_step.disabled = !steps.some((step) => HISTORY_LIMIT_STEPS.has(step));
+    visibleWindow.hidden = settings.time_window_start.disabled = settings.time_window_end.disabled =
+      settings.run_mode.value !== "time_window";
+    submit.disabled = submitting || !steps.length;
+  }
+
+  form.addEventListener("change", syncFields);
+  form.addEventListener("input", (event) => {
+    if (event.target.type === "time") settings.time_window_end.setCustomValidity("");
+    if (event.target === settings.max_papers_per_step) settings.max_papers_per_step.setCustomValidity("");
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const steps = selectedSteps();
+    if (submitting || !steps.length) return;
+    const args = { steps, run_mode: settings.run_mode.value };
+    if (args.run_mode === "time_window") {
+      args.time_window_start = settings.time_window_start.value;
+      args.time_window_end = settings.time_window_end.value;
+      if (args.time_window_start === args.time_window_end) {
+        settings.time_window_end.setCustomValidity(localizedString("开始和结束时间不能相同。"));
+        settings.time_window_end.reportValidity();
+        return;
+      }
+    }
+    if (!settings.max_papers_per_step.disabled) {
+      args.max_papers_per_step = settings.max_papers_per_step.valueAsNumber;
+      if (!Number.isSafeInteger(args.max_papers_per_step)) {
+        settings.max_papers_per_step.setCustomValidity(localizedString("请输入有效的论文上限。"));
+        settings.max_papers_per_step.reportValidity();
+        return;
+      }
+    }
+    if (!settings.import_scope.disabled) args.import_scope = settings.import_scope.value;
+    if (!settings.target_version.disabled) args.target_version = settings.target_version.value;
+    submitting = true;
+    syncFields();
     try {
-      if (!requireSavedHistorySchedule()) return;
-      const selectedFullRepair = Boolean(configValue("legacy_import_full_repair_enabled", false));
-      // Like the Streamlit control, this submits the live switch as a task
-      // argument.  It must not persist unrelated configuration edits merely
-      // because the operator starts an idle-time import.
-      await api("/api/tasks/legacy_import", { method: "POST", body: { args: { full_repair: selectedFullRepair } } });
-      toast(historyQueueMessage(), "success");
-      await refreshHistoryStatus(root);
-    } catch (error) { toast(error.message, "error"); }
+      const result = await api("/api/tasks/history_maintenance", { method: "POST", body: { args } });
+      state.pageData.historyNewRequest = result.request_id;
+      if (form.isConnected) {
+        const focused = document.activeElement;
+        const moveFocus = !creationCard.hidden && (creationCard.contains(focused) || focused === document.body);
+        form.reset();
+        settings.time_window_end.setCustomValidity("");
+        settings.max_papers_per_step.setCustomValidity("");
+        syncFields();
+        $$("select", form).forEach(refreshPrettySelect);
+        showForm(false);
+        if (moveFocus) openButton.focus({ preventScroll: true });
+      }
+      toast("历史维护任务已加入队列。", "success");
+      await refreshHistoryStatus();
+    } catch (error) {
+      if (!error.sessionExpired) toast(error.message, "error");
+    } finally {
+      submitting = false;
+      syncFields();
+    }
   });
-  $("#history-repair", root)?.addEventListener("click", async () => {
-    try { if (!requireSavedHistorySchedule()) return; await api("/api/tasks/history_data_repair", { method: "POST", body: { args: {} } }); toast(historyQueueMessage(), "success"); await refreshHistoryStatus(root); } catch (error) { toast(error.message, "error"); }
-  });
-  $("#history-omission", root)?.addEventListener("click", async () => {
-    try { if (!requireSavedHistorySchedule()) return; await api("/api/tasks/history_omission_scan", { method: "POST", body: { args: {} } }); toast(historyQueueMessage(), "success"); await refreshHistoryStatus(root); } catch (error) { toast(error.message, "error"); }
-  });
-  $("#history-migrate-supplements", root)?.addEventListener("click", async (event) => {
-    const button = event.currentTarget;
+  syncFields();
+}
+
+function bindHistoryTaskRecords(host) {
+  const retrying = new Set();
+  host.addEventListener("click", async (event) => {
+    if (event.target.closest("[data-history-more]")) {
+      host.dataset.historyLimit = Number(host.dataset.historyLimit || HISTORY_VISIBLE_TASKS) + HISTORY_VISIBLE_TASKS;
+      renderHistoryTaskRecords(host, host._historyRows);
+      return;
+    }
+    const button = event.target.closest("[data-history-retry]");
+    if (!button) return;
+    const requestId = button.dataset.historyRetry;
+    if (retrying.has(requestId)) return;
+    retrying.add(requestId);
     button.disabled = true;
     try {
-      const result = await api("/api/history/supplement-reports/migrate", { method: "POST", body: {} });
-      const htmlMoved = Number(result.html_moved || 0);
-      const markdownMoved = Number(result.markdown_moved || 0);
-      if (!htmlMoved && !markdownMoved) {
-        toast(localeText("未发现需要迁移的补充报告。", "No legacy supplement reports need migration."));
-      } else {
-        toast(localeText(
-          `已迁移 ${htmlMoved} 份 HTML、${markdownMoved} 份 Markdown 补充报告。`,
-          `Moved ${htmlMoved} HTML and ${markdownMoved} Markdown supplement reports.`
-        ), "success");
-      }
-      await refreshHistoryStatus(root);
+      const result = await api(`/api/history/${encodeURIComponent(requestId)}/retry`, { method: "POST", body: {} });
+      state.pageData.historyNewRequest = result.request_id;
+      toast("历史维护任务已重新加入队列。", "success");
+      await refreshHistoryStatus();
     } catch (error) {
-      toast(localizedError(error), "error");
+      if (!error.sessionExpired) toast(error.message, "error");
     } finally {
+      retrying.delete(requestId);
       button.disabled = false;
     }
   });
 }
 
-function bindHistoryRetries(root) {
-  $$('[data-history-retry]', root).forEach((button) => button.addEventListener("click", async () => {
-    try { await api(`/api/history/${encodeURIComponent(button.dataset.historyRetry)}/retry`, { method: "POST", body: {} }); toast(localeText("历史维护任务已重新加入队列。", "History maintenance task queued again.")); await refreshHistoryStatus(root); } catch (error) { toast(error.message, "error"); }
-  }));
-}
-
-function updateHistoryActionAvailability(root, data) {
-  const pendingModes = new Set(historyTasks(data)
-    .filter((task) => ["queued", "starting", "running"].includes(task.state))
-    .map((task) => task.mode));
-  const availability = [
-    ["#history-import", "legacy_import"],
-    ["#history-repair", "history_data_repair"],
-    ["#history-omission", "history_omission_scan"],
-  ];
-  availability.forEach(([selector, mode]) => {
-    const button = $(selector, root);
-    if (button) button.disabled = pendingModes.has(mode);
-  });
-}
-
 function updateHistoryStatus(root, data) {
   const status = $("#history-status-content", root);
-  if (!status) return false;
-  // Unlike the live status table, the import controls can contain an
-  // unsaved checkbox value.  Keep their DOM nodes and only update their
-  // disabled state so an automatic refresh never discards an operator edit.
-  updateHistoryActionAvailability(root, data);
-  if (replaceMarkupIfChanged(status, historyStatusPanel(data, { liveLogOpen: liveLogOpenState(status) }))) {
-    bindPagers(status);
-    bindHistoryRetries(status);
-    applyLocale(status);
-  }
+  const results = $("#history-results-content", root);
+  const records = $("#history-task-records", root);
+  if (!status || !results || !records) return false;
+  // Keep editable form nodes and opened task details outside the live status replacement.
+  renderHistoryTaskRecords(records, historyTasks(data));
+  replaceTaskStatus(status, statusCard(data?.status || {}, { kind: "history", allowStop: false }));
+  if (replaceMarkupIfChanged(results, historyResultsMarkup(data))) applyLocale(results);
   return true;
 }
 
 async function refreshHistoryStatus() {
   if (state.page !== "history_tasks") return;
+  const token = state.renderToken;
+  const requestVersion = beginLocalRequest("history-status");
   const root = $("#page-root");
+  const isCurrent = () => token === state.renderToken && isCurrentLocalRequest("history-status", requestVersion);
   try {
     const data = await api("/api/history");
-    if (state.page !== "history_tasks" || !updateHistoryStatus(root, data)) return;
+    if (!isCurrent() || !updateHistoryStatus(root, data)) return;
     state.pageData.historyTaskActive = historyIsLive(data);
-    if (historyIsLive(data) && state.pageData.historyAutoRefresh !== false) {
+    if (state.pageData.historyTaskActive && state.pageData.historyAutoRefresh !== false) {
       scheduleRefresh("history", refreshHistoryStatus, 5000);
     }
   } catch (error) {
-    if (!isAbortError(error) && state.page === "history_tasks") {
+    if (!isAbortError(error) && !error.sessionExpired && isCurrent()) {
       toast(localeText(`历史状态刷新失败：${error.message}`, `History status refresh failed: ${localizedError(error)}`), "error");
-      // Keep maintenance progress visible across transient read failures.
       if (state.pageData.historyTaskActive && state.pageData.historyAutoRefresh !== false) {
         scheduleRefresh("history", refreshHistoryStatus, 15000);
       }
@@ -3960,36 +6881,45 @@ async function refreshHistoryStatus() {
 
 async function renderHistory(token) {
   const root = $("#page-root");
-  root.innerHTML = `${pageHeader()}<div class="loading">正在读取历史维护状态…</div>`;
+  const header = pageHeader();
+  root.innerHTML = header + loadingSkeleton("正在读取历史维护状态…");
   const data = await api("/api/history");
   if (token !== state.renderToken) return;
   const autoRefresh = state.pageData.historyAutoRefresh !== false;
   state.pageData.historyTaskActive = historyIsLive(data);
-  const statusMarkup = historyStatusPanel(data);
-  root.innerHTML = `${pageHeader()}${section("旧版本历史导入", `<div id="history-actions">${historyActions(data)}</div>`, { icon: "📜" })}${divider()}${section("状态面板", `<label class="toggle-field refresh-row"><span><strong>状态自动刷新</strong><small>运行中每 5 秒更新。</small></span><input id="history-auto-refresh" type="checkbox" ${autoRefresh ? "checked" : ""}/><i></i></label><div id="history-status-content" class="task-status-region">${statusMarkup}</div>`, { icon: "📊" })}`;
+  const records = `<div id="history-task-records">
+    <div id="history-task-list" class="history-task-list"></div>
+    <div class="history-record-more"><button class="secondary-button compact-button" type="button" data-history-more hidden>显示更多</button></div>
+    <div class="history-task-actions">
+      <div class="history-task-entry empty-state">
+        <p data-history-empty>暂无历史维护任务。</p>
+        <button id="history-open-task-form" class="add-row-button" type="button" aria-expanded="false" aria-controls="history-task-creation">
+          <span aria-hidden="true">＋</span><span>创建历史维护任务</span>
+        </button>
+      </div>
+      <div id="history-task-creation" class="history-task-creation" hidden>${historyTaskForm()}</div>
+    </div>
+  </div>`;
+  const toggle = `<label class="toggle-field"><span>状态自动刷新</span><input id="history-auto-refresh" type="checkbox" ${autoRefresh ? "checked" : ""} /><i aria-hidden="true"></i></label>`;
+  const statusMarkup = statusCard(data?.status || {}, { kind: "history", allowStop: false });
+  const resultsMarkup = historyResultsMarkup(data);
+  root.innerHTML = header
+    + section("已创建的任务", records, { className: "history-records-card" })
+    + section("状态面板", `<div id="history-status-content" class="task-status-region">${statusMarkup}</div>
+      <div id="history-results-content">${resultsMarkup}</div>`, { toggle });
   bindCommon(root);
-  bindHistoryLaunchers(root);
-  bindHistoryRetries(root);
+  bindHistoryTaskForm(root);
+  const recordsHost = $("#history-task-records", root);
+  bindHistoryTaskRecords(recordsHost);
+  renderHistoryTaskRecords(recordsHost, historyTasks(data));
   rememberMarkup($("#history-status-content", root), statusMarkup);
-  $('[data-field="legacy_import_full_repair_enabled"]', root)?.addEventListener("change", (event) => {
-    const hint = $("#history-full-repair-hint", root);
-    if (!hint) return;
-    hint.textContent = historyFullRepairHint(event.target.checked);
-    applyLocale(hint);
-  });
-  $('[data-field="history_maintenance_run_mode"]', root)?.addEventListener("change", (event) => {
-    const timeWindow = $("#history-time-window", root);
-    if (!timeWindow) return;
-    timeWindow.hidden = event.target.value !== "time_window";
-    applyLocale(timeWindow);
-  });
-  $("#history-auto-refresh", root)?.addEventListener("change", (event) => {
+  rememberMarkup($("#history-results-content", root), resultsMarkup);
+  $("#history-auto-refresh", root).addEventListener("change", (event) => {
     state.pageData.historyAutoRefresh = event.target.checked;
     if (!event.target.checked) window.clearTimeout(state.timers.get("history"));
-    // Re-read the live state instead of the snapshot captured at render time.
     else void refreshHistoryStatus();
   });
-  if (historyIsLive(data) && autoRefresh) scheduleRefresh("history", refreshHistoryStatus, 5000);
+  if (state.pageData.historyTaskActive && autoRefresh) scheduleRefresh("history", refreshHistoryStatus, 5000);
 }
 
 function healthStatusLabel(status) {
@@ -4002,6 +6932,7 @@ function diagnosticRunStatusLabel(status) {
   const labels = {
     completed: localeText("已完成", "Completed"),
     failed: localeText("失败", "Failed"),
+    interrupted: localeText("已中断", "Interrupted"),
     running: localeText("运行中", "Running"),
   };
   return labels[String(status || "").toLowerCase()] || localeText("未知", "Unknown");
@@ -4035,12 +6966,42 @@ function healthSuccessRate(value) {
   return Number.isFinite(number) ? `${Math.round(number * 100)}%` : "—";
 }
 
+function diagnosticStatusPill(status, label) {
+  const normalized = String(status || "").toLowerCase();
+  const tone = ["completed", "succeeded"].includes(normalized)
+    ? "success"
+    : normalized === "running"
+      ? "running"
+      : ["failed", "error"].includes(normalized)
+        ? "danger"
+        : "neutral";
+  return `<span class="status-pill is-${tone}">${escapeHtml(label)}</span>`;
+}
+
+function llmHealthProvider(row) {
+  if (!row.auth_mode) return escapeHtml(localeText("历史记录（供应商未知）", "Historical (provider unknown)"));
+  const provider = row.auth_mode === "subscription"
+    ? localeText("ChatGPT 订阅", "ChatGPT subscription")
+    : row.provider_name || row.provider_id || localeText("API 密钥", "API key");
+  const status = {
+    current: localeText("当前连接", "Current connection"),
+    historical: localeText("历史连接", "Historical connection"),
+    unattributed: localeText("连接未知", "Connection unknown"),
+    unverified: localeText("当前配置不可用", "Current settings unavailable"),
+  }[row.connection_status];
+  const detail = [status, String(row.connection_fingerprint || "").slice(0, 12)].filter(Boolean).join(" · ");
+  return `<span translate="no">${escapeHtml(provider)}</span>${detail ? `<small>${escapeHtml(detail)}</small>` : ""}`;
+}
+
 function healthTable(key, kind, rows) {
   if (kind === "llm") return pagedTable(key, [
     { label: "模型", key: "model" },
-    { label: "用途", value: (row) => (row.roles || []).map((role) => ({ cheap: "低成本 LLM", smart: "高性能 LLM" })[String(role).toLowerCase()] || role).join(" / ") || "—" },
+    { label: localeText("供应商", "Provider"), html: llmHealthProvider },
+    { label: "用途", value: (row) => (row.roles || []).map((role) => ({
+      cheap: localeText("低成本 LLM", "Low-Cost LLM"), smart: localeText("高性能 LLM", "High-Performance LLM"),
+    })[String(role).toLowerCase()] || role).join(" / ") || "—" },
     { label: "最近调用", value: (row) => formatTime(row.last_event_at) },
-    { label: "最新状态", value: (row) => healthStatusLabel(row.last_status) },
+    { label: "最新状态", html: (row) => diagnosticStatusPill(row.last_status, healthStatusLabel(row.last_status)) },
     { label: "成功/调用", value: (row) => `${formatNumber(row.succeeded_in_window)}/${formatNumber(row.events_in_window)}` },
     { label: "成功率", value: (row) => healthSuccessRate(row.success_rate) },
     { label: "最近失败信息（已脱敏）", value: healthFailureDetail },
@@ -4048,7 +7009,7 @@ function healthTable(key, kind, rows) {
   return pagedTable(key, [
     { label: "来源", value: (row) => localizedString(row.name || row.source) },
     { label: "最近请求", value: (row) => formatTime(row.last_event_at) },
-    { label: "最新状态", value: (row) => healthStatusLabel(row.last_status) },
+    { label: "最新状态", html: (row) => diagnosticStatusPill(row.last_status, healthStatusLabel(row.last_status)) },
     { label: "最近任务", value: (row) => diagnosticTaskKindLabel(row.last_task_kind) },
     { label: "成功/请求", value: (row) => `${formatNumber(row.succeeded)}/${formatNumber(row.events)}` },
     { label: "成功率", value: (row) => healthSuccessRate(row.success_rate) },
@@ -4057,99 +7018,133 @@ function healthTable(key, kind, rows) {
   ], rows, { empty: "所选范围内没有数据源请求记录。" });
 }
 
-function diagnosticsRangeControl(id, value) {
+function diagnosticsRangeControl(id, value, { showLabel = true } = {}) {
   // 与“用量统计”一致的分段选择条：点击即切换范围，不再使用下拉框。
   const choices = [["3", "近 3 天"], ["7", "近 7 天"], ["14", "近 14 天"], ["30", "近 30 天"], ["all", "全部"]];
   const buttons = choices.map(([optionValue, label]) => `<button type="button" class="segmented-button ${value === optionValue ? "is-active" : ""}" data-diagnostics-range-value="${optionValue}" aria-pressed="${value === optionValue}">${escapeHtml(label)}</button>`).join("");
-  return `<div class="diagnostics-range-control"><span class="range-control-label">查看范围</span><div class="segmented-control" role="group" aria-label="查看范围" data-diagnostics-range="${escapeAttribute(id)}">${buttons}</div></div>`;
+  const label = showLabel ? '<span class="range-control-label">查看范围</span>' : "";
+  return `<div class="diagnostics-range-control">${label}<div class="segmented-control" role="group" aria-label="查看范围" data-diagnostics-range="${escapeAttribute(id)}">${buttons}</div></div>`;
 }
 
 function diagnosticsRanges() {
   return { runs: "7", llm: "7", sources: "7", ...(state.pageData.diagnosticsRanges || {}) };
 }
 
-function diagnosticsPanelMarkup(key, data, ranges) {
+function diagnosticsRunTable(rows, pagination) {
+  const columns = [
+    { label: "任务", value: (row) => diagnosticTaskKindLabel(row.run_kind) },
+    { label: "状态", html: (row) => diagnosticStatusPill(row.status, diagnosticRunStatusLabel(row.status)) },
+    { label: "开始时间", value: (row) => formatTime(row.started_at) },
+    { label: "完成时间", value: (row) => formatTime(row.completed_at) },
+    { label: "论文数", key: "total_papers" },
+    { label: "问题摘要", value: (row) => localizedString(row.error_summary || "—") },
+  ];
+  const empty = "尚无每日研究或过去日报运行记录。";
+  if (!pagination) return pagedTable("operational-runs", columns, rows, { empty });
+  const { total, offset, limit } = pagination;
+  const pager = rows.length ? pagerMarkup({
+    size: limit,
+    position: pageNumberLabel(Math.floor(offset / limit) + 1, Math.ceil(total / limit)),
+    detail: pagerCountLabel(total),
+    previous: { attribute: "data-diagnostics-offset", value: Math.max(0, offset - limit), disabled: offset === 0 },
+    next: { attribute: "data-diagnostics-offset", value: offset + limit, disabled: offset + rows.length >= total },
+  }) : "";
+  return tableMarkup(columns, rows, { empty, pager });
+}
+
+function diagnosticsPanelMarkup(key, data, days) {
   if (key === "runs") {
-    return section("运行诊断", `${diagnosticsRangeControl("diagnostics-range", ranges.runs)}<p class="hint-text">显示所选时间范围内的每日研究与过去日报；旧历史维护任务请在“系统 → 历史维护”查看。</p>${pagedTable("operational-runs", [{ label: "任务", value: (row) => diagnosticTaskKindLabel(row.run_kind) }, { label: "状态", value: (row) => diagnosticRunStatusLabel(row.status) }, { label: "开始时间", value: (row) => formatTime(row.started_at) }, { label: "完成时间", value: (row) => formatTime(row.completed_at) }, { label: "论文数", key: "total_papers" }, { label: "问题摘要", value: (row) => localizedString(row.error_summary || "—") }], data.runs || [], { empty: "尚无每日研究或过去日报运行记录。" })}`, { icon: "🩺" });
+    return section("运行诊断", `${diagnosticsRangeControl("diagnostics-range", days, { showLabel: false })}${diagnosticsRunTable(data.runs || [], data.runs_pagination)}`, { icon: "🩺" });
   }
   if (key === "llm") {
-    return section("LLM 健康", `${diagnosticsRangeControl("llm-range", ranges.llm)}<p class="hint-text">汇总所有真实任务（含历史维护）的 LLM 调用；查看不会发送探针请求，也不会额外消耗 Token。</p>${healthTable("llm-health", "llm", data.llm || [])}`, { icon: "🧠" });
+    return section("LLM 健康", `${diagnosticsRangeControl("llm-range", days)}<p class="hint-text">统计包含历史维护任务。</p>${healthTable("llm-health", "llm", data.llm || [])}`, { icon: "🧠" });
   }
-  return section("数据源健康", `${diagnosticsRangeControl("source-range", ranges.sources)}<p class="hint-text">汇总所有真实任务（含历史维护）的数据源请求；查看不会发送探针请求。</p>${healthTable("source-health", "source", data.sources || [])}`, { icon: "🌐" });
+  return section("数据源健康", `${diagnosticsRangeControl("source-range", days)}<p class="hint-text">统计包含历史维护任务。</p>${healthTable("source-health", "source", data.sources || [])}`, { icon: "🌐" });
 }
 
-function diagnosticsContentMarkup(data, ranges) {
-  return `<div id="diagnostics-runs-panel">${diagnosticsPanelMarkup("runs", data.runs, ranges)}</div>${divider()}<div id="diagnostics-llm-panel">${diagnosticsPanelMarkup("llm", data.llm, ranges)}</div>${divider()}<div id="diagnostics-sources-panel">${diagnosticsPanelMarkup("sources", data.sources, ranges)}</div>`;
+const DIAGNOSTICS_CONTROLS = { runs: "diagnostics-range", llm: "llm-range", sources: "source-range" };
+
+function diagnosticsRunsPage() {
+  return state.pageData.diagnosticsRunsPage || { offset: 0, limit: DEFAULT_PAGE_SIZE };
 }
 
-function bindDiagnosticsRange(root, key, token) {
-  const controlIds = { runs: "diagnostics-range", llm: "llm-range", sources: "source-range" };
-  $$(`[data-diagnostics-range="${controlIds[key]}"] .segmented-button`, root).forEach((button) => button.addEventListener("click", () => {
-    state.pageData.diagnosticsRanges = { ...diagnosticsRanges(), [key]: button.dataset.diagnosticsRangeValue };
-    runLocalRefresh(refreshDiagnosticsPanel($("#page-root"), key, token));
-  }));
+function fetchDiagnosticsSections(days, sections, runPage = diagnosticsRunsPage()) {
+  const params = new URLSearchParams({ days });
+  sections.forEach((key) => params.append("section", key));
+  if (sections.includes("runs")) {
+    params.set("run_limit", runPage.limit);
+    params.set("run_offset", runPage.offset);
+  }
+  return api(`/api/diagnostics?${params}`);
 }
 
-function bindDiagnosticsRanges(root, token) {
-  ["runs", "llm", "sources"].forEach((key) => bindDiagnosticsRange(root, key, token));
+function bindDiagnosticsPanel(root, key, token, pagination) {
+  const refresh = (options) => refreshDiagnosticsPanel($("#page-root"), key, token, options);
+  $$(`[data-diagnostics-range="${DIAGNOSTICS_CONTROLS[key]}"] .segmented-button`, root).forEach((button) => {
+    button.addEventListener("click", () => {
+      void refresh({
+        days: button.dataset.diagnosticsRangeValue,
+        runPage: { ...diagnosticsRunsPage(), offset: 0 },
+      });
+    });
+  });
+  if (!pagination) return;
+  bindPageSize(root, (limit) => refresh({ runPage: { offset: 0, limit } }));
+  $$("[data-diagnostics-offset]", root).forEach((button) => {
+    button.addEventListener("click", () => {
+      void refresh({ runPage: { offset: Number(button.dataset.diagnosticsOffset), limit: pagination.limit } });
+    });
+  });
 }
 
-async function refreshDiagnosticsPanel(root, key, token = state.renderToken) {
+async function refreshDiagnosticsPanel(root, key, token, {
+  sharedRequest = null, days = diagnosticsRanges()[key], runPage = diagnosticsRunsPage(),
+} = {}) {
   const panel = $(`#diagnostics-${key}-panel`, root);
   if (!panel) return;
-  const requestVersion = beginLocalRequest(`diagnostics-${key}-panel`);
-  const ranges = diagnosticsRanges();
-  beginFragmentRefresh(panel, "正在读取运行诊断…");
+  const requestKey = `diagnostics-${key}-panel`;
+  const requestVersion = beginLocalRequest(requestKey);
+  const isCurrent = () => token === state.renderToken && state.page === "diagnostics"
+    && isCurrentLocalRequest(requestKey, requestVersion);
+  const hasContent = beginFragmentRefresh(panel, "正在读取运行诊断…");
   try {
-    const data = await api(`/api/diagnostics?days=${encodeURIComponent(ranges[key])}`);
-    if (token !== state.renderToken || state.page !== "diagnostics" || !isCurrentLocalRequest(`diagnostics-${key}-panel`, requestVersion)) return;
-    panel.innerHTML = diagnosticsPanelMarkup(key, data, ranges);
+    const data = await (sharedRequest || fetchDiagnosticsSections(days, [key], runPage));
+    if (!isCurrent()) return;
+    state.pageData.diagnosticsRanges = { ...diagnosticsRanges(), [key]: days };
+    if (key === "runs" && data.runs_pagination) state.pageData.diagnosticsRunsPage = data.runs_pagination;
+    panel.innerHTML = diagnosticsPanelMarkup(key, data, days);
     bindCommon(panel);
-    bindDiagnosticsRange(panel, key, token);
+    bindDiagnosticsPanel(panel, key, token, data.runs_pagination);
+    applyLocale(panel);
+  } catch (error) {
+    if (!isCurrent() || isAbortError(error)) return;
+    if (hasContent) {
+      toast(localizedError(error), "error");
+      return;
+    }
+    panel.innerHTML = `<section class="section-card"><p class="error-message">${escapeHtml(localizedError(error))}</p><button type="button" class="secondary-button">重试</button></section>`;
+    $("button", panel).addEventListener("click", () => {
+      panel.innerHTML = loadingSkeleton("正在读取运行诊断…");
+      void refreshDiagnosticsPanel(root, key, token, { days, runPage });
+    });
     applyLocale(panel);
   } finally {
-    if (token === state.renderToken && state.page === "diagnostics" && isCurrentLocalRequest(`diagnostics-${key}-panel`, requestVersion)) {
-      finishFragmentRefresh(panel);
-    }
-  }
-}
-
-async function refreshDiagnosticsContent(root = $("#page-root"), token = state.renderToken) {
-  const host = $("#diagnostics-content", root);
-  if (!host) return;
-  const requestVersion = beginLocalRequest("diagnostics-content");
-  const ranges = diagnosticsRanges();
-  beginFragmentRefresh(host, "正在读取运行诊断…");
-  // All three panels are backed by the same aggregate.  When their ranges
-  // match (the common default), share one request instead of making three
-  // identical SQLite reads and serialising them behind the server worker.
-  const requests = new Map();
-  const loadRange = (days) => {
-    if (!requests.has(days)) requests.set(days, api(`/api/diagnostics?days=${days}`));
-    return requests.get(days);
-  };
-  try {
-    const [runData, llmData, sourceData] = await Promise.all([
-      loadRange(ranges.runs),
-      loadRange(ranges.llm),
-      loadRange(ranges.sources),
-    ]);
-    if (token !== state.renderToken || state.page !== "diagnostics" || !isCurrentLocalRequest("diagnostics-content", requestVersion)) return;
-    host.innerHTML = diagnosticsContentMarkup({ runs: runData, llm: llmData, sources: sourceData }, ranges);
-    bindCommon(host);
-    bindDiagnosticsRanges(host, token);
-    applyLocale(host);
-  } finally {
-    if (token === state.renderToken && state.page === "diagnostics" && isCurrentLocalRequest("diagnostics-content", requestVersion)) {
-      finishFragmentRefresh(host);
-    }
+    if (isCurrent()) finishFragmentRefresh(panel);
   }
 }
 
 async function renderDiagnostics(token) {
   const root = $("#page-root");
-  root.innerHTML = `${pageHeader()}<div id="diagnostics-content"><div class="loading">正在读取运行诊断…</div></div>`;
-  await refreshDiagnosticsContent(root, token);
+  const panels = Object.keys(DIAGNOSTICS_CONTROLS).map((key) => `<div id="diagnostics-${key}-panel">${loadingSkeleton("正在读取运行诊断…")}</div>`);
+  root.innerHTML = `${pageHeader()}<div id="diagnostics-content">${panels.join(divider())}</div>`;
+  const ranges = diagnosticsRanges();
+  // The run table can render while health aggregates are still loading.
+  // Health panels with equal ranges share one request.
+  const groups = [["runs"], ...(ranges.llm === ranges.sources ? [["llm", "sources"]] : [["llm"], ["sources"]])];
+  await Promise.all(groups.flatMap((keys) => {
+    const request = fetchDiagnosticsSections(ranges[keys[0]], keys);
+    return keys.map((key) => refreshDiagnosticsPanel(root, key, token, { sharedRequest: request }));
+  }));
 }
 
 function localDateKey(value) {
@@ -4158,6 +7153,23 @@ function localDateKey(value) {
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+
+const ANALYTICS_TOKEN_UNIT_KEY = "adr-modern-token-unit";
+const ANALYTICS_TOKEN_SCALES = { k: 1_000, m: 1_000_000 };
+let analyticsTokenUnit = readStoredValue(ANALYTICS_TOKEN_UNIT_KEY);
+if (!Object.hasOwn(ANALYTICS_TOKEN_SCALES, analyticsTokenUnit)) analyticsTokenUnit = "full";
+
+function formatUsageTokens(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "—";
+  if (analyticsTokenUnit === "full") return formatNumber(number);
+  const scaled = number / ANALYTICS_TOKEN_SCALES[analyticsTokenUnit];
+  const magnitude = Math.abs(scaled);
+  const text = magnitude > 0 && magnitude < .01
+    ? scaled.toFixed(Math.min(9, 1 - Math.floor(Math.log10(magnitude)))).replace(/0+$/, "")
+    : formatNumber(Number(scaled.toFixed(2)));
+  return `${text}${analyticsTokenUnit}`;
 }
 
 function tokenHeatmap(rows) {
@@ -4205,14 +7217,14 @@ function tokenHeatmap(rows) {
       const record = values.get(key) || { total: 0, runs: 0 };
       const title = record.total
         ? (state.language === "en"
-          ? `${key} · ${formatNumber(record.total)} tokens · ${formatNumber(record.runs)} run${record.runs === 1 ? "" : "s"}`
-          : `${key} · ${formatNumber(record.total)} Token · ${formatNumber(record.runs)} 次运行`)
+          ? `${key} · ${formatUsageTokens(record.total)} tokens · ${formatNumber(record.runs)} run${record.runs === 1 ? "" : "s"}`
+          : `${key} · ${formatUsageTokens(record.total)} Token · ${formatNumber(record.runs)} 次运行`)
         : `${key} · ${localeText("暂无用量记录", "No usage recorded")}`;
-      cells.push(`<td><i class="heat-cell level-${levelFor(record.total)}" title="${escapeAttribute(title)}"></i></td>`);
+      cells.push(`<td><i class="heat-cell level-${levelFor(record.total)}" data-chart-tip="${escapeAttribute(title)}" title="${escapeAttribute(title)}"></i></td>`);
     }
     return `<tr><th class="heat-weekday">${label}</th>${cells.join("")}</tr>`;
   }).join("");
-  return `<div class="heatmap-wrap"><div class="heatmap-calendar" aria-label="${localeText("近一年 Token 使用热力图", "Token usage heatmap for the past year")}"><table><thead><tr><th></th>${monthCells.join("")}</tr></thead><tbody>${calendarRows}</tbody></table></div><div class="heatmap-legend"><span>${localeText("少", "Low")}</span><i class="heat-cell level-0"></i><i class="heat-cell level-1"></i><i class="heat-cell level-2"></i><i class="heat-cell level-3"></i><i class="heat-cell level-4"></i><span>${localeText("多", "High")}</span></div></div>`;
+  return `<div class="heatmap-wrap"><div class="chart-tooltip" hidden aria-hidden="true"></div><div class="heatmap-calendar" aria-label="${localeText("近一年 Token 使用热力图", "Token usage heatmap for the past year")}"><table><thead><tr><th></th>${monthCells.join("")}</tr></thead><tbody>${calendarRows}</tbody></table></div><div class="heatmap-legend"><span>${localeText("少", "Low")}</span><i class="heat-cell level-0"></i><i class="heat-cell level-1"></i><i class="heat-cell level-2"></i><i class="heat-cell level-3"></i><i class="heat-cell level-4"></i><span>${localeText("多", "High")}</span></div></div>`;
 }
 
 function analyticsBucketKey(date, bucket) {
@@ -4223,7 +7235,7 @@ function analyticsBucketKey(date, bucket) {
 
 function analyticsSeriesRows(rows, window) {
   const supplied = (rows || []).filter((row) => row && (row.bucket || row.date));
-  if (!supplied.length) return [];
+  if (!supplied.length || window?.bucket === "month") return supplied;
   const bucket = window?.bucket === "hour" ? "hour" : "day";
   const byBucket = new Map(supplied.map((row) => [String(row.bucket || row.date), row]));
   const start = new Date(String(window?.start || ""));
@@ -4278,9 +7290,10 @@ function analyticsMonthlyRows(values) {
 function tokenTrendChart(rows, window) {
   const values = analyticsSeriesRows(rows, window);
   if (!values.length) return '<p class="empty-state">所选范围内没有 Token 使用记录。</p>';
-  const bucketType = window?.bucket === "hour" ? "hour" : "day";
-  const monthly = bucketType === "day" && values.length > 120;
-  const series = monthly ? analyticsMonthlyRows(values) : values;
+  const bucketType = window?.bucket || "day";
+  const groupByMonth = bucketType === "day" && values.length > 120;
+  const series = groupByMonth ? analyticsMonthlyRows(values) : values;
+  const monthly = bucketType === "month" || groupByMonth;
   const labelFor = (bucket) => monthly ? String(bucket || "") : analyticsBucketLabel(bucket, bucketType);
   const seriesKeys = ["prompt", "cached_prompt", "completion"];
   const componentLabel = (key) => key === "prompt"
@@ -4288,8 +7301,7 @@ function tokenTrendChart(rows, window) {
     : key === "cached_prompt"
       ? localeText("缓存输入", "Cached input")
       : localeText("输出", "Output");
-  const width = 840; const height = 306; const left = 64; const right = 18; const top = 30; const bottom = 43;
-  const plotWidth = width - left - right; const plotHeight = height - top - bottom;
+  const width = 840; const height = 220;
   const stackTotal = (row) => Number(row.prompt || 0) + Number(row.cached_prompt || 0) + Number(row.completion || 0);
   const rawMax = Math.max(0, ...series.map(stackTotal));
   const niceCeiling = (value) => {
@@ -4301,10 +7313,10 @@ function tokenTrendChart(rows, window) {
     return step * scale;
   };
   const maximum = niceCeiling(rawMax * 1.05);
-  const band = plotWidth / series.length;
+  const band = width / series.length;
   const barWidth = Math.min(band * .62, 46);
-  const x = (index) => left + band * (index + .5);
-  const y = (value) => top + plotHeight * (1 - value / maximum);
+  const x = (index) => band * (index + .5);
+  const y = (value) => height * (1 - value / maximum);
   const unit = state.language === "en" ? "tokens" : "Token";
   const bars = series.map((row, index) => {
     const total = stackTotal(row);
@@ -4315,64 +7327,109 @@ function tokenTrendChart(rows, window) {
       const segmentTop = y(accumulated + value);
       const segmentHeight = y(accumulated) - segmentTop;
       accumulated += value;
-      const title = `${labelFor(row.bucket)} · ${componentLabel(key)} ${formatNumber(value)} ${unit} · ${localeText("合计", "Total")} ${formatNumber(total)}`;
+      const title = `${labelFor(row.bucket)} · ${componentLabel(key)} ${formatUsageTokens(value)} ${unit} · ${localeText("合计", "Total")} ${formatUsageTokens(total)}`;
       return `<rect class="trend-bar ${key}" x="${(x(index) - barWidth / 2).toFixed(1)}" y="${segmentTop.toFixed(1)}" width="${barWidth.toFixed(1)}" height="${Math.max(segmentHeight, 0).toFixed(1)}"><title>${escapeHtml(title)}</title></rect>`;
     }).join("");
-    return segments || `<rect class="trend-bar prompt" x="${(x(index) - barWidth / 2).toFixed(1)}" y="${(y(0) - 1).toFixed(1)}" width="${barWidth.toFixed(1)}" height="1" opacity="0"><title>${escapeHtml(`${labelFor(row.bucket)} · ${localeText("暂无用量记录", "No usage recorded")}`)}</title></rect>`;
+    const columnTip = total > 0
+      ? `${labelFor(row.bucket)} · ${localeText("合计", "Total")} ${formatUsageTokens(total)} ${unit}\n${componentLabel("prompt")} ${formatUsageTokens(row.prompt)} · ${componentLabel("cached_prompt")} ${formatUsageTokens(row.cached_prompt)} · ${componentLabel("completion")} ${formatUsageTokens(row.completion)}`
+      : `${labelFor(row.bucket)} · ${localeText("暂无用量记录", "No usage recorded")}`;
+    const hitX = (index * band).toFixed(1);
+    const hitRect = `<rect class="trend-hit" x="${hitX}" y="0" width="${band.toFixed(1)}" height="${height}" data-chart-tip="${escapeAttribute(columnTip)}"></rect>`;
+    if (segments) {
+      // Clip only the outside top corners; stacked segments keep their exact
+      // heights and square joins, including a very short top segment.
+      const left = x(index) - barWidth / 2;
+      const right = left + barWidth;
+      const top = y(total);
+      const radius = Math.min(3, barWidth / 2, (height - top) / 2);
+      const outline = `M${left},${height}V${top + radius}Q${left},${top} ${left + radius},${top}H${right - radius}Q${right},${top} ${right},${top + radius}V${height}Z`;
+      return `<g class="trend-bar-group" data-chart-tip="${escapeAttribute(columnTip)}"><defs><clipPath id="trend-column-${index}"><path d="${outline}" /></clipPath></defs>${hitRect}<g clip-path="url(#trend-column-${index})">${segments}</g></g>`;
+    }
+    return `<g class="trend-bar-group" data-chart-tip="${escapeAttribute(columnTip)}">${hitRect}<rect class="trend-bar prompt" x="${(x(index) - barWidth / 2).toFixed(1)}" y="${(y(0) - 1).toFixed(1)}" width="${barWidth.toFixed(1)}" height="1" opacity="0"><title>${escapeHtml(`${labelFor(row.bucket)} · ${localeText("暂无用量记录", "No usage recorded")}`)}</title></rect></g>`;
   }).join("");
-  const grid = Array.from({ length: 5 }, (_, index) => {
-    const value = maximum * index / 4;
-    return `<line x1="${left}" x2="${width - right}" y1="${y(value).toFixed(1)}" y2="${y(value).toFixed(1)}"/><text x="${left - 8}" y="${(y(value) + 4).toFixed(1)}" text-anchor="end">${escapeHtml(formatCompactNumber(value))}</text>`;
-  }).join("");
-  const labelCount = Math.min(6, series.length);
+  const ticks = Array.from({ length: 5 }, (_, index) => maximum * index / 4);
+  const grid = ticks.map((value) => `<line x1="0" x2="${width}" y1="${y(value).toFixed(1)}" y2="${y(value).toFixed(1)}"/>`).join("");
+  const tickLabels = ticks.slice().reverse().map((value) => `<span>${escapeHtml(formatUsageTokens(value))}</span>`).join("");
+  const labelCount = series.length <= 7 ? series.length : Math.min(6, series.length);
   const labels = Array.from({ length: labelCount }, (_, index) => labelCount === 1 ? 0 : Math.round(index * (series.length - 1) / (labelCount - 1)));
-  const labelText = labels.map((index) => `<text x="${x(index).toFixed(1)}" y="${height - 16}" text-anchor="middle">${escapeHtml(labelFor(series[index].bucket))}</text>`).join("");
-  const legend = seriesKeys.map((key) => [key, componentLabel(key)]);
-  const legendTextWidth = (label) => Array.from(label).reduce((total, character) => (
-    total + (/[^\x00-\xFF]/.test(character) ? 11 : 6.2)
-  ), 0);
-  let legendX = left;
-  const legendMarkup = legend.map(([key, label]) => {
-    const markup = `<rect x="${legendX}" y="6" width="11" height="11" rx="2.5" class="${key}"/><text x="${legendX + 17}" y="15">${escapeHtml(label)}</text>`;
-    legendX += 29 + legendTextWidth(label);
-    return markup;
-  }).join("");
-  return `<div class="trend-chart"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeAttribute(localeText("Token 使用量柱状图", "Token usage bar chart"))}"><g class="trend-grid">${grid}</g><g class="trend-bars">${bars}</g><g class="trend-labels">${labelText}</g><g class="trend-legend">${legendMarkup}</g></svg></div>`;
-}
-
-function formatCompactNumber(value) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return "—";
-  if (number >= 1_000_000) return `${(number / 1_000_000).toFixed(1)}M`;
-  if (number >= 1_000) return `${(number / 1_000).toFixed(1)}k`;
-  return String(Math.round(number));
+  const labelText = labels.map((index) => `<span style="--label-position:${(x(index) / width * 100).toFixed(2)}%">${escapeHtml(labelFor(series[index].bucket))}</span>`).join("");
+  const legendMarkup = seriesKeys.map((key) => `<span><i class="${key}" aria-hidden="true"></i>${escapeHtml(componentLabel(key))}</span>`).join("");
+  // Only the plotted shapes scale. HTML labels retain their font size and
+  // the legend wraps naturally in both languages on a narrow screen.
+  const labelEdge = monthly ? 26 : bucketType === "hour" ? 30 : 19;
+  return `<div class="trend-chart"><div class="trend-legend">${legendMarkup}</div><div class="trend-plot" style="--label-edge:${labelEdge}px"><div class="chart-tooltip" hidden aria-hidden="true"></div><div class="trend-y-labels">${tickLabels}</div><svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="${escapeAttribute(localeText("Token 使用量柱状图", "Token usage bar chart"))}"><g class="trend-grid">${grid}</g><g class="trend-bars">${bars}</g></svg><div class="trend-labels">${labelText}</div></div></div>`;
 }
 
 function analyticsRangeControl(values) {
   const choices = [
     ["24h", "24 小时内"], ["today", "当天"], ["3d", "3 天"],
-    ["7d", "7 天"], ["14d", "14 天"], ["30d", "30 天"], ["1y", "近一年"], ["custom", "自定义时间段"],
+    ["7d", "7 天"], ["14d", "14 天"], ["30d", "30 天"], ["1y", "近一年"],
+    ["all", "全部"], ["custom", "自定义时间段"],
   ];
-  return `<div class="analytics-range-control"><div class="segmented-control" role="group" aria-label="时间段">${choices.map(([value, label]) => `<button type="button" class="segmented-button ${values.range === value ? "is-active" : ""}" data-analytics-range="${value}" aria-pressed="${values.range === value}">${escapeHtml(label)}</button>`).join("")}</div>${values.range === "custom" ? `<div class="form-grid two analytics-custom-range"><label class="form-field"><span>开始日期</span><input id="analytics-from" type="date" value="${escapeAttribute(values.date_from)}" /></label><label class="form-field"><span>结束日期</span><input id="analytics-to" type="date" value="${escapeAttribute(values.date_to)}" /></label></div><div class="action-row analytics-custom-action"><button id="analytics-custom-apply" type="button" class="secondary-button">应用时间段</button></div>` : ""}</div>`;
+  const ranges = choices.map(([value, label]) => `<button type="button" class="segmented-button ${values.range === value ? "is-active" : ""}" data-analytics-range="${value}" aria-pressed="${values.range === value}">${label}</button>`).join("");
+  const units = [["full", localeText("完整", "Full")], ["k", "k"], ["m", "m"]].map(([value, label]) =>
+    `<button type="button" class="segmented-button ${analyticsTokenUnit === value ? "is-active" : ""}" data-analytics-unit="${value}" aria-pressed="${analyticsTokenUnit === value}">${label}</button>`).join("");
+  return `<div class="analytics-range-control"><div class="analytics-control-bar"><div class="segmented-control analytics-ranges" role="group" aria-label="时间段">${ranges}</div><div class="segmented-control analytics-token-units" role="group" aria-label="${localeText("Token 显示单位", "Token display unit")}">${units}</div></div>${values.range === "custom" ? `<div class="form-grid two analytics-custom-range"><label class="form-field"><span>开始日期</span><input id="analytics-from" type="date" value="${escapeAttribute(values.date_from)}" /></label><label class="form-field"><span>结束日期</span><input id="analytics-to" type="date" value="${escapeAttribute(values.date_to)}" /></label></div><div class="action-row analytics-custom-action"><button id="analytics-custom-apply" type="button" class="secondary-button">应用时间段</button></div>` : ""}</div>`;
 }
 
 function usageSummaryTable(summary) {
-  const metrics = [
-    [localeText("普通输入 Token", "Non-cached input tokens"), formatNumber(summary.prompt)],
-    [localeText("缓存输入 Token", "Cached input tokens"), formatNumber(summary.cached_prompt)],
-    [localeText("输出 Token", "Output tokens"), formatNumber(summary.completion)],
-    [localeText("合计 Token", "Total tokens"), formatNumber(summary.total)],
-    [localeText("涉及运行", "Runs"), formatNumber(summary.runs)],
+  const prompt = Number(summary.prompt || 0);
+  const cached = Number(summary.cached_prompt || 0);
+  const totalInput = prompt + cached;
+  const cacheRate = totalInput > 0 ? formatPercent(cached / totalInput) : "";
+  const cards = [
+    { label: localeText("普通输入 Token", "Non-cached input tokens"), value: formatUsageTokens(summary.prompt), tone: "prompt" },
+    { label: localeText("缓存输入 Token", "Cached input tokens"), value: formatUsageTokens(summary.cached_prompt), tone: "cached", badge: cacheRate },
+    { label: localeText("输出 Token", "Output tokens"), value: formatUsageTokens(summary.completion), tone: "completion" },
+    { label: localeText("合计 Token", "Total tokens"), value: formatUsageTokens(summary.total), tone: "total" },
+    { label: localeText("涉及运行", "Runs"), value: formatNumber(summary.runs), tone: "runs" },
   ];
-  return `<div class="table-wrap usage-summary-table"><table><thead><tr>${metrics.map(([label]) => `<th scope="col">${escapeHtml(label)}</th>`).join("")}</tr></thead><tbody><tr>${metrics.map(([, value]) => `<td>${escapeHtml(value)}</td>`).join("")}</tr></tbody></table></div>`;
+  return `<div class="usage-summary-grid">${cards.map((item) => `<article class="usage-kpi-card is-${item.tone}"><p>${escapeHtml(item.label)}</p><div class="usage-kpi-value"><strong>${escapeHtml(item.value)}</strong>${item.badge ? `<span class="usage-kpi-ratio">${escapeHtml(item.badge)}</span>` : ""}</div></article>`).join("")}</div>`;
 }
 
-function analyticsFragments(data, values) {
+function bindAnalyticsTooltips(host) {
+  $$(".trend-plot, .heatmap-wrap", host).forEach((container) => {
+    if (container.dataset.tipBound === "1") return;
+    container.dataset.tipBound = "1";
+    const tooltip = $(".chart-tooltip", container);
+    if (!tooltip) return;
+    const hide = () => { tooltip.hidden = true; };
+    const show = (target) => {
+      const text = target?.dataset?.chartTip;
+      if (!text) return hide();
+      const lines = text.split("\n");
+      tooltip.replaceChildren();
+      lines.forEach((line, index) => {
+        const row = document.createElement(index === 0 ? "strong" : "span");
+        row.textContent = line;
+        tooltip.appendChild(row);
+      });
+      tooltip.hidden = false;
+      const box = container.getBoundingClientRect();
+      const rect = target.getBoundingClientRect();
+      const tipBox = tooltip.getBoundingClientRect();
+      const center = rect.left - box.left + rect.width / 2;
+      const clampedX = Math.max(tipBox.width / 2 + 4, Math.min(box.width - tipBox.width / 2 - 4, center));
+      const top = container.classList.contains("heatmap-wrap")
+        ? Math.max(4, rect.top - box.top - tipBox.height - 8)
+        : 6;
+      tooltip.style.left = `${clampedX}px`;
+      tooltip.style.top = `${top}px`;
+    };
+    container.addEventListener("pointerover", (event) => {
+      const target = event.target?.closest?.("[data-chart-tip]");
+      if (target && container.contains(target)) show(target);
+    });
+    container.addEventListener("pointerleave", hide);
+  });
+}
+
+function analyticsFragments(data) {
   const summary = data.summary || { prompt: 0, cached_prompt: 0, completion: 0, total: 0, runs: 0 };
   const hasUsage = Boolean(data.available && ((data.series || []).length || Number(summary.runs) > 0));
   const usage = hasUsage
     ? usageSummaryTable(summary)
-    : '<p class="empty-state">所选时间段内暂无用量数据。完成任一涉及 LLM 的任务后，这里会出现统计。</p>';
+    : '<p class="empty-state">所选时间段内暂无用量数据。</p>';
   const trend = hasUsage
     ? tokenTrendChart(data.series || [], data.window || {})
     : '<p class="empty-state">所选时间段内没有可绘制的 Token 使用趋势。</p>';
@@ -4381,21 +7438,29 @@ function analyticsFragments(data, values) {
     : '<p class="report-empty-state">暂无历史 Token 使用记录。</p>';
   const modelTable = pagedTable("analytics-models", [
     { label: localeText("模型", "Model"), key: "model" },
-    { label: localeText("普通输入 Token", "Non-cached input tokens"), value: (row) => formatNumber(row.prompt) },
-    { label: localeText("缓存输入 Token", "Cached input tokens"), value: (row) => formatNumber(row.cached_prompt) },
-    { label: localeText("输出 Token", "Output tokens"), value: (row) => formatNumber(row.completion) },
-    { label: localeText("总 Token", "Total tokens"), value: (row) => formatNumber(row.total) },
+    { label: localeText("普通输入 Token", "Non-cached input tokens"), value: (row) => formatUsageTokens(row.prompt) },
+    { label: localeText("缓存输入 Token", "Cached input tokens"), value: (row) => formatUsageTokens(row.cached_prompt) },
+    { label: localeText("输出 Token", "Output tokens"), value: (row) => formatUsageTokens(row.completion) },
+    { label: localeText("总 Token", "Total tokens"), value: (row) => formatUsageTokens(row.total) },
   ], data.models || [], { empty: localeText("所选时间段内暂无模型使用记录。", "No model usage records in the selected range.") });
   return {
     heatmap,
-    summary: `${analyticsRangeControl(values)}${usage}`,
+    summary: usage,
     trend,
     models: modelTable,
   };
 }
 
-function analyticsMarkup(fragments) {
-  return `<section class="section-card analytics-statistics-card"><div id="analytics-heatmap">${fragments.heatmap}</div><div id="analytics-summary" class="analytics-statistics-block">${fragments.summary}</div><div id="analytics-trend" class="analytics-statistics-block trend-chart-block">${fragments.trend}</div><div id="analytics-models" class="analytics-statistics-block">${fragments.models}</div><div class="analytics-history-import"><button id="analytics-import-history" type="button" class="secondary-button">${localeText("导入历史报告 Token 用量", "Import Historical Report Token Usage")}</button></div></section>`;
+function analyticsMarkup(fragments, controls) {
+  const importAction = can("configure") ? `<div class="analytics-history-import"><button id="analytics-import-history" type="button" class="secondary-button">${localeText("导入历史报告 Token 用量", "Import Historical Report Token Usage")}</button></div>` : "";
+  return `<section class="section-card analytics-statistics-card"><div id="analytics-heatmap">${fragments.heatmap}</div><div class="analytics-statistics-block"><div id="analytics-controls">${controls}</div><div id="analytics-summary">${fragments.summary}</div></div><div id="analytics-trend" class="analytics-statistics-block trend-chart-block">${fragments.trend}</div><div id="analytics-models" class="analytics-statistics-block">${fragments.models}</div>${importAction}</section>`;
+}
+
+function updateAnalyticsFragments(host, fragments) {
+  const changed = Object.keys(fragments).filter((key) => replaceMarkupIfChanged($(`#analytics-${key}`, host), fragments[key]));
+  if (changed.includes("models")) bindPagers($("#analytics-models", host));
+  if (changed.includes("heatmap") || changed.includes("trend")) bindAnalyticsTooltips(host);
+  changed.forEach((key) => applyLocale($(`#analytics-${key}`, host)));
 }
 
 function historicalTokenImportMessage(result) {
@@ -4486,25 +7551,44 @@ async function refreshAnalyticsContent(root = $("#page-root"), token = state.ren
     host.setAttribute("aria-busy", "true");
     $$('[data-analytics-range], #analytics-custom-apply, #analytics-import-history', host).forEach((button) => { button.disabled = true; });
   } else {
-    host.innerHTML = '<div class="loading">正在读取 Token 使用记录…</div>';
+    host.innerHTML = loadingSkeleton("正在读取 Token 使用记录…", "chart");
     applyLocale(host);
   }
   try {
     const data = await api(`/api/analytics?${params.toString()}`);
     if (token !== state.renderToken || state.page !== "analytics" || !isCurrentLocalRequest("analytics-content", requestVersion)) return;
-    const fragments = analyticsFragments(data, values);
+    const fragments = analyticsFragments(data);
+    const controls = analyticsRangeControl(values);
     if (!hasRenderedContent) {
-      host.innerHTML = analyticsMarkup(fragments);
+      host.innerHTML = analyticsMarkup(fragments, controls);
       bindCommon(host);
       bindAnalyticsControls(host, root, token, values);
-      ["heatmap", "summary", "trend", "models"].forEach((key) => rememberMarkup($(`#analytics-${key}`, host), fragments[key]));
+      bindAnalyticsTooltips(host);
+      Object.keys(fragments).forEach((key) => rememberMarkup($(`#analytics-${key}`, host), fragments[key]));
+      rememberMarkup($("#analytics-controls", host), controls);
       applyLocale(host);
-      return;
+    } else {
+      const region = $("#analytics-controls", host);
+      if (replaceMarkupIfChanged(region, controls)) {
+        bindAnalyticsControls(region, root, token, values);
+        applyLocale(region);
+      }
+      updateAnalyticsFragments(host, fragments);
     }
-    const changed = ["heatmap", "summary", "trend", "models"].filter((key) => replaceMarkupIfChanged($(`#analytics-${key}`, host), fragments[key]));
-    if (changed.includes("summary")) bindAnalyticsControls($("#analytics-summary", host), root, token, values);
-    if (changed.includes("models")) bindPagers($("#analytics-models", host));
-    changed.forEach((key) => applyLocale($(`#analytics-${key}`, host)));
+    const region = $("#analytics-controls", host);
+    region.onclick = (event) => {
+      const button = event.target.closest("[data-analytics-unit]");
+      if (!button || button.dataset.analyticsUnit === analyticsTokenUnit) return;
+      analyticsTokenUnit = button.dataset.analyticsUnit;
+      writeStoredValue(ANALYTICS_TOKEN_UNIT_KEY, analyticsTokenUnit);
+      $$("[data-analytics-unit]", region).forEach((option) => {
+        const on = option === button;
+        option.classList.toggle("is-active", on);
+        option.setAttribute("aria-pressed", String(on));
+      });
+      rememberMarkup(region, analyticsRangeControl(values));
+      updateAnalyticsFragments(host, analyticsFragments(data));
+    };
   } finally {
     if (token === state.renderToken && state.page === "analytics" && isCurrentLocalRequest("analytics-content", requestVersion)) {
       host.classList.remove("is-refreshing");
@@ -4516,169 +7600,621 @@ async function refreshAnalyticsContent(root = $("#page-root"), token = state.ren
 
 async function renderAnalytics(token) {
   const root = $("#page-root");
-  root.innerHTML = `${pageHeader()}<div id="analytics-content"><div class="loading">正在读取 Token 使用记录…</div></div>`;
+  root.innerHTML = `${pageHeader()}<div id="analytics-content">${loadingSkeleton("正在读取 Token 使用记录…", "chart")}</div>`;
   await refreshAnalyticsContent(root, token);
 }
 
 function logLabel(item) {
-  return `${item.name}  [${formatTime(item.modified_at).slice(5, 16)}  ${Math.round(Number(item.size_bytes) / 1024)} KB]`;
+  return `${item.name}  [${formatTime(item.modified_at)}  ${Math.round(Number(item.size_bytes) / 1024)} KB]`;
 }
 
-function logWorkspaceMarkup(items, selected) {
-  const group = (category) => items.filter((item) => (item.category || "other") === category);
-  const selector = (id, title, rows) => `<div class="log-select-field"><span>${escapeHtml(title)}</span>${scrollSelect({ id, rows, selected, label: logLabel, optionAttribute: "data-log-select-option", valueAttribute: "data-log-id" })}</div>`;
-  return `<section class="section-card log-selector-card"><div class="log-selector-grid">${selector("log-system-select", "📌 系统日志", group("system"))}${selector("log-run-select", "📀 运行日志", group("run"))}${selector("log-other-select", "📄 其他日志", group("other"))}</div></section><div id="log-content-region">${selected && !state.pageData.logClosed ? '<div class="loading">正在读取日志内容…</div>' : '<p class="report-empty-state">选择一个日志文件后可在这里查看内容。</p>'}</div>`;
+const LOG_TERMINAL_ICONS = Object.freeze({
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>',
+  copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>',
+  refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 15.74-5.96L21 8m0-5v5h-5M21 12a9 9 0 0 1-15.74 5.96L3 16m0 5v-5h5"></path></svg>',
+  bottom: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 21h14"></path></svg>',
+  close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"></path></svg>',
+});
+
+const LOG_DIRECTORY_PAGE_SIZE = 40;
+
+function logWorkspaceMarkup() {
+  const titles = {
+    system: localeText("系统日志", "System Logs"),
+    run: localeText("运行日志", "Run Logs"),
+    other: localeText("其他日志", "Other Logs"),
+  };
+  const filterLabel = localeText("按文件名前缀筛选", "Filter by filename prefix");
+  const prev = localeText("上一页", "Previous page");
+  const next = localeText("下一页", "Next page");
+  const categories = Object.entries(titles).map(([category, title]) => {
+    const filterId = `log-${category}-kinds`;
+    const heading = category === "system"
+      ? `<span class="log-selector-heading">${escapeHtml(title)}</span>`
+      : `<button type="button" class="log-selector-heading log-category-toggle" data-log-category-toggle aria-controls="${filterId}" aria-expanded="false">${escapeHtml(title)}<i class="dropdown-chevron" aria-hidden="true"></i></button>
+        <div id="${filterId}" class="segmented-control log-directory-filters" data-log-kind-filters role="group" aria-label="${escapeAttribute(filterLabel)}" hidden></div>`;
+    return `<div class="log-select-field" data-log-category="${category}">
+      ${heading}
+      <div data-log-options></div>
+      <div class="log-directory-page" data-log-page-footer hidden>
+        <span class="log-directory-status" role="status" data-log-page-status hidden></span>
+        <button type="button" class="secondary-button compact-button" data-log-page-retry hidden>${localeText("重试", "Retry")}</button>
+        <div class="pager-arrows" data-log-page-arrows hidden>
+          <button type="button" class="pager-arrow" data-log-page-prev aria-label="${escapeAttribute(prev)}" title="${escapeAttribute(prev)}">${NAVIGATION_ARROWS.previous}</button>
+          <button type="button" class="pager-arrow" data-log-page-next aria-label="${escapeAttribute(next)}" title="${escapeAttribute(next)}">${NAVIGATION_ARROWS.next}</button>
+        </div>
+      </div>
+    </div>`;
+  }).join("");
+  return `<section class="section-card log-selector-card"><div class="log-selector-grid">${categories}</div></section><div id="log-content-region"></div>`;
 }
 
-function updateLogSelectorSelection(root, selected) {
-  $$('[data-log-select-option]', root).forEach((option) => {
-    const active = option.dataset.logId === selected;
-    option.setAttribute("aria-selected", String(active));
-    option.classList.toggle("is-selected", active);
+function selectedLogForField(field) {
+  const selected = state.pageData.selectedLog;
+  const kind = field.logPage?.kind;
+  return selected?.category === field.dataset.logCategory && (!kind || selected.kind === kind) ? selected : null;
+}
+
+function updateLogSelectorSelection(root) {
+  $$('[data-log-category]', root).forEach((field) => {
+    const selected = selectedLogForField(field);
+    const readingHere = state.pageData.selectedLog?.category === field.dataset.logCategory;
+    field.classList.toggle("is-selected", readingHere && !state.pageData.logClosed);
+    const picker = $(".scroll-select", field);
+    if (!picker) return;
+    $("summary > span, .scroll-select.is-empty > span", field).textContent = selected ? logLabel(selected) : "—";
+    if (picker.matches("[data-scroll-select]")) {
+      picker.dataset.selectedId = selected?.id || "";
+      $$('[data-log-select-option]', picker).forEach((option) => {
+        const chosen = option.dataset.logId === picker.dataset.selectedId;
+        option.setAttribute("aria-selected", String(chosen));
+        option.classList.toggle("is-selected", chosen);
+      });
+    }
   });
-  const selector = $$('[data-scroll-select]', root).find((item) => (
-    SCROLL_SELECT_MODELS.get(item.dataset.scrollSelect)?.rows.some((row) => row.id === selected)
-  ));
-  if (selector) {
-    const label = $("summary > span", selector);
-    const model = SCROLL_SELECT_MODELS.get(selector.dataset.scrollSelect);
-    const row = model.rows.find((item) => item.id === selected);
-    if (label) label.textContent = model.label(row);
-    selector.dataset.selectedId = selected;
-    selector.open = false;
-  }
 }
 
-async function loadSelectedLog(root, items, selected, token) {
+async function loadSelectedLog(root, item, token) {
   const host = $("#log-content-region", root);
   if (!host) return;
   const requestVersion = beginLocalRequest("log-content");
-  if (!selected || state.pageData.logClosed) {
-    host.innerHTML = '<p class="report-empty-state">选择一个日志文件后可在这里查看内容。</p>';
-    applyLocale(host);
+  host.logRequest?.abort();
+  if (!item || state.pageData.logClosed) {
+    updateLogSelectorSelection(root);
+    host.logRequest = null;
+    host.replaceChildren();
     return;
   }
-  host.innerHTML = '<div class="loading">正在读取日志内容…</div>';
+  const request = new AbortController();
+  const selected = item.id;
+  host.logRequest = request;
+  const isCurrent = () => !request.signal.aborted && host.isConnected && token === state.renderToken && state.page === "logs"
+    && state.pageData.selectedLog?.id === selected && isCurrentLocalRequest("log-content", requestVersion);
+  state.pageRequestController?.signal.addEventListener("abort", () => request.abort(), { once: true, signal: request.signal });
+  const showLogError = (error) => {
+    if (!isCurrent() || isAbortError(error) || error.sessionExpired) return;
+    const message = error.status === 409
+      ? localeText("日志已更改，请重新读取。", "The log changed. Reload it to continue.") : localizedError(error);
+    request.abort();
+    host.logRequest = null;
+    host.innerHTML = `<section class="section-card"><p class="error-message">${escapeHtml(message)}</p><div class="action-row"><button type="button" class="secondary-button compact-button">重试</button></div></section>`;
+    $("button", host)?.addEventListener("click", () => loadSelectedLog(root, item, token));
+    applyLocale(host);
+  };
+  host.innerHTML = loadingSkeleton("正在读取日志内容…", "log");
   applyLocale(host);
+  const url = `/api/logs/${encodeURIComponent(selected)}`;
   try {
-    const log = await api(`/api/logs/${encodeURIComponent(selected)}`);
-    if (token !== state.renderToken || state.page !== "logs" || state.pageData.selectedLog !== selected || !isCurrentLocalRequest("log-content", requestVersion)) return;
-    const selectedItem = items.find((item) => item.id === selected);
-    host.innerHTML = `<section class="log-content"><div class="toolbar"><p class="report-file-info"><strong>${escapeHtml(log.name)}</strong>${selectedItem ? ` · ${Math.round(Number(selectedItem.size_bytes) / 1024)} KB · ${localeText("修改时间：", "Modified: ")}${escapeHtml(formatTime(selectedItem.modified_at))}` : ""}${log.truncated ? ` · ${localeText("仅显示最后 300 行", "last 300 lines only")}` : ""}</p><div class="action-row"><button id="log-refresh-latest" class="secondary-button compact-button">刷新最新日志</button><button id="log-close" class="secondary-button compact-button">关闭</button></div></div><pre class="log-viewer">${escapeHtml(log.content)}</pre></section>`;
+    const [file, { mountLogViewer }] = await Promise.all([
+      api(`${url}?view=chunk`, { signal: request.signal }),
+      import(`/assets/log-viewer.js${frontendAssetQuery}`),
+    ]);
+    if (!isCurrent()) return;
+    const fileInfo = `<strong>${escapeHtml(item.name)}</strong> · ${Math.round(Number(item.size_bytes) / 1024)} KB · ${localeText("修改时间：", "Modified: ")}${escapeHtml(formatTime(item.modified_at))}`;
+    const actionButtons = [
+      ["log-copy", LOG_TERMINAL_ICONS.copy, localeText("复制", "Copy")],
+      ["log-refresh-latest", LOG_TERMINAL_ICONS.refresh, localeText("刷新最新日志", "Refresh latest log")],
+      ["log-scroll-bottom", LOG_TERMINAL_ICONS.bottom, localeText("滚动到底部", "Scroll to bottom")],
+      ["log-close", LOG_TERMINAL_ICONS.close, localeText("关闭", "Close")],
+    ].map(([id, icon, label]) => {
+      const name = escapeAttribute(label);
+      return `<button id="${id}" type="button" class="log-term-btn" aria-label="${name}" title="${name}">${icon}</button>`;
+    }).join("");
+    host.innerHTML = `<section class="log-content log-terminal"><div class="log-terminal-bar"><div class="log-terminal-title"><span class="log-terminal-dot" aria-hidden="true"></span><p class="report-file-info">${fileInfo}</p></div><div class="log-level-filters" role="group" aria-label="${escapeAttribute(localeText("日志级别筛选", "Filter log level"))}"><button type="button" class="log-filter-btn is-active" data-log-level="ALL" aria-pressed="true">${localeText("全部", "All")}</button><button type="button" class="log-filter-btn" data-log-level="INFO" aria-pressed="false" translate="no">INFO</button><button type="button" class="log-filter-btn" data-log-level="WARN" aria-pressed="false" translate="no">WARN</button><button type="button" class="log-filter-btn" data-log-level="ERROR" aria-pressed="false" translate="no">ERROR</button></div></div><div class="log-terminal-filterbar"><label class="log-search-box">${LOG_TERMINAL_ICONS.search}<input id="log-filter-query" class="log-filter-input" type="search" placeholder="${escapeAttribute(localeText("筛选日志关键词…", "Filter log lines…"))}" aria-label="${escapeAttribute(localeText("筛选日志", "Filter logs"))}" /></label><div class="action-row">${actionButtons}</div></div><pre class="log-viewer" tabindex="0" translate="no" aria-label="${localeText("日志内容", "Log content")}"></pre><p class="log-filter-empty" hidden>${escapeHtml(localeText("没有匹配该条件的日志行", "No log lines match the current filter."))}</p><textarea class="log-copy-fallback" rows="5" readonly spellcheck="false" translate="no" aria-label="${escapeAttribute(localeText("手动复制日志", "Copy log manually"))}" hidden></textarea></section>`;
+    mountLogViewer(host, file, {
+      url,
+      signal: request.signal,
+      readChunk: (params, signal) => api(`${url}?${new URLSearchParams({ view: "chunk", version: file.version, ...params })}`, { signal }),
+      onCopy: async (text, hasCurrentFilter) => {
+        const canCopy = () => isCurrent() && hasCurrentFilter();
+        const copied = await writeClipboardText(text, canCopy);
+        if (!canCopy()) return;
+        const fallback = $(".log-copy-fallback", host);
+        fallback.hidden = copied;
+        fallback.value = copied ? "" : text;
+        if (copied) {
+          toast(localeText("日志已复制。", "Log copied."));
+        } else {
+          selectCopyText(fallback);
+          toast(localeText("已选中文本，请手动复制。", "Text selected. Copy it manually."), "error");
+        }
+      },
+      onError: (error) => {
+        if (!isCurrent() || error?.sessionExpired || (error?.status === 401 && handleSessionExpired())) return;
+        showLogError(error?.message ? error : new Error(localeText("无法处理日志，请重试。", "Could not process the log. Please retry.")));
+      },
+    });
     $("#log-refresh-latest", host)?.addEventListener("click", () => runLocalRefresh(refreshLogsWorkspace(root, token, { latest: true })));
     $("#log-close", host)?.addEventListener("click", () => {
       state.pageData.logClosed = true;
-      loadSelectedLog(root, items, selected, token);
+      loadSelectedLog(root, item, token);
     });
     applyLocale(host);
   } catch (error) {
-    host.innerHTML = `<p class="error-message">${escapeHtml(error.message)}</p>`;
-    applyLocale(host);
+    showLogError(error);
   }
 }
 
-function bindLogWorkspace(root, items, token) {
+function bindLogCategory(field, initialPage, workspaceSignal) {
+  const category = field.dataset.logCategory;
+  const filters = $("[data-log-kind-filters]", field);
+  const options = $("[data-log-options]", field);
+  const footer = $("[data-log-page-footer]", field);
+  const status = $("[data-log-page-status]", field);
+  const arrows = $("[data-log-page-arrows]", field);
+  const prev = $("[data-log-page-prev]", field);
+  const next = $("[data-log-page-next]", field);
+  const retry = $("[data-log-page-retry]", field);
+  const logViews = state.pageData.logDirectoryViews ||= {};
+  const view = logViews[category] ||= { kind: "", offset: 0 };
+  let controller;
+  const render = (page, kind = view.kind) => {
+    field.logPage = { ...page, kind };
+    const selected = selectedLogForField(field);
+    options.innerHTML = scrollSelect({
+      id: `log-${category}-select`, rows: page.items, selected: selected?.id, selectedItem: selected,
+      label: logLabel, placeholder: selected ? logLabel(selected) : "—",
+      optionAttribute: "data-log-select-option", valueAttribute: "data-log-id",
+    });
+    bindScrollSelects(field);
+    const readingHere = state.pageData.selectedLog?.category === category;
+    field.classList.toggle("is-selected", readingHere && !state.pageData.logClosed);
+    const end = page.offset + page.items.length;
+    status.textContent = page.total ? "" : localeText("没有日志文件", "No log files");
+    status.hidden = Boolean(page.total);
+    arrows.hidden = page.offset === 0 && end >= page.total;
+    prev.disabled = page.offset <= 0;
+    next.disabled = end >= page.total;
+    retry.hidden = true;
+    footer.hidden = status.hidden && arrows.hidden;
+  };
+  const load = async (offset) => {
+    controller?.abort();
+    controller = new AbortController();
+    const signal = AbortSignal.any([workspaceSignal, controller.signal]);
+    view.offset = offset;
+    const query = new URLSearchParams({ category, offset, limit: LOG_DIRECTORY_PAGE_SIZE });
+    if (view.kind) query.set("kind", view.kind);
+    if (field.logPage.snapshot) query.set("snapshot", field.logPage.snapshot);
+    field.setAttribute("aria-busy", "true");
+    options.inert = true;
+    status.hidden = true;
+    prev.disabled = true;
+    next.disabled = true;
+    retry.hidden = true;
+    footer.hidden = arrows.hidden;
+    try {
+      const page = await api(`/api/logs?${query}`, { signal });
+      if (signal.aborted) return;
+      if (page.snapshot_reset) {
+        toast(localeText("日志目录已刷新，已返回第一页。", "The log directory was refreshed. Returned to the first page."));
+      } else if (offset > 0 && offset >= page.total) {
+        return load(Math.max(0, Math.floor((page.total - 1) / page.limit) * page.limit));
+      }
+      view.offset = page.offset;
+      render(page);
+    } catch (error) {
+      if (isAbortError(error) || error.sessionExpired || signal.aborted) return;
+      status.textContent = localizedError(error);
+      status.hidden = false;
+      retry.hidden = false;
+      footer.hidden = false;
+    } finally {
+      if (!signal.aborted) {
+        field.removeAttribute("aria-busy");
+        options.inert = field.logPage.kind !== view.kind;
+      }
+    }
+  };
+  if (filters) {
+    const toggle = $("[data-log-category-toggle]", field);
+    const showFilters = (expanded) => {
+      view.expanded = expanded;
+      filters.hidden = !expanded;
+      toggle.setAttribute("aria-expanded", String(expanded));
+    };
+    showFilters(Boolean(view.expanded));
+    toggle.addEventListener("click", () => showFilters(filters.hidden));
+    filters.innerHTML = [{ id: "", label: "全部" }, ...initialPage.kinds].map(({ id, label }) => {
+      const active = id === view.kind;
+      return `<button type="button" class="segmented-button${active ? " is-active" : ""}" data-log-kind="${escapeAttribute(id)}" aria-pressed="${active}">${escapeHtml(localizedString(label))}</button>`;
+    }).join("");
+    filters.addEventListener("click", (event) => {
+      const button = event.target.closest?.("[data-log-kind]");
+      if (!button || button.dataset.logKind === view.kind) return;
+      view.kind = button.dataset.logKind;
+      $$("[data-log-kind]", filters).forEach((option) => {
+        const active = option === button;
+        option.classList.toggle("is-active", active);
+        option.setAttribute("aria-pressed", String(active));
+      });
+      void load(0);
+    });
+  }
+  prev.addEventListener("click", () => { void load(Math.max(0, field.logPage.offset - field.logPage.limit)); });
+  next.addEventListener("click", () => { void load(field.logPage.offset + field.logPage.limit); });
+  retry.addEventListener("click", () => { void load(view.offset); });
+  render(initialPage, "");
+  if (view.kind || view.offset) void load(view.offset);
+}
+
+function bindLogWorkspace(root, groups, token, signal) {
   const workspace = $("#logs-workspace", root);
-  bindScrollSelects(workspace);
+  $$('[data-log-category]', workspace).forEach((field) => bindLogCategory(field, groups[field.dataset.logCategory], signal));
   workspace.addEventListener("click", (event) => {
     const button = event.target.closest?.('[data-log-select-option]');
     if (!button || !workspace.contains(button)) return;
-    const selected = button.dataset.logId;
-    if (!selected) return;
-    state.pageData.selectedLog = selected;
+    const item = button.closest('[data-log-category]').logPage.items.find((row) => row.id === button.dataset.logId);
+    if (!item) return;
+    state.pageData.selectedLog = item;
     state.pageData.logClosed = false;
-    updateLogSelectorSelection(root, selected);
-    loadSelectedLog(root, items, selected, token);
-  });
+    updateLogSelectorSelection(root);
+    loadSelectedLog(root, item, token);
+  }, { signal });
 }
 
 async function refreshLogsWorkspace(root = $("#page-root"), token = state.renderToken, options = {}) {
   const host = $("#logs-workspace", root);
   if (!host) return;
   const requestVersion = beginLocalRequest("logs-workspace");
-  host.innerHTML = '<div class="loading">正在读取日志列表…</div>';
+  host.logDirectoryRequest?.abort();
+  host.logDirectoryRequest = new AbortController();
+  const signal = AbortSignal.any([state.pageRequestController.signal, host.logDirectoryRequest.signal]);
+  const isCurrent = () => !signal.aborted && token === state.renderToken && state.page === "logs"
+    && isCurrentLocalRequest("logs-workspace", requestVersion);
+  $("#log-content-region", host)?.logRequest?.abort();
+  host.innerHTML = loadingSkeleton("正在读取日志列表…");
   applyLocale(host);
-  const data = await api("/api/logs");
-  if (token !== state.renderToken || state.page !== "logs" || !isCurrentLocalRequest("logs-workspace", requestVersion)) return;
-  const items = data.items || [];
-  const nonSystemLogs = items.filter((item) => (item.category || "other") !== "system");
-  let selected = options.latest ? nonSystemLogs[0]?.id || "" : state.pageData.selectedLog;
-  if (!selected || !items.some((item) => item.id === selected)) selected = nonSystemLogs[0]?.id || "";
+  let data;
+  try {
+    const query = new URLSearchParams({ grouped: "1", limit: LOG_DIRECTORY_PAGE_SIZE });
+    if (options.latest) query.set("refresh", "1");
+    else if (state.pageData.selectedLog) query.set("selected", state.pageData.selectedLog.id);
+    data = await api(`/api/logs?${query}`, { signal });
+  } catch (error) {
+    if (!isCurrent() || isAbortError(error) || error.sessionExpired) return;
+    host.innerHTML = `<section class="section-card"><p class="error-message">${escapeHtml(localizedError(error))}</p><div class="action-row"><button id="logs-retry" type="button" class="secondary-button compact-button">重试</button></div></section>`;
+    $("#logs-retry", host)?.addEventListener("click", () => runLocalRefresh(refreshLogsWorkspace(root, token, options)));
+    applyLocale(host);
+    return;
+  }
+  if (!isCurrent()) return;
+  const selected = data.selected || data.latest;
   state.pageData.selectedLog = selected;
   if (options.latest) state.pageData.logClosed = false;
   SCROLL_SELECT_MODELS.clear();
-  host.innerHTML = logWorkspaceMarkup(items, selected);
-  bindLogWorkspace(root, items, token);
+  host.innerHTML = logWorkspaceMarkup();
+  bindLogWorkspace(root, data.groups, token, signal);
   applyLocale(host);
-  await loadSelectedLog(root, items, selected, token);
+  await loadSelectedLog(root, selected, token);
 }
 
 async function renderLogs(token) {
   const root = $("#page-root");
-  root.innerHTML = `${pageHeader()}<div id="logs-workspace"><div class="loading">正在读取日志列表…</div></div>`;
+  root.innerHTML = `${pageHeader()}<div id="logs-workspace">${loadingSkeleton("正在读取日志列表…")}</div>`;
   await refreshLogsWorkspace(root, token);
+}
+
+function clearMcpSecret() {
+  const input = $("#mcp-issued-token");
+  if (input) input.value = "";
+  const reveal = $("#mcp-token-reveal");
+  if (reveal) reveal.hidden = true;
+}
+
+async function renderMcp(token) {
+  const root = $("#page-root");
+  root.innerHTML = `${pageHeader()}<div id="mcp-panel" class="mcp-page" translate="no">${loadingSkeleton(localeText("正在读取 MCP 状态…", "Loading MCP status…"))}</div>`;
+  const host = $("#mcp-panel", root);
+  const language = state.language;
+  const isCurrent = () => token === state.renderToken && state.page === "mcp";
+  const [panel, status] = await Promise.all([
+    import(`/assets/mcp.js${frontendAssetQuery}`),
+    api(`/api/mcp/status?lang=${language}`),
+  ]);
+  if (!isCurrent()) return;
+  panel.mountMcpPanel(host, status, {
+    api, language, isCurrent, escapeHtml, formatTime, section, toast, clearMcpSecret, writeClipboardText, selectCopyText,
+  });
+}
+
+function accountPasswordFields({ current = false, prefix = "new_" } = {}) {
+  const password = prefix === "new_" ? "新密码" : "密码";
+  const confirmation = prefix === "new_" ? "确认新密码" : "确认密码";
+  return `${current ? '<label>当前密码<input name="current_password" type="password" autocomplete="current-password" required /></label>' : ""}<label>${password}<input name="${prefix}password" type="password" autocomplete="new-password" minlength="6" maxlength="512" required /></label><label>${confirmation}<input name="password_confirmation" type="password" autocomplete="new-password" minlength="6" maxlength="512" required /></label>`;
+}
+
+function accountRoleOptions(selected = "guest") {
+  return ACCOUNT_ROLES.map((role) => `<option value="${role}" ${role === selected ? "selected" : ""}>${accountRoleLabel(role)}</option>`).join("");
+}
+
+function accountRowActions(row) {
+  const actions = [];
+  if (row.current && row.role_code !== "guest") actions.push(["password", "修改我的密码"]);
+  const canManageTarget = can("manage_accounts") && !row.is_owner && !row.current
+    && (can("manage_roles") || row.role_code !== "advanced");
+  if (canManageTarget) {
+    if (row.role_code !== "guest") actions.push(["reset", "重置账户密码"]);
+    actions.push(["delete", "删除账户"]);
+  }
+  return actions;
 }
 
 function accountsContent(data) {
   if (!data.enabled) {
     return section("账户管理", '<p class="info-box">当前已跳过登录，仅建议在可信内网使用。可在 .env 设置 WEBUI_AUTH_ENABLED=true 后重新启用账户验证。</p>', { icon: "👤" });
   }
-  const ownForm = `<form id="own-password-form" class="stack-form compact-form"><h3>修改我的密码</h3><label>当前密码<input name="current_password" type="password" required /></label><label>新密码<input name="new_password" type="password" minlength="6" required /></label><label>确认新密码<input name="password_confirmation" type="password" minlength="6" required /></label><button class="primary-button" type="submit">保存密码</button></form>`;
-  const secondaryAccounts = (data.items || []).filter((item) => !item.is_owner);
-  const accountOptions = secondaryAccounts.map((item) => `<option value="${escapeAttribute(item.username)}">${escapeHtml(item.username)}</option>`).join("");
-  const ownerForms = data.is_owner
-    ? `<form id="add-account-form" class="stack-form compact-form"><h3>新增管理员</h3><label>用户名<input name="username" required /></label><label>密码<input name="password" type="password" minlength="6" required /></label><label>确认密码<input name="password_confirmation" type="password" minlength="6" required /></label><button class="secondary-button" type="submit">新增账户</button></form>${secondaryAccounts.length ? `${divider()}<form id="reset-account-form" class="stack-form compact-form"><h3>重置管理员密码</h3><label>账户<select name="username">${accountOptions}</select></label><label>新密码<input name="new_password" type="password" minlength="6" required /></label><label>确认新密码<input name="password_confirmation" type="password" minlength="6" required /></label><button class="secondary-button" type="submit">重置密码</button></form>${divider()}<form id="delete-account-form" class="stack-form compact-form"><h3>删除管理员</h3><label>账户<select name="username">${accountOptions}</select></label><label class="toggle-field"><span>我已确认删除该管理员账户</span><input name="confirmed" type="checkbox"/><i></i></label><button class="danger-button" type="submit">删除管理员</button></form>` : '<p class="hint-text">尚无其他管理员账户可重置或删除。</p>'}`
-    : '<p class="hint-text">普通管理员可以修改自己的密码；账户所有者可管理其他管理员。</p>';
-  return `${section("账户列表", `${pagedTable("accounts", [{ label: "用户名", key: "username" }, { label: "角色", key: "role" }, { label: "当前账户", value: (row) => row.current ? "当前" : "—" }], data.items || [], { empty: "暂无账户" })}`, { icon: "👥" })}${divider()}${section("账户操作", `${ownForm}${divider()}${ownerForms}`, { icon: "🔐" })}`;
+  const ownRole = can("configure") ? data.role || accountRole() : "guest";
+  // Highest required role first: owner, advanced, user, then guest.
+  const permissions = [
+    ["manage_roles", "分配账户角色", "Assign account roles", can("manage_roles")],
+    ["create_privileged", "创建普通或高级用户", "Create users or advanced users", can("manage_roles")],
+    ["manage_env", "查看与修改环境凭据", "View and edit credentials", can("manage_env")],
+    ["download_env", "验证密码后下载环境配置", "Download .env after password verification", can("download_config") && can("manage_env")],
+    ["manage_accounts", "管理非管理员账户", "Manage non-administrator accounts", can("manage_accounts")],
+    ["configure", "修改业务配置", "Edit research settings", can("configure")],
+    ["run_tasks", "运行任务", "Run tasks", can("configure")],
+    ["download_config", "验证密码后下载业务配置", "Download config after password verification", can("download_config")],
+    ["create_accounts", "创建访客账户", "Create guest accounts", can("create_accounts")],
+    ["change_password", "修改自己的密码", "Change own password", ownRole !== "guest"],
+    ["view_reports", "查看报告", "View reports", true],
+    ["search_favorites", "检索与查看收藏", "Search and view favorites", true],
+    ["view_usage", "查看用量统计", "View usage", true],
+    ["appearance", "切换主题与语言", "Change theme and language", true],
+  ];
+  const permissionItems = permissions.map(([key, zh, en, allowed]) => `
+    <li class="permission-capsule account-permission" data-permission="${key}" data-allowed="${allowed}">
+      <span>${localeText(zh, en)}</span>
+      <span class="account-permission-status">${allowed ? localeText("可用", "Available") : localeText("无权限", "Unavailable")}</span>
+    </li>`).join("");
+  const permissionCard = section("账户权限", `
+    <p class="account-current-role"><span>当前角色</span><strong>${accountRoleLabel(ownRole)}</strong></p>
+    <ul class="account-permissions" role="list" translate="no">${permissionItems}</ul>
+  `, { icon: "🔐", saveHint: false });
+  if (!can("manage_accounts")) {
+    if (ownRole === "guest") return permissionCard;
+    const actions = `<div class="account-personal-actions"><button id="account-own-password-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="account-inline-editor">修改我的密码</button>${can("create_accounts") ? '<button id="account-add-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="account-inline-editor">新增账户</button>' : ""}</div>`;
+    return `${permissionCard}${divider()}${section("账户操作", actions, { icon: "👤", saveHint: false })}`;
+  }
+  const visibleAccounts = (data.items || []).filter((row) => can("manage_roles") || !row.is_owner);
+  const table = pagedTable("accounts", [
+    { label: "用户名", html: (row) => `<span translate="no" data-account-name="${escapeAttribute(row.username)}">${escapeHtml(row.username)}</span>` },
+    { label: "角色", html: (row) => can("manage_roles") && !row.is_owner
+      ? `<select data-account-role="${escapeAttribute(row.username)}" data-saved-role="${escapeAttribute(row.role_code)}" aria-label="${escapeAttribute(localeText("修改角色", "Change role"))}">${accountRoleOptions(row.role_code)}</select>`
+      : `<span class="account-role-label">${accountRoleLabel(row.role_code)}</span>` },
+    { label: "操作", html: (row) => {
+      const actions = accountRowActions(row);
+      return actions.length ? `<details class="account-menu table-action-menu" data-account-menu="${escapeAttribute(row.username)}"><summary aria-label="${escapeAttribute(localeText("账户操作", "Account actions"))}" aria-expanded="false">${TABLE_ACTION_ICON}</summary><div class="account-menu-options table-action-options">${actions.map(([action, label]) => `<button type="button" data-account-action="${action}" data-username="${escapeAttribute(row.username)}" ${action === "delete" ? 'class="table-action-danger"' : ""}>${label}</button>`).join("")}</div></details>` : "—";
+    } },
+  ], visibleAccounts, {
+    empty: "暂无账户",
+    trailingRows: can("create_accounts") ? '<tr class="account-add-row"><td colspan="3"><button id="account-add-toggle" class="account-add-button add-row-button" type="button" aria-expanded="false" aria-controls="account-inline-editor"><span aria-hidden="true">＋</span><span>新增账户</span></button></td></tr>' : "",
+  });
+  return `${permissionCard}${divider()}${section("账户列表", `<div class="accounts-table">${table}</div>`, { icon: "👥", saveHint: false })}`;
+}
+
+function bindAccountRoleFields(form) {
+  if (!form) return;
+  const role = $('[name="role"]', form);
+  const update = () => {
+    const required = role.value !== "guest";
+    const fields = $('.account-password-fields', form);
+    fields.hidden = !required;
+    $$('input', fields).forEach((input) => {
+      input.required = required;
+      input.disabled = !required;
+      if (!required) input.value = "";
+    });
+  };
+  role.addEventListener("change", update);
+  update();
+}
+
+function closeAccountEditor(host, restoreFocus = false) {
+  const editor = $("#account-inline-editor", host);
+  const trigger = editor?._trigger;
+  if (editor) { releasePrettySelectObservers(editor); editor.remove(); }
+  $$('[data-account-role]', host).forEach((select) => {
+    select.value = select.dataset.savedRole;
+    refreshPrettySelect(select);
+  });
+  $("#account-add-toggle", host)?.setAttribute("aria-expanded", "false");
+  $("#account-own-password-toggle", host)?.setAttribute("aria-expanded", "false");
+  if (restoreFocus && trigger?.isConnected) {
+    const focusTarget = trigger.matches("select") ? $("summary", trigger.closest(".pretty-select")) : trigger;
+    focusTarget?.focus({ preventScroll: true });
+  }
+}
+
+function openAccountEditor(host, action, row, trigger, role) {
+  closeAccountEditor(host);
+  $$('.account-menu[open]', host).forEach((menu) => { menu.open = false; });
+  const titles = { add: "新增账户", role: "修改角色", password: "修改我的密码", reset: "重置账户密码", delete: "删除账户" };
+  const buttons = { add: "新增账户", role: "保存角色", password: "保存密码", reset: "重置密码", delete: "删除账户" };
+  const ids = { add: "add-account-form", role: "role-account-form", password: "own-password-form", reset: "reset-account-form", delete: "delete-account-form" };
+  let fields = row ? `<input type="hidden" name="username" value="${escapeAttribute(row.username)}" /><p class="account-editor-target" translate="no">${escapeHtml(row.username)}</p>` : "";
+  if (action === "add") {
+    fields = `<label>用户名<input name="username" autocomplete="off" minlength="3" maxlength="64" required /></label>${can("manage_roles") ? `<label>角色<select name="role">${accountRoleOptions()}</select></label>` : '<input type="hidden" name="role" value="guest" /><p class="hint-text">访客账户不使用密码。</p>'}<div class="account-password-fields stack-form" hidden>${accountPasswordFields({ prefix: "" })}</div>`;
+    trigger.setAttribute("aria-expanded", "true");
+  } else if (action === "role") {
+    trigger.value = role;
+    refreshPrettySelect(trigger);
+    fields += `<input type="hidden" name="role" value="${escapeAttribute(role)}" /><p class="hint-text">${accountRoleLabel(role)}</p><p class="hint-text">访客升级为普通用户或高级用户时，必须同时设置新密码。</p>${accountPasswordFields()}`;
+  } else if (action === "delete") {
+    fields += `<input type="hidden" name="confirmed" value="true" /><p class="hint-text">${localeText("确认删除此账户？删除后，该账户将无法继续登录。", "Delete this account? It will no longer be able to sign in.")}</p>`;
+  } else {
+    fields += accountPasswordFields({ current: action === "password" });
+    if (trigger.id === "account-own-password-toggle") trigger.setAttribute("aria-expanded", "true");
+  }
+  const form = `<form id="${ids[action]}" data-account-form="${action}" class="stack-form compact-form account-editor"><h3>${titles[action]}</h3>${fields}<div class="account-editor-buttons"><button class="${action === "delete" ? "danger" : "primary"}-button" type="submit">${buttons[action]}</button><button class="secondary-button" type="button" data-account-cancel>${localeText("取消", "Cancel")}</button></div><p class="account-form-status hint-text" role="status" aria-live="polite" hidden></p></form>`;
+  const tableRow = trigger.closest("tr");
+  if (tableRow) tableRow.insertAdjacentHTML("afterend", `<tr id="account-inline-editor" class="account-editor-row"><td colspan="3">${form}</td></tr>`);
+  else $(".account-personal-actions", host).insertAdjacentHTML("afterend", `<div id="account-inline-editor" class="account-personal-editor">${form}</div>`);
+  const editor = $("#account-inline-editor", host);
+  editor._trigger = trigger;
+  bindAccountRoleFields($("#add-account-form", editor));
+  decorateNativeSelects(editor);
+  applyLocale(editor);
+  $(action === "delete" ? '[data-account-cancel]' : 'input:not([type="hidden"]):not(:disabled)', editor)?.focus({ preventScroll: true });
+  editor.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
 function bindAccounts(root, token) {
-  bindAccountForm("#own-password-form", "/api/accounts/change-password", () => {
-    toast("密码已修改，请使用新密码重新登录。", "success");
-    clearTimers();
-    window.setTimeout(() => window.location.reload(), 600);
+  const host = $("#accounts-content", root);
+  if (host._accountsBound) return;
+  host._accountsBound = true;
+  const current = () => token === state.renderToken && host.isConnected;
+  const findRow = (username) => host._accountData?.items?.find((item) => item.username === username);
+  // Lock this workspace during a mutation so paging or a second action cannot
+  // discard its result or submit the same account operation twice.
+  const setBusy = (busy) => {
+    host._accountBusy = busy;
+    host.setAttribute("aria-busy", String(busy));
+    if (busy) {
+      host._accountEnabled = $$('button:not(:disabled), input:not(:disabled), select:not(:disabled)', host);
+      host._accountEnabled.forEach((control) => { control.disabled = true; });
+    } else {
+      (host._accountEnabled || []).forEach((control) => { control.disabled = false; });
+      host._accountEnabled = [];
+    }
+  };
+  host.addEventListener("click", (event) => {
+    if (host._accountBusy) { event.preventDefault(); event.stopImmediatePropagation(); }
+  }, true);
+  host.addEventListener("click", (event) => {
+    const button = event.target.closest?.('button');
+    if (!button) return;
+    if (button.hasAttribute("data-account-cancel")) { closeAccountEditor(host, true); return; }
+    if (button.id === "account-add-toggle" && can("create_accounts")) {
+      if ($("#add-account-form", host)) closeAccountEditor(host, true);
+      else openAccountEditor(host, "add", null, button);
+    }
+    if (button.id === "account-own-password-toggle" && accountRole() !== "guest") {
+      if ($("#own-password-form", host)) closeAccountEditor(host, true);
+      else openAccountEditor(host, "password", { username: host._accountData.actor || state.auth.username }, button);
+    }
+    const row = findRow(button.dataset.username);
+    const action = button.dataset.accountAction;
+    if (row && accountRowActions(row).some(([allowed]) => allowed === action)) {
+      openAccountEditor(host, action, row, $("summary", button.closest(".account-menu")));
+    }
   });
-  bindAccountForm("#add-account-form", "/api/accounts/add", () => { toast("管理员账户已创建。", "success"); runLocalRefresh(refreshAccountsContent(root, token)); });
-  bindAccountForm("#reset-account-form", "/api/accounts/reset", () => toast("管理员密码已重置。", "success"));
-  bindAccountForm("#delete-account-form", "/api/accounts/delete", () => { toast("管理员已删除。", "success"); runLocalRefresh(refreshAccountsContent(root, token)); });
+  bindTableActionMenus(host, () => host._accountBusy);
+  const mutate = async (action, payload, form, select) => {
+    if (host._accountBusy) return;
+    const endpoints = { add: "add", role: "role", password: "change-password", reset: "reset", delete: "delete" };
+    const messages = { add: "账户已创建。", role: "账户角色已更新。", password: "密码已修改，请使用新密码重新登录。", reset: "账户密码已重置。", delete: "账户已删除。" };
+    const status = form && $('.account-form-status', form);
+    if (status) { status.hidden = false; status.classList.remove("is-error"); status.textContent = localeText("正在保存…", "Saving…"); }
+    setBusy(true);
+    try {
+      await api(`/api/accounts/${endpoints[action]}`, { method: "POST", body: payload });
+    } catch (error) {
+      if (current()) {
+        if (select) { select.value = select.dataset.savedRole; refreshPrettySelect(select); }
+        if (status) { status.textContent = localizedString(error.message); status.classList.add("is-error"); }
+        toast(error.message, "error");
+      }
+      setBusy(false);
+      return;
+    }
+    if (!current()) { setBusy(false); return; }
+    toast(messages[action], "success");
+    if (action === "password" || (action === "delete" && payload.username === state.auth?.username)) {
+      clearTimers();
+      window.setTimeout(() => window.location.reload(), 600);
+      return;
+    }
+    // Reflect an accepted mutation even if the follow-up list request fails.
+    const data = host._accountData;
+    if (action === "add" && can("manage_accounts")) data.items.push({ username: payload.username.trim(), role_code: payload.role, is_owner: false, current: false });
+    if (action === "delete") data.items = data.items.filter((item) => item.username !== payload.username);
+    if (action === "role") { const row = findRow(payload.username); if (row) row.role_code = payload.role; }
+    setBusy(false);
+    closeAccountEditor(host);
+    if (action === "reset") return;
+    drawAccountsContent(host, data, action === "add" ? payload.username.trim() : "");
+    setBusy(true);
+    try { await refreshAccountsContent(root, token, action === "add" ? payload.username.trim() : ""); }
+    catch (error) { if (current()) toast(error.message, "error"); }
+    finally { setBusy(false); }
+  };
+  host.addEventListener("change", (event) => {
+    const select = event.target.closest?.('[data-account-role]');
+    if (!select) return;
+    const row = findRow(select.dataset.accountRole);
+    const role = select.value;
+    if (host._accountBusy || !can("manage_roles") || !row || row.is_owner) return;
+    closeAccountEditor(host);
+    if (role === row.role_code) return;
+    select.value = role;
+    refreshPrettySelect(select);
+    if (row.role_code === "guest" && role !== "guest") openAccountEditor(host, "role", row, select, role);
+    else void mutate("role", { username: row.username, role }, null, select);
+  });
+  host.addEventListener("submit", (event) => {
+    const form = event.target.closest?.('[data-account-form]');
+    if (!form) return;
+    event.preventDefault();
+    if (host._accountBusy || !form.reportValidity()) return;
+    const payload = Object.fromEntries(new FormData(form).entries());
+    const select = $$('[data-account-role]', host).find((item) => item.dataset.accountRole === payload.username);
+    void mutate(form.dataset.accountForm, payload, form, select);
+  });
 }
 
-async function refreshAccountsContent(root = $("#page-root"), token = state.renderToken) {
+function drawAccountsContent(host, data, revealUsername = "") {
+  host._accountData = data;
+  if (revealUsername) {
+    const entry = state.tables[tableId("accounts")] || { size: DEFAULT_PAGE_SIZE, page: 0 };
+    const index = (data.items || []).findIndex((item) => item.username === revealUsername);
+    if (index >= 0) entry.page = Math.floor(index / entry.size);
+    state.tables[tableId("accounts")] = entry;
+  }
+  releasePrettySelectObservers(host);
+  host.innerHTML = accountsContent(data);
+  bindCommon(host);
+  applyLocale(host);
+}
+
+async function refreshAccountsContent(root = $("#page-root"), token = state.renderToken, revealUsername = "") {
   const host = $("#accounts-content", root);
   if (!host) return;
   const requestVersion = beginLocalRequest("accounts-content");
-  host.innerHTML = '<div class="loading">正在读取账户列表…</div>';
   const data = await api("/api/accounts");
   if (token !== state.renderToken || state.page !== "accounts" || !isCurrentLocalRequest("accounts-content", requestVersion)) return;
-  host.innerHTML = accountsContent(data);
-  bindCommon(host);
+  drawAccountsContent(host, data, revealUsername);
   bindAccounts(root, token);
-  applyLocale(host);
 }
 
 async function renderAccounts(token) {
   const root = $("#page-root");
-  root.innerHTML = `${pageHeader()}<div id="accounts-content"><div class="loading">正在读取账户列表…</div></div>`;
+  root.innerHTML = `${pageHeader()}<div id="accounts-content">${loadingSkeleton("正在读取账户列表…")}</div>`;
   await refreshAccountsContent(root, token);
 }
 
-function bindAccountForm(selector, endpoint, onSuccess) {
-  const form = $(selector); if (!form) return;
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const payload = Object.fromEntries(new FormData(form).entries());
-    try {
-      await api(endpoint, { method: "POST", body: payload });
-      form.reset();
-      // form.reset() 不触发 change/ Mutation 事件，美化下拉需手动同步显示。
-      $$("select.pretty-select-native", form).forEach(refreshPrettySelect);
-      onSuccess();
-    } catch (error) { toast(error.message, "error"); }
-  });
-}
-
 function normalizeForSave() {
-  const config = { ...(state.settings?.config || {}), ...state.draft.config };
+  const config = { ...state.draft.config };
   if (Object.prototype.hasOwnProperty.call(config, "proxy_no_proxy_entries")) {
     config.proxy_no_proxy = normalizeProxyNoProxyEntries(config.proxy_no_proxy_entries).join(",");
     delete config.proxy_no_proxy_entries;
@@ -4692,44 +8228,22 @@ function normalizeForSave() {
     config.pdf_download_max_bytes = Math.max(1, Number(config.pdf_download_max_mb_ui) || 50) * 1024 * 1024;
     delete config.pdf_download_max_mb_ui;
   }
-  if (Object.prototype.hasOwnProperty.call(config, "keyword_trend_default_days_ui")) {
-    const choice = String(config.keyword_trend_default_days_ui || "30");
+  if (Object.hasOwn(config, "keyword_trend_default_days_ui") || Object.hasOwn(config, "keyword_trend_default_days_custom")) {
+    const choice = config.keyword_trend_default_days_ui ?? "custom";
     const rawDays = choice === "custom"
-      ? Number(config.keyword_trend_default_days_custom)
+      ? Number(config.keyword_trend_default_days_custom ?? state.settings?.config?.keyword_trend_default_days ?? 30)
       : Number(choice);
     config.keyword_trend_default_days = Math.max(1, Math.round(Number.isFinite(rawDays) ? rawDays : 30));
     delete config.keyword_trend_default_days_ui;
     delete config.keyword_trend_default_days_custom;
   }
-  const sourceState = state.pageData.sources;
-  if (sourceState) {
-    const definitions = [
-      ...sourceState.builtins.filter((code) => code !== "prl").map(sourceDefinition).filter(Boolean),
-      ...sourceState.custom,
-    ];
-    // Keep the persisted meaning identical to the Streamlit collector: a
-    // checked extra-source master switch with nothing selected is a no-op.
-    // Persisting it as enabled makes worker validation and the visible state
-    // disagree after a reload.
-    const extraEnabled = Boolean(sourceState.extraEnabled && (sourceState.builtins.length || definitions.length));
-    const enabled = [];
-    if (sourceState.arxiv) enabled.push("arxiv");
-    if (extraEnabled) {
-      if (sourceState.builtins.includes("prl")) enabled.push("prl");
-      enabled.push(...definitions.map((item) => item.code));
-    }
-    const validDomains = new Set(arxivCategories().map((item) => item.code));
-    config.enabled_sources = enabled;
-    // Streamlit drops legacy/invalid category values during collection rather
-    // than persisting a source filter that arXiv cannot honour.
-    config.domains = sourceState.domains.filter((code) => validDomains.has(code));
-    config.extra_sources_enabled = extraEnabled;
-    config.extra_source_definitions = definitions;
+  if (config.extra_sources_enabled && !config.extra_source_prl_selected && !config.extra_source_definitions?.length) {
+    // An enabled extra-source group with no selected journals is a no-op.
+    config.extra_sources_enabled = false;
   }
   if (Object.prototype.hasOwnProperty.call(config, "trend_output_html") || Object.prototype.hasOwnProperty.call(config, "trend_output_md")) {
-    const configuredFormats = Array.isArray(config.trend_output_formats)
-      ? config.trend_output_formats
-      : ["markdown", "html"];
+    const storedFormats = configValue("trend_output_formats");
+    const configuredFormats = Array.isArray(storedFormats) ? storedFormats : ["markdown", "html"];
     const formats = [];
     const markdownEnabled = Object.prototype.hasOwnProperty.call(config, "trend_output_md")
       ? config.trend_output_md === true
@@ -4743,73 +8257,93 @@ function normalizeForSave() {
     delete config.trend_output_html;
     delete config.trend_output_md;
   }
-  // Trend prompt/skill state belongs to the task page rather than a generic
-  // field.  Persist it only after that page has been opened so an unrelated
-  // save never replaces a configured template selection.
-  if (state.pageData.trend) {
-    const trend = state.pageData.trend;
-    config.trend_analysis_prompt = String(trend.analysis_prompt || "");
-    // 综合分析是趋势研究的固定阶段。保留这个兼容字段的规范值，避免旧
-    // 配置中的空技能列表在 Worker 侧意外跳过分析。
-    config.trend_enabled_skills = ["comprehensive_analysis"];
-    // These two controls live beside the one-off launch form, but they are
-    // also persisted preferences in the compatibility panel.  Keep their
-    // browser constraints explicit here because native number inputs can be
-    // edited outside their spinner range before the global Save action.
-    const maxResults = Number(trend.max_results);
-    if (Number.isFinite(maxResults)) {
-      config.trend_max_results = Math.max(10, Math.min(5000, Math.round(maxResults)));
-    }
-    config.trend_sort_order = trend.sort_order === "descending" ? "descending" : "ascending";
+  if (["score_strategy", "core_relevance_threshold", "core_keyword_min_score", "reference_ranking_weight",
+    "learned_weight_dampening", "learned_term_weight_cap"].some((key) => Object.hasOwn(config, key))) {
+    config.score_strategy_explicit = true;
   }
-  // The compatibility panel intentionally keeps the SQLite research ledger
-  // enabled on every save.  It is not a user-facing switch: disabling it
-  // would silently break retries, history maintenance and report metadata.
-  config.daily_research_persistence_enabled = true;
-  config.score_strategy_explicit = true;
+  if (!can("manage_env")) delete config.llm_workspace;
   return config;
 }
 
+function clearSubmittedConfiguration(snapshot, reloadLlmEdits = []) {
+  // Save and Reload acknowledge the same set of edits captured when they
+  // started. An input may have been edited again, even to the same value.
+  for (const scope of ["config", "env"]) {
+    for (const key of Object.keys(snapshot.draft[scope])) {
+      if ((state.draft.revisions[scope].get(key) ?? 0) <= snapshot.editRevision) {
+        delete state.draft[scope][key];
+        state.draft.revisions[scope].delete(key);
+      }
+    }
+  }
+  snapshot.draft.clearEnv.forEach((key) => {
+    if ((state.draft.revisions.env.get(key) ?? 0) <= snapshot.editRevision) state.draft.clearEnv.delete(key);
+  });
+  if (reloadLlmEdits.length) {
+    // Apply only the edits made while reloading to the newly saved workspace.
+    // The live draft still contains the earlier changes confirmed discarded.
+    delete state.draft.config.llm_workspace;
+    const workspace = copyLlmWorkspace();
+    let changed = false;
+    for (const edit of reloadLlmEdits) {
+      if (edit(workspace) !== false) changed = true;
+    }
+    if (changed) state.draft.config.llm_workspace = workspace;
+    else state.draft.revisions.config.delete("llm_workspace");
+  }
+  state.configurationDirty = hasConfigurationDraft();
+  state.configurationBaseRevision = state.configurationDirty ? state.settings.config_revision : undefined;
+  for (const [cardId, revision] of state.dirtyCardRevisions) {
+    if (revision <= snapshot.revision || !hasUnsavedConfiguration()) {
+      state.dirtyCardIds.delete(cardId);
+      state.dirtyCardRevisions.delete(cardId);
+    }
+  }
+  // The set can contain different cards while retaining the same size.
+  dirtyIndicatorCardCount = null;
+}
+
 async function saveAll(showMessage = true) {
-  if (!state.settings) return null;
-  const saveButton = $("#save-button");
-  const setSaveBusy = (busy) => {
-    if (!saveButton) return;
-    saveButton.disabled = busy;
-    saveButton.classList.toggle("is-busy", busy);
-    updateSaveButtonLabel(saveButton, hasUnsavedConfiguration());
-  };
-  setSaveBusy(true);
+  if (!state.settings || !can("configure") || state.configurationOperation) return null;
+  const generation = state.sessionGeneration;
+  setConfigurationOperation("save");
   try {
-    const submittedEnv = { ...state.draft.env };
-    const result = await api("/api/settings", { method: "PUT", body: { config: normalizeForSave(), env: state.draft.env, clear_env: Array.from(state.draft.clearEnv) } });
-    state.settings = result;
-    state.versionStatus = null;
-    state.versionCheckedAt = 0;
-    state.versionGeneration += 1;
-    state.versionRequest = null;
-    renderVersionStatus();
+    const snapshot = configurationSnapshot();
+    const submittedEnv = snapshot.draft.env;
+    const body = { config: normalizeForSave() };
+    const baseRevision = state.configurationDirty ? state.configurationBaseRevision : state.settings.config_revision;
+    if (typeof baseRevision === "string") body.expected_revision = baseRevision;
+    if (can("manage_env")) Object.assign(body, { env: submittedEnv, clear_env: snapshot.draft.clearEnv });
+    const result = await api("/api/settings", { method: "PUT", body });
+    if (generation !== state.sessionGeneration) return null;
+    applySettings(result);
+    renderNavigation();
     void refreshVersionStatus();
-    state.draft = { config: {}, env: {}, clearEnv: new Set() };
-    state.configurationDirty = false;
-    state.pageData.sources = undefined;
+    clearSubmittedConfiguration(snapshot);
     // A successfully saved credential must not remain in a live input.  Hide
     // it immediately and show the same clear, localized replacement hint the
     // operator sees after a page reload.
     $$('[data-secret]').forEach((input) => {
       const key = input.dataset.field;
-      if (!Object.prototype.hasOwnProperty.call(submittedEnv, key) || !secretConfigured(key)) return;
+      if (!Object.prototype.hasOwnProperty.call(submittedEnv, key) || !secretConfigured(key)
+        || Object.prototype.hasOwnProperty.call(state.draft.env, key)) return;
       input.value = "";
       input.placeholder = localizedString("已配置；留空则保持不变");
     });
+    if (state.page === "api" && can("manage_env")) {
+      refreshLlmAfterSave($("#page-root"));
+    }
     updateConfigurationDirtyIndicator();
     if (showMessage) toast("配置已保存。", "success");
     return result;
   } catch (error) {
-    if (showMessage) toast(error.message, "error");
+    if (showMessage && !isAbortError(error) && !error.sessionExpired) toast(error.status === 409 ? localeText(
+      "配置已在其他会话中更新。请记录未保存的更改，重新加载配置后再编辑。",
+      "Settings changed in another session. Note your unsaved changes, reload the configuration, and edit again.",
+    ) : error.message, "error");
     throw error;
   } finally {
-    setSaveBusy(false);
+    if (generation === state.sessionGeneration) setConfigurationOperation(null);
   }
 }
 
@@ -4819,6 +8353,7 @@ async function refreshActiveTaskPanels() {
   if (state.page === "past_daily") return refreshPastDailyContent(root);
   if (state.page === "trend_tasks") return refreshTrendStatus(root);
   if (state.page === "history_tasks") return refreshHistoryStatus();
+  if (state.page === "zotero") return refreshZoteroKeywordSyncStatus(root);
   return undefined;
 }
 
@@ -4831,7 +8366,7 @@ function autoRefreshEnabledForPage() {
 function renderVersionStatus() {
   const current = String(state.settings?.current_version || state.versionStatus?.current_version || "unknown");
   const currentLabel = current === "unknown" ? localeText("未知", "unknown") : `v${current.replace(/^v/i, "")}`;
-  $("#current-version").textContent = localeText(`当前版本 ${currentLabel}`, `Current version ${currentLabel}`);
+  $("#current-version").textContent = currentLabel;
 
   const link = $("#version-update");
   const status = state.versionStatus;
@@ -4878,8 +8413,26 @@ function handleVisibilityChange() {
   runLocalRefresh(refreshActiveTaskPanels());
 }
 
+function bindTogglePanels(root) {
+  const controlsByPanel = new Map();
+  $$('input[type="checkbox"][aria-controls]', root).forEach((toggle) => {
+    for (const id of toggle.getAttribute("aria-controls").split(/\s+/)) {
+      if (!controlsByPanel.has(id)) controlsByPanel.set(id, []);
+      controlsByPanel.get(id).push(toggle);
+    }
+  });
+  for (const [id, controls] of controlsByPanel) {
+    const panel = document.getElementById(id);
+    if (!panel) continue;
+    const update = () => { panel.hidden = !controls.some((toggle) => toggle.checked); };
+    controls.forEach((toggle) => toggle.addEventListener("change", update));
+    update();
+  }
+}
+
 function bindCommon(root = document) {
   bindFields(root);
+  bindTogglePanels(root);
   bindPagers(root);
   decorateNativeSelects(root);
   $$('[data-refresh-status]', root).forEach((button) => button.addEventListener("click", () => runLocalRefresh(refreshActiveTaskPanels())));
@@ -4905,13 +8458,15 @@ const PAGE_RENDERERS = {
   daily_research: renderDaily,
   past_daily: renderPastDaily,
   trend_tasks: renderTrend,
+  keyword_tracker: renderKeywordTracker,
   reports: renderReports,
   favorites: renderFavorites,
   paper_search: renderPaperSearch,
   keywords: renderKeywords,
   data_sources: renderDataSources,
   scoring: renderScoring,
-  api: renderApi,
+  zotero: renderZotero,
+  api: renderApiWorkspace,
   notifications: renderNotificationsPage,
   advanced: renderAdvancedPage,
   accounts: renderAccounts,
@@ -4919,12 +8474,21 @@ const PAGE_RENDERERS = {
   history_tasks: renderHistory,
   diagnostics: renderDiagnostics,
   analytics: renderAnalytics,
+  mcp: renderMcp,
   logs: renderLogs,
 };
 
+let pageTransition = null;
 async function renderPage(options = {}) {
+  clearMcpSecret();
+  ensureAllowedPage();
   const preserveScroll = Boolean(options.preserveScroll);
+  const pageRoot = $("#page-root");
+  pageTransition?.cancel();
   const scrollTop = preserveScroll ? window.scrollY : 0;
+  // Reset before replacing a long page. Waiting for the response lets the
+  // browser clamp the old scroll position to each intermediate page height.
+  if (!preserveScroll) window.scrollTo({ top: 0, left: 0, behavior: "instant" });
   // A page render owns all of its GET requests.  Abort the prior owner before
   // changing views so a slow SQLite read, report list, or status poll cannot
   // keep consuming the browser connection after the operator has moved on.
@@ -4933,22 +8497,35 @@ async function renderPage(options = {}) {
   clearTimers();
   clearReportHtmlCache();
   SCROLL_SELECT_MODELS.clear();
+  closeLlmModelPicker();
   releasePrettySelectObservers($("#page-root"));
   state.pagedRenderers.clear();
+  if (state.page !== "api") state.pageData.llmUi = undefined;
   if (state.page !== "reports") {
-    state.reportMarkAbortController?.abort();
-    state.reportMarkAbortController = null;
+    state.reportViewerId = "";
+    state.pageData.reportImmersive = false;
   }
+  // A full render replaces the iframe even when the active page stays Reports.
+  state.reportActionAbortController?.abort();
+  state.reportActionAbortController = null;
+  document.body.classList.remove("has-immersive-report");
   setLocation();
   const token = ++state.renderToken;
   const renderer = PAGE_RENDERERS[state.page] || renderDaily;
   try {
-    await renderer(token);
+    const rendered = renderer(token, options);
+    applyLocale(pageRoot);
+    if (!preserveScroll && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      pageTransition = pageRoot.animate([{ opacity: .9 }, { opacity: 1 }], { duration: 150, easing: "ease-out" });
+    }
+    await rendered;
     if (token === state.renderToken) {
       applyLocale($("#page-root"));
       updateConfigurationDirtyIndicator();
       if (preserveScroll) {
-        window.requestAnimationFrame(() => window.scrollTo(0, scrollTop));
+        window.requestAnimationFrame(() => {
+          if (token === state.renderToken) window.scrollTo({ top: scrollTop, left: 0, behavior: "instant" });
+        });
       }
     }
   } catch (error) {
@@ -4964,45 +8541,143 @@ function showApp() {
   $("#auth").hidden = true;
   $("#app").hidden = false;
   renderNavigation();
+  renderSidebarUser();
   updateConfigurationDirtyIndicator();
   applyLocale(document);
   renderVersionStatus();
-  applyTheme();
+  applyAppearance();
   void refreshVersionStatus();
 }
 
-function showAuth(auth) {
+function showStartupError(error) {
+  clearTimers();
+  state.pageRequestController?.abort();
+  state.pageRequestController = null;
+  $("#app").hidden = true;
+  $("#auth").hidden = false;
+  $("#setup-form").hidden = true;
+  $("#login-form").hidden = true;
+  $("#register-form").hidden = true;
+  $("#auth-mode-toggle").hidden = true;
+  $("#auth-title").textContent = "面板暂时无法加载";
+  const hint = $("#auth-hint");
+  hint.textContent = "账户或配置读取失败，请稍后重试。";
+  hint.hidden = false;
+  $("#auth-error").textContent = error.message;
+  $("#auth-retry").hidden = false;
+  applyLocale(document);
+}
+
+function showAuth(auth, mode = "login") {
   $("#app").hidden = true;
   $("#auth").hidden = false;
   $("#auth-error").textContent = "";
-  const setup = $("#setup-form"); const login = $("#login-form");
+  const setup = $("#setup-form");
+  const login = $("#login-form");
+  const register = $("#register-form");
+  const toggle = $("#auth-mode-toggle");
+  const hint = $("#auth-hint");
+  hint.hidden = auth.enabled;
+  hint.textContent = auth.enabled ? "" : "登录验证已关闭，正在进入面板。";
+  setup.hidden = true; login.hidden = true; register.hidden = true; toggle.hidden = true;
+  $("#auth-retry").hidden = true;
   if (!auth.enabled) {
     $("#auth-title").textContent = "内网模式";
-    $("#auth-hint").textContent = "登录验证已关闭，正在进入面板。";
-    setup.hidden = true; login.hidden = true;
-    applyLocale(document);
-    return;
-  }
-  if (!auth.configured) {
+  } else if (!auth.configured) {
     $("#auth-title").textContent = "初始化管理员账户";
-    $("#auth-hint").textContent = "创建本地管理员账户，或在可信内网中跳过登录。";
-    setup.hidden = false; login.hidden = true;
+    setup.hidden = false;
   } else {
-    $("#auth-title").textContent = "登录管理面板";
-    $("#auth-hint").textContent = "使用本机配置的管理员账户登录。";
-    setup.hidden = true; login.hidden = false;
+    const registrationEnabled = auth.guest_registration !== false;
+    const registering = mode === "register" && registrationEnabled;
+    $("#auth-title").textContent = registering ? "注册访客账户" : "登录管理面板";
+    login.hidden = registering; register.hidden = !registering; toggle.hidden = !registrationEnabled;
+    toggle.textContent = registering ? "返回登录" : "注册访客账户";
+    toggle.dataset.mode = registering ? "login" : "register";
+    $("#login-password").value = "";
   }
   applyLocale(document);
 }
 
-async function loadSettings() {
-  state.settings = await api("/api/settings");
+async function registerSubmit(event) {
+  event.preventDefault();
+  const button = $('button[type="submit"]', event.currentTarget);
+  button.disabled = true;
+  try {
+    await api("/api/auth/register", { method: "POST", body: { username: $("#register-username").value } });
+    await requestSession().then(showSession);
+  } catch (error) { $("#auth-error").textContent = error.message; }
+  finally { button.disabled = false; }
+}
+
+function applySettings(settings) {
+  state.settings = settings;
   state.versionStatus = null;
   state.versionCheckedAt = 0;
   state.versionGeneration += 1;
   state.versionRequest = null;
-  $("#version-label").textContent = "现代管理面板";
   renderVersionStatus();
+}
+
+async function reloadConfiguration() {
+  if (!state.settings || !can("configure") || state.configurationOperation) return;
+  if (hasUnsavedConfiguration() && !window.confirm(localeText(
+    "重新加载已保存的配置并放弃当前未保存的更改？",
+    "Reload saved settings and discard the current unsaved changes?",
+  ))) return;
+  const generation = state.sessionGeneration;
+  const snapshot = configurationSnapshot();
+  const trend = state.pageData.trend;
+  const draft = state.draft;
+  draft.reloadLlmEdits = [];
+  setConfigurationOperation("reload");
+  try {
+    const settings = await api("/api/settings", { method: "GET" });
+    if (generation !== state.sessionGeneration) return;
+    applySettings(settings);
+    clearSubmittedConfiguration(snapshot, draft.reloadLlmEdits);
+    draft.reloadLlmEdits = null;
+    if (state.pageData.trend === trend) state.pageData.trend = undefined;
+    updateConfigurationDirtyIndicator();
+    toast("配置已重新加载。", "success");
+    renderNavigation();
+    await renderPage({ preserveScroll: true });
+  } catch (error) {
+    if (!isAbortError(error) && !error.sessionExpired) toast(error.message, "error");
+  } finally {
+    draft.reloadLlmEdits = null;
+    if (generation === state.sessionGeneration) setConfigurationOperation(null);
+  }
+}
+
+function requestSession() {
+  const bootstrap = state.page === "daily_research" ? "daily" : "settings";
+  return api("/api/auth/status", { headers: { "X-ADR-Bootstrap": bootstrap } });
+}
+
+async function showSession({ settings, daily_status: dailyStatus, ...auth }) {
+  const generation = ++state.sessionGeneration;
+  clearReportHtmlCache();
+  state.auth = auth;
+  if (!auth.authenticated) {
+    showAuth(auth);
+    return;
+  }
+  const authority = JSON.stringify([
+    auth.enabled, auth.username, auth.role, auth.settings_authority,
+    Object.keys(auth.capabilities || {}).filter((key) => auth.capabilities[key] === true).sort(),
+  ]);
+  if (authority !== state.draftAuthority) {
+    state.draftAuthority = authority;
+    resetConfigurationDraft();
+    state.pageData = {};
+    state.tables = {};
+  }
+  const current = settings || await api("/api/settings");
+  if (generation !== state.sessionGeneration) return;
+  applySettings(current);
+  setConfigurationOperation(null);
+  showApp();
+  await renderPage({ dailyStatus });
 }
 
 async function loginSubmit(event) {
@@ -5010,73 +8685,124 @@ async function loginSubmit(event) {
   try {
     await api("/api/auth/login", { method: "POST", body: { username: $("#login-username").value, password: $("#login-password").value } });
     $("#login-password").value = "";
-    state.auth = await api("/api/auth/status"); await loadSettings(); showApp(); renderPage();
+    await requestSession().then(showSession);
   } catch (error) { $("#auth-error").textContent = error.message; }
 }
 
 async function setupSubmit(event) {
   event.preventDefault();
   try {
-    await api("/api/auth/setup", { method: "POST", body: { username: $("#setup-username").value, password: $("#setup-password").value, password_confirmation: $("#setup-password-confirmation").value } });
-    state.auth = await api("/api/auth/status"); await loadSettings(); showApp(); renderPage();
+    await api("/api/auth/setup", { method: "POST", body: { username: $("#setup-username").value, password: $("#setup-password").value, password_confirmation: $("#setup-password-confirmation").value, setup_token: $("#setup-token").value } });
+    $("#setup-token").value = "";
+    await requestSession().then(showSession);
   } catch (error) { $("#auth-error").textContent = error.message; }
 }
 
 async function skipAuth() {
   if (!window.confirm("确认跳过登录？仅建议在可信内网使用。")) return;
-  try { await api("/api/auth/setup", { method: "POST", body: { action: "skip" } }); state.auth = await api("/api/auth/status"); await loadSettings(); showApp(); renderPage(); } catch (error) { $("#auth-error").textContent = error.message; }
+  try {
+    await api("/api/auth/setup", { method: "POST", body: { action: "skip", setup_token: $("#setup-token").value } });
+    $("#setup-token").value = "";
+    await requestSession().then(showSession);
+  } catch (error) { $("#auth-error").textContent = error.message; }
 }
 
 async function logout() {
+  state.sessionGeneration += 1;
+  state.renderToken += 1;
+  clearMcpSecret();
   await api("/api/auth/logout", { method: "POST", body: {} }).catch(() => null);
   clearTimers(); window.location.reload();
 }
 
+function handleSaveShortcut(event) {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== "s"
+    || event.isComposing || event.keyCode === 229) return;
+  const button = $("#save-button");
+  if (!state.settings || !can("configure") || $("#app").hidden || !button || button.hidden) return;
+  event.preventDefault();
+  // Route through the same button as pointer input, including its busy state
+  // and error handling. Holding the shortcut must not send repeated saves.
+  if (!event.repeat && !button.disabled) button.click();
+}
+
 async function initialize() {
   readLocation();
+  setSidebarCollapsed(window.innerWidth <= 820);
+  window.matchMedia("(max-width: 820px)").addEventListener("change", (event) => setSidebarCollapsed(event.matches));
+  $("#brand-toggle").addEventListener("click", () => {
+    setSidebarCollapsed(!$("#app").classList.contains("is-sidebar-collapsed"));
+  });
   $("#login-form").addEventListener("submit", loginSubmit);
+  $("#auth-retry").addEventListener("click", () => window.location.reload());
   $("#setup-form").addEventListener("submit", setupSubmit);
+  $("#register-form").addEventListener("submit", registerSubmit);
+  $("#auth-mode-toggle").addEventListener("click", (event) => showAuth(state.auth, event.currentTarget.dataset.mode));
   $("#skip-auth-button").addEventListener("click", skipAuth);
   $("#language-button").addEventListener("click", () => { void toggleLanguage(); });
   $("#theme-button").addEventListener("click", toggleTheme);
   $("#palette-button").addEventListener("click", togglePalette);
+  $("#glass-button").addEventListener("click", toggleGlass);
   $("#logout-button").addEventListener("click", logout);
-  $("#save-button").addEventListener("click", () => saveAll(true));
-  $("#reload-button").addEventListener("click", async () => { try { await loadSettings(); state.draft = { config: {}, env: {}, clearEnv: new Set() }; state.configurationDirty = false; state.pageData.sources = undefined; updateConfigurationDirtyIndicator(); toast("配置已重新加载。", "success"); renderPage(); } catch (error) { toast(error.message, "error"); } });
+  // saveAll reports failures in a toast and retains the draft. Consume the
+  // rejection here; callers that chain further actions still need it thrown.
+  $("#save-button").addEventListener("click", () => { void saveAll(true).catch(() => {}); });
+  window.addEventListener("keydown", handleSaveShortcut);
+  $("#reload-button").addEventListener("click", reloadConfiguration);
   $("#restart-worker-button").addEventListener("click", async (event) => {
-    if (!window.confirm("确认请求重启研究容器？正在运行的任务会由容器重启策略处理。")) return;
+    if (!window.confirm("确认请求重启研究容器？重启会等正在运行的任务完成。")) return;
+    const button = event.currentTarget;
+    button.disabled = true;
     try {
-      event.currentTarget.disabled = true;
       await api("/api/system/restart-worker", { method: "POST", body: {} });
-      toast("已发送研究容器重启请求，正在刷新面板状态。", "success");
-      clearTimers();
-      window.setTimeout(() => window.location.reload(), 650);
+      toast("已请求重启研究容器。运行中的任务完成后会自动重启。", "success");
     } catch (error) {
-      event.currentTarget.disabled = false;
       toast(error.message, "error");
+    } finally {
+      button.disabled = false;
     }
   });
-  window.addEventListener("hashchange", () => { readLocation(); renderNavigation(); renderPage(); });
+  window.addEventListener("hashchange", () => {
+    readLocation();
+    if (state.auth?.authenticated) {
+      renderNavigation();
+      renderPage();
+    }
+  });
+  window.addEventListener("pagehide", clearMcpSecret);
   document.addEventListener("visibilitychange", handleVisibilityChange);
   // 与原生下拉一致：点击面板外部时收起所有展开的自定义下拉。
   document.addEventListener("click", (event) => {
-    $$(".pretty-select-dropdown[open], .tag-select-dropdown[open], .scroll-select[open]").forEach((dropdown) => {
+    $$(".pretty-select-dropdown[open], .tag-select-dropdown[open], .scroll-select[open], .table-action-menu[open]").forEach((dropdown) => {
       if (!dropdown.contains(event.target)) dropdown.open = false;
     });
+    if (openLlmModelPicker && !$('[data-model-combobox]', openLlmModelPicker).contains(event.target)) closeLlmModelPicker();
   });
+  window.addEventListener("resize", scheduleLlmModelPosition);
+  // Observe the natural tab position instead of measuring layout on every scroll.
+  new IntersectionObserver((entries) => {
+    // Several crossings can arrive in one task; only the latest position
+    // describes whether the native sticky strip is currently pinned.
+    const entry = entries[entries.length - 1];
+    $(".top-tabs-shell").classList.toggle("is-stuck", !entry.isIntersecting && entry.boundingClientRect.top < 1);
+  }, { rootMargin: "-1px 0px 0px 0px" }).observe($(".top-tabs-sentinel"));
+  new ResizeObserver(() => {
+    positionTabIndicator();
+    centerActiveNavigationItem($("#top-tabs"), ".top-tab.is-active");
+  }).observe($("#top-tabs"));
+  document.fonts.ready.then(positionTabIndicator);
+  document.addEventListener("scroll", scheduleLlmModelPosition, { capture: true, passive: true });
+  window.visualViewport?.addEventListener("resize", scheduleLlmModelPosition);
+  window.visualViewport?.addEventListener("scroll", scheduleLlmModelPosition);
   try {
-    applyTheme();
-    // Start authentication immediately. Chinese is already embedded in the
-    // document, so the large shared catalogue is non-critical; English still
-    // loads it in parallel with the auth round trip.
-    const authRequest = api("/api/auth/status");
-    if (state.language === "en") await loadTranslations().catch(() => null);
-    state.auth = await authRequest;
-    if (!state.auth.authenticated) { showAuth(state.auth); warmTranslations(); return; }
-    await loadSettings(); showApp(); renderPage(); warmTranslations();
+    applyAppearance();
+    // English loads its catalogues while the authenticated data is in flight.
+    const authRequest = requestSession();
+    const translations = state.language === "en" ? loadTranslations() : null;
+    const [session] = await Promise.all([authRequest, translations]);
+    await showSession(session);
   } catch (error) {
-    showAuth({ configured: false, enabled: true });
-    $("#auth-hint").textContent = localizedString(error.message);
+    if (!error.sessionExpired) showStartupError(error);
   }
 }
 

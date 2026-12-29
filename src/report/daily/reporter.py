@@ -28,7 +28,7 @@ from scoring_policy import (
     ranking_score_for,
     uses_core_relevance_v2,
 )
-from utils.safe_markdown import markdown_table_cell, markdown_text
+from utils.safe_markdown import markdown_table_cell, markdown_text, normalize_latex_math_delimiters
 from utils.deep_analysis_contract import (
     FULL_TEXT_TLDR_FIELD,
     analysis_source_label,
@@ -39,6 +39,8 @@ from utils.text_language import has_chinese_text
 from utils.source_registry import source_display_names
 from .modules.base_module import FormatHelper
 from .modules.renderers import ModuleRendererFactory
+from utils.report_publication import ReportPublication
+from .manifest import build_source_manifest, write_manifest
 
 logger = logging.getLogger(__name__)
 
@@ -59,11 +61,14 @@ SOURCE_DISPLAY_NAMES = {
     "prx": "Physical Review X",
     "prxq": "PRX Quantum",
     "rmp": "Reviews of Modern Physics",
+    "jcap": "Journal of Cosmology and Astroparticle Physics",
     "nature": "Nature",
     "nature_physics": "Nature Physics",
     "nature_communications": "Nature Communications",
+    "nature_astronomy": "Nature Astronomy",
     "science": "Science",
     "science_advances": "Science Advances",
+    "science_bulletin": "Science Bulletin",
     "npj_quantum_information": "npj Quantum Information",
     "quantum": "Quantum",
     "new_journal_of_physics": "New Journal of Physics",
@@ -186,6 +191,9 @@ class Reporter:
         token_usage: Optional[Dict[str, Any]] = None,
         report_kind: str = "daily",
         report_timestamp: Optional[datetime] = None,
+        run_id: Optional[str] = None,
+        run_mode: Optional[str] = None,
+        publication: Optional[ReportPublication] = None,
     ) -> Dict[str, Path]:
         """
         按数据源生成分开的报告。
@@ -196,6 +204,9 @@ class Reporter:
             analyses_by_source: {数据源: 深度分析列表}（可选）
             report_kind: "daily"（每日报告）或 "supplement"（补充报告）
             report_timestamp: 报告时间戳（过去日期补跑时指定；缺省为当前时间）
+            run_id: 持久化运行 ID（manifest 契约用于关联 daily_runs）
+            run_mode: 运行类型（daily/supplement/backfill）
+            publication: 暂存文件并在 SQLite 提交后发布
 
         返回:
             Dict[str, Path]: {数据源: 报告文件路径}
@@ -234,6 +245,7 @@ class Reporter:
                 try:
                     report_paths[source] = self._generate_single_source_report(
                         filepath=filepath,
+                        write_path=publication.stage_path(filepath) if publication else None,
                         source=source,
                         display_name=display_name,
                         papers=report_papers,
@@ -264,6 +276,7 @@ class Reporter:
                 try:
                     report_paths[f"{source}_html"] = self._generate_html_report(
                         filepath=html_filepath,
+                        write_path=publication.stage_path(html_filepath) if publication else None,
                         source=source,
                         display_name=display_name,
                         papers=report_papers,
@@ -284,6 +297,51 @@ class Reporter:
                         f"[{source}] HTML 报告生成失败 ({html_filepath}): {exc}"
                     ) from exc
 
+            # 生成机器可读 manifest（跨项目契约，schema v1.0）
+            # 失败不影响报告与通知。
+            passing_score = settings.calculate_passing_score(
+                sum(keywords_dict.values())
+            )
+            for paper in papers:
+                score_response = paper.get("score_response")
+                if uses_core_relevance_v2(score_response):
+                    threshold = qualification_threshold_for(score_response)
+                    if threshold > 0:
+                        passing_score = threshold
+                    break
+            manifest_mode = run_mode or report_kind
+            if manifest_mode == "daily":
+                # Preserve the v1.0 value for ordinary daily reports; only
+                # supplement/backfill runs change the downstream-visible mode.
+                manifest_mode = "daily_research"
+            try:
+                manifest = build_source_manifest(
+                    mode=manifest_mode,
+                    run_id=run_id or timestamp,
+                    timestamp=generated_at.strftime("%Y-%m-%d %H:%M:%S"),
+                    source=source,
+                    display_name=display_name,
+                    date=generated_at.strftime("%Y-%m-%d"),
+                    scan_days=getattr(settings, "SEARCH_DAYS", None),
+                    passing_score=passing_score,
+                    keywords_dict=keywords_dict,
+                    papers=papers,
+                    analyses=analyses,
+                    token_usage=token_usage,
+                    md_path=report_paths.get(source),
+                    html_path=report_paths.get(f"{source}_html"),
+                    project_root=settings.PROJECT_ROOT,
+                )
+                manifest_dir = self._report_directory(report_kind, "manifest", source)
+                manifest_path = manifest_dir / self._report_filename(
+                    source, timestamp, ".json", report_kind
+                )
+                write_manifest(publication.stage_path(manifest_path) if publication else manifest_path, manifest)
+                report_paths[f"{source}_manifest"] = manifest_path
+                logger.info(f"[{source}] manifest 已生成: {manifest_path}")
+            except Exception as exc:
+                logger.warning(f"[{source}] manifest 生成失败（不影响报告）: {exc}")
+
         return report_paths
 
     def _generate_single_source_report(
@@ -301,6 +359,7 @@ class Reporter:
         token_usage: Optional[Dict[str, Any]] = None,
         report_kind: str = "daily",
         generated_at: Optional[datetime] = None,
+        write_path: Optional[Path] = None,
     ) -> Path:
         """生成单个数据源的报告"""
         generated_at = generated_at or datetime.now()
@@ -452,7 +511,7 @@ class Reporter:
             lines.append("")
 
         try:
-            self._write_text_atomic(filepath, "\n".join(lines))
+            self._write_text_atomic(write_path or filepath, "\n".join(lines))
             logger.info(f"  - 总论文数: {total_papers}")
             logger.info(f"  - 及格论文: {qualified_count}")
             if has_deep_analysis:
@@ -699,6 +758,7 @@ class Reporter:
         token_usage: Optional[Dict[str, Any]] = None,
         report_kind: str = "daily",
         generated_at: Optional[datetime] = None,
+        write_path: Optional[Path] = None,
     ) -> Path:
         """生成 HTML 格式报告"""
         html_path = filepath
@@ -734,23 +794,10 @@ class Reporter:
         parts.append('<meta name="viewport" content="width=device-width,initial-scale=1">')
         parts.append(f"<title>{h(display_name)} Report {today}{title_suffix}</title>")
         parts.append(f"<style>{self._get_report_css()}</style>")
-        # KaTeX 数学公式渲染
-        parts.append(
-            '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" '
-            'crossorigin="anonymous">'
-        )
-        parts.append(
-            '<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" '
-            'crossorigin="anonymous"></script>'
-        )
-        parts.append(
-            '<script defer '
-            'src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js" '
-            'crossorigin="anonymous" '
-            'onload="renderMathInElement(document.body, {'
-            'delimiters: [{left:\'$$\',right:\'$$\',display:true},{left:\'$\',right:\'$\',display:false}]'
-            '})"></script>'
-        )
+        # KaTeX 数学公式渲染（与 WebUI 本地内置 0.19.1 版本及 SRI 校验保持一致）
+        from utils.html_report_templates import DEFAULT_KATEX_HEAD_HTML
+
+        parts.append(DEFAULT_KATEX_HEAD_HTML)
         parts.append("</head><body>")
 
         # 标题
@@ -775,12 +822,12 @@ class Reporter:
             )
 
         # 统计栏
-        parts.append('<div class="stats-bar">')
+        parts.append('<div class="stats-bar stats-bar-daily">')
         parts.append(
             f'<div class="stat"><div class="num">{total_papers}</div><div class="label">Total</div></div>'
         )
         parts.append(
-            f'<div class="stat"><div class="num">{qualified_count}</div><div class="label">Qualified</div></div>'
+            f'<div class="stat stat-qualified"><div class="num">{qualified_count}</div><div class="label">Qualified</div></div>'
         )
         if has_deep_analysis:
             parts.append(
@@ -788,7 +835,7 @@ class Reporter:
             )
         pct = (qualified_count / total_papers * 100) if total_papers else 0
         parts.append(
-            f'<div class="stat"><div class="num">{pct:.0f}%</div><div class="label">Pass Rate</div></div>'
+            f'<div class="stat stat-pass-rate"><div class="num">{pct:.0f}%</div><div class="label">Pass Rate</div></div>'
         )
         parts.append("</div>")
 
@@ -804,7 +851,7 @@ class Reporter:
             is_qual = sr.is_qualified
             cls = "pass" if is_qual else "fail"
             badge_text = "PASS" if is_qual else "FAIL"
-            url = safe_http_url(paper.get("url", ""))
+            url = safe_http_url(paper.get("url", ""), prefer_https=True)
             title = paper.get("title", "Unknown")
             paper_meta = paper.get("paper_metadata")
 
@@ -844,6 +891,12 @@ class Reporter:
                 parts.append(
                     f'<div class="field"><span class="field-label">Score:</span> '
                     f'<span class="score">{sr.total_score:.1f}</span> / {passing_score:.1f}</div>'
+                )
+            zotero_adjustment = getattr(sr, "zotero_ranking_adjustment", 0.0) or 0.0
+            if zotero_adjustment:
+                parts.append(
+                    '<div class="field"><span class="field-label">Zotero ranking adjustment:</span> '
+                    f'{zotero_adjustment:+.1f} | Ranking: {ranking_score_for(sr):.1f}</div>'
                 )
             authors = paper_meta.get_authors_string() if paper_meta else paper.get("authors", "")
             parts.append(
@@ -909,8 +962,9 @@ class Reporter:
             abstract_cn = paper.get("abstract_cn", "")
             if abstract_cn:
                 parts.append("<details open><summary>摘要翻译</summary>")
+                translation = self._hm(normalize_latex_math_delimiters(str(abstract_cn)))
                 parts.append(
-                    f'<div class="analysis-content"><p>{self._hm(abstract_cn)}</p></div></details>'
+                    f'<div class="analysis-content"><p>{translation}</p></div></details>'
                 )
 
             # 摘要原文（可折叠）
@@ -1056,9 +1110,16 @@ class Reporter:
             )
 
         parts.append("</body></html>")
+        html_content = "\n".join(parts)
+        if settings.html_report_template_version() == "v2":
+            from utils.html_report_templates import convert_report_html
+
+            html_content, _, _ = convert_report_html(
+                html_content, "v2", path=html_path
+            )
 
         try:
-            self._write_text_atomic(html_path, "\n".join(parts))
+            self._write_text_atomic(write_path or html_path, html_content)
             logger.info(f"[{source}] HTML 报告已生成: {html_path}")
             return html_path
         except Exception as e:

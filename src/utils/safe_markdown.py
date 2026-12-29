@@ -23,6 +23,21 @@ _MARKDOWN_URL_SAFE_CHARACTERS = ":/?#[]@!$&'*+,;=%"
 _LINE_PREFIX = re.compile(r"^(\s{0,3})([#>+\-=]|\d+\.)(?=\s|$)")
 _BACKTICK_SENTINEL = "\x00markdown-backtick\x00"
 
+# Some translations double the backslashes around a formula and retain the
+# original backslashes in its TeX commands.
+LATEX_MATH_SPAN = re.compile(
+    r"(?<!\\)\\{1,2}\((?P<tex_inline>(?:\\(?!\\?[()])[^\n]|[^\\\n])*?)\\{1,2}\)"
+    r"|(?<!\\)\\{1,2}\[(?P<tex_display>[\s\S]*?)(?<!\\)\\{1,2}\]"
+    r"|(?<![\\$])\$\$(?!\$)(?P<dollar_display>(?:\\[\s\S]|[^\\$])*?)\$\$(?!\$)"
+    r"|(?<![\\$])\$(?![\s$])(?P<dollar_inline>(?:\\[^\n]|[^\\$\n])+?)(?<!\s)\$(?![\d$])"
+)
+# Keep embedded links and markup escaped in readers without a math extension.
+_UNSAFE_MATH_MARKUP = re.compile(
+    r"<[A-Za-z!?/][^<>]*>|\]\s*[\[(]|\x60|[\x00-\x08\x0b-\x1f]"
+    r"|^[ \t]{0,3}(?:#{1,6}|>|[-+*]|\d+[.)])(?=\s|$)",
+    re.MULTILINE,
+)
+
 
 class MarkdownFragment(str):
     """A Markdown fragment produced by this module, rather than external text."""
@@ -72,6 +87,47 @@ def markdown_text(value: object, *, multiline: bool = True) -> str:
     return html.escape(markdown_escaped, quote=True).replace(_BACKTICK_SENTINEL, "&#96;")
 
 
+def normalize_latex_math_delimiters(text: str) -> str:
+    """Use KaTeX-compatible dollar delimiters for paired TeX expressions."""
+    def normalize(match: re.Match[str]) -> str:
+        kind = match.lastgroup
+        if not kind.startswith("tex_"):
+            return match[0]
+        expression = match[kind].strip()
+        if not expression:
+            return match[0]
+        delimiter = "$$" if kind == "tex_display" else "$"
+        return f"{delimiter}{expression}{delimiter}"
+
+    return LATEX_MATH_SPAN.sub(normalize, text)
+
+
+def markdown_math_text(value: object) -> MarkdownFragment:
+    """Escape prose and preserve TeX in explicitly delimited math."""
+    if value is None:
+        return MarkdownFragment("")
+    source = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    parts = []
+    end = 0
+    for match in LATEX_MATH_SPAN.finditer(source):
+        kind = match.lastgroup
+        expression = match[kind].strip()
+        if not expression or _UNSAFE_MATH_MARKUP.search(expression):
+            continue
+        if kind.endswith("_inline") and match.start() == end and parts and parts[-1].endswith("$"):
+            # Adjacent inline delimiters would otherwise form a dollar run.
+            parts.append(" ")
+        else:
+            parts.append(markdown_text(source[end : match.start()]).replace("$", "&#36;"))
+        if kind.endswith("_display"):
+            parts.append(f"\n\n$$\n{expression}\n$$\n\n")
+        else:
+            parts.append(f"${expression}$")
+        end = match.end()
+    parts.append(markdown_text(source[end:]).replace("$", "&#36;"))
+    return MarkdownFragment("".join(parts))
+
+
 def markdown_table_cell(value: object) -> str:
     """Return a safe one-line Markdown table cell."""
     return markdown_text(value, multiline=False)
@@ -83,7 +139,7 @@ def markdown_link(label: object, url: object) -> MarkdownFragment:
     URL percent-encoding excludes the Markdown-closing parenthesis and spaces,
     so a valid HTTP(S) URL cannot escape the destination portion of the link.
     """
-    safe_url = safe_http_url(url)
+    safe_url = safe_http_url(url, prefer_https=True)
     if not safe_url:
         return MarkdownFragment("")
 

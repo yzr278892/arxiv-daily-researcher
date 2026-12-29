@@ -35,11 +35,14 @@ from utils.config_io import (
     read_config_json,
     write_env,
     write_config_json,
+    rollback_settings_on_error,
+    settings_write_lock,
     build_config_dict,
     flatten_config_dict,
     validate_llm_connection,
 )
 from utils.source_registry import validate_source_definitions
+from utils.llm_providers import is_provider_secret_key
 
 console = Console()
 
@@ -289,7 +292,9 @@ def section_data_sources(existing_config: dict) -> dict:
     section_header(2, "Data Sources", "Select paper sources to monitor")
 
     flat = flatten_config_dict(existing_config) if existing_config else {}
-    current = flat.get("enabled_sources", ["arxiv"])
+    current = set(flat.get("enabled_sources", ["arxiv"]))
+    if flat.get("extra_source_prl_selected"):
+        current.add("prl")
 
     choices = []
     for src in ALL_DATA_SOURCES:
@@ -307,7 +312,10 @@ def section_data_sources(existing_config: dict) -> dict:
         console.print("[yellow]No sources selected, defaulting to 'arxiv'[/]")
         enabled = ["arxiv"]
 
-    result = {"enabled_sources": enabled}
+    result = {
+        "enabled_sources": enabled,
+        "extra_source_prl_selected": "prl" in enabled,
+    }
 
     extra_enabled = questionary.confirm(
         "Enable declarative extra sources?",
@@ -409,6 +417,10 @@ def section_keywords(existing_config: dict) -> dict:
         raise KeyboardInterrupt
     keywords = [k.strip() for k in kw_str.split(",") if k.strip()]
 
+    console.print(
+        "[dim]Keeping the current weight preserves saved per-keyword weights. "
+        "A changed weight applies to all entered keywords.[/dim]"
+    )
     weight = questionary.text(
         "Primary keyword weight:",
         default=str(flat.get("primary_keyword_weight", 1.0)),
@@ -417,6 +429,16 @@ def section_keywords(existing_config: dict) -> dict:
     ).ask()
     if weight is None:
         raise KeyboardInterrupt
+    primary_weight = float(weight)
+    previous_weights = {
+        entry["keyword"].strip().casefold(): entry["weight"]
+        for entry in flat.get("primary_keyword_entries", [])
+    }
+    keep_weights = primary_weight == flat.get("primary_keyword_weight", 1.0)
+    primary_entries = [
+        {"keyword": keyword, "weight": previous_weights.get(keyword.casefold(), primary_weight) if keep_weights else primary_weight}
+        for keyword in keywords
+    ]
 
     negative_str = questionary.text(
         "Downweighted keywords (comma-separated; used by the penalty strategy):",
@@ -462,7 +484,8 @@ def section_keywords(existing_config: dict) -> dict:
 
     return {
         "primary_keywords": keywords,
-        "primary_keyword_weight": float(weight),
+        "primary_keyword_weight": primary_weight,
+        "primary_keyword_entries": primary_entries,
         "negative_keyword_entries": negative_entries,
         "enable_reference_extraction": enable_ref,
         "research_context": context,
@@ -893,6 +916,8 @@ def show_summary(env_values: dict, config_values: dict):
         secret_keys = {f[0] for f in ENV_FIELDS_LOOKUP if f[2]}
 
         for key, value in sorted(env_values.items()):
+            if is_provider_secret_key(key):
+                continue
             if key in secret_keys:
                 env_table.add_row(key, mask_secret(value))
             else:
@@ -978,8 +1003,15 @@ def main():
         all_config_flat = {}
 
         # Section 1: LLM
-        llm_env = section_llm(existing_env)
-        all_env.update(llm_env)
+        if existing_config.get("llm_workspace") is not None:
+            section_header(1, "LLM Configuration", "Saved LLM workspace detected")
+            console.print(
+                "[dim]Manage model providers, role assignments and model parameters "
+                "in WebUI: Configuration → API. This wizard preserves the saved "
+                "workspace and its credentials.[/dim]"
+            )
+        else:
+            all_env.update(section_llm(existing_env))
 
         # Section 2: Data Sources
         ds_cfg = section_data_sources(existing_config)
@@ -1018,18 +1050,15 @@ def main():
         ).ask()
 
         if write_confirm:
-            # Build the full config dict from flat values
-            # Start from existing config as base, then override with wizard values
-            existing_flat = flatten_config_dict(existing_config) if existing_config else {}
-            existing_flat.update(all_config_flat)
-
-            config_dict = build_config_dict(**existing_flat)
-            write_config_json(config_dict)
+            with settings_write_lock(DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
+                existing_flat = flatten_config_dict(read_config_json(), include_implicit_paths=False)
+                existing_flat.update(all_config_flat)
+                config_dict = build_config_dict(**existing_flat)
+                merged_env = {**read_env(), **all_env}
+                with rollback_settings_on_error(DEFAULT_CONFIG_PATH, DEFAULT_ENV_PATH):
+                    write_config_json(config_dict)
+                    write_env(merged_env)
             console.print(f"  [green]Saved:[/] {DEFAULT_CONFIG_PATH}")
-
-            # Merge env: preserve existing values, override with wizard values
-            merged_env = {**existing_env, **all_env}
-            write_env(merged_env)
             console.print(f"  [green]Saved:[/] {DEFAULT_ENV_PATH}")
 
             console.print()

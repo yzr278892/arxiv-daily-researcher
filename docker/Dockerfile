@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # 统一多阶段构建：`--target worker` 或 `--target webui`。
 # 两个目标共享 slim 基底 + 公共依赖层（L2），各自的独有依赖只装一份；
-# 构建后剥离 __pycache__（L1）。两个镜像合计比拆分前明显更省磁盘。
+# 构建时生成 Python 字节码，运行用户读取镜像内的缓存。
 
 # ==================== 公共层：基底 + 时区 + 共享 Python 依赖 ====================
 FROM python:3.12-slim AS common
@@ -33,28 +33,26 @@ RUN groupadd --gid 1000 adr && \
 COPY docker/runtime-user.sh /usr/local/bin/adr-runtime-user.sh
 RUN chmod 0755 /usr/local/bin/adr-runtime-user.sh
 
-RUN --mount=type=cache,target=/root/.cache/pip \
+RUN --mount=type=cache,target=/app/.cache/pip \
     pip install \
       json5==0.13.0 requests==2.32.5 'webdavclient3>=3.14.0' && \
-    find /usr/local/lib/python3.12 -name '__pycache__' -type d -prune -exec rm -rf {} +
+    python -m compileall -q -x '/site-packages/' /usr/local/lib/python3.12
 
 # ==================== Worker 依赖层 ====================
 FROM common AS worker-deps
 
 COPY requirements-core.txt .
-RUN --mount=type=cache,target=/root/.cache/pip \
+RUN --mount=type=cache,target=/app/.cache/pip \
     pip install \
-      -r requirements-core.txt && \
-    find /usr/local/lib/python3.12 -name '__pycache__' -type d -prune -exec rm -rf {} +
+      -r requirements-core.txt
 
 # ==================== WebUI 依赖层 ====================
 FROM common AS webui-deps
 
 COPY requirements-webui.txt .
-RUN --mount=type=cache,target=/root/.cache/pip \
+RUN --mount=type=cache,target=/app/.cache/pip \
     pip install \
-      -r requirements-webui.txt && \
-    find /usr/local/lib/python3.12 -name '__pycache__' -type d -prune -exec rm -rf {} +
+      -r requirements-webui.txt
 
 # ==================== Worker 最终镜像（target: worker） ====================
 FROM worker-deps AS worker
@@ -78,12 +76,18 @@ COPY src/report/ ./src/report/
 COPY src/scoring_policy.py ./src/
 COPY src/sources/ ./src/sources/
 COPY src/utils/ ./src/utils/
-RUN touch ./src/__init__.py
 COPY .env.example ./
 COPY configs/ ./configs/
 
+# 镜像内的应用文件必须能由映射后的运行用户读取。
+RUN touch ./src/__init__.py && \
+    chmod -R a+rX main.py VERSION* .env.example src configs && \
+    python -m compileall -q main.py src
+
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
+COPY docker/arxiv-collector-entrypoint.sh /arxiv-collector-entrypoint.sh
+RUN chmod 0755 /arxiv-collector-entrypoint.sh
 
 RUN mkdir -p /app/data/reports/daily_research/markdown \
              /app/data/reports/daily_research/html \
@@ -108,26 +112,43 @@ FROM webui-deps AS webui
 
 LABEL description="ArXiv Daily Researcher - modern management WebUI"
 
-COPY src/utils/config_io.py ./src/utils/
+COPY src/utils/config_io.py src/utils/request_identity.py ./src/utils/
+COPY src/utils/runtime_settings.py ./src/utils/
+COPY src/utils/llm_protocol.py src/utils/llm_parameters.py src/utils/llm_endpoint_capabilities.py ./src/utils/
+COPY src/utils/secret_redaction.py ./src/utils/
+COPY src/utils/llm_proxy.py ./src/utils/
+COPY src/utils/subscription_state.py ./src/utils/
+COPY src/utils/subscription_siwc.py ./src/utils/
+COPY src/utils/llm_request_budget.py ./src/utils/
+COPY src/utils/llm_health.py ./src/utils/
+COPY src/utils/llm_providers.py src/utils/llm_model_catalog.py ./src/utils/
 COPY src/utils/history_maintenance.py ./src/utils/
+COPY src/utils/supplement_report_migration.py ./src/utils/
+COPY src/utils/html_report_styles.py src/utils/html_report_templates.py ./src/utils/
 COPY src/utils/backup.py ./src/utils/
-COPY src/utils/daily_research_store.py ./src/utils/
+COPY src/utils/daily_research_store.py src/utils/daily_research_store_schema.py ./src/utils/
+COPY src/utils/paper_search_index.py ./src/utils/
 COPY src/utils/legacy_history.py ./src/utils/
 COPY src/utils/run_lock.py ./src/utils/
 COPY src/utils/safe_url.py ./src/utils/
 COPY src/utils/safe_markdown.py ./src/utils/
 COPY src/utils/source_registry.py ./src/utils/
 COPY src/utils/updater.py ./src/utils/
-COPY src/utils/webdav_sync.py ./src/utils/
+COPY src/utils/webdav_sync.py src/utils/report_publication.py ./src/utils/
 COPY src/utils/webui_trigger.py ./src/utils/
+COPY src/utils/trend_request.py ./src/utils/
+COPY src/utils/zotero.py ./src/utils/
 COPY src/utils/container_health.py ./src/utils/
+COPY src/utils/arxiv_request.py src/utils/arxiv_cache.py src/utils/arxiv_collector.py src/utils/arxiv_client.py ./src/utils/
 COPY src/modern_webui/ ./src/modern_webui/
 COPY src/notifications/ ./src/notifications/
 COPY VERSION* ./
 COPY .env.example ./
 COPY configs/ ./configs/
 
-RUN touch ./src/__init__.py ./src/utils/__init__.py
+RUN touch ./src/__init__.py ./src/utils/__init__.py && \
+    chmod -R a+rX VERSION* .env.example src configs && \
+    python -m compileall -q src
 
 RUN mkdir -p /app/data /app/logs /app/.modern-webui && \
     chown -R adr:adr /app/data /app/logs /app/.modern-webui

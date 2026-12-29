@@ -45,8 +45,8 @@ def _check_writable_directory(path: Path) -> None:
         raise ContainerHealthError(f"directory is not writable: {path}: {exc}") from exc
 
 
-def _check_sqlite(path: Path) -> None:
-    """Run a bounded read-only quick check when a configured database exists."""
+def _check_sqlite(path: Path, *, full: bool = True) -> None:
+    """Check database readability, optionally scanning every page for integrity."""
     path = Path(path)
     _check_writable_directory(path.parent)
     if not path.exists():
@@ -55,11 +55,16 @@ def _check_sqlite(path: Path) -> None:
         uri = f"file:{path.resolve().as_posix()}?mode=ro"
         with sqlite3.connect(uri, uri=True, timeout=5) as connection:
             connection.execute("PRAGMA busy_timeout=5000")
-            row = connection.execute("PRAGMA quick_check").fetchone()
+            # A schema read checks the database header without scanning the
+            # growing paper history on every WebUI liveness probe. The busy
+            # timeout only bounds lock waits, not a full integrity scan.
+            query = "PRAGMA quick_check" if full else "SELECT name FROM sqlite_master LIMIT 1"
+            row = connection.execute(query).fetchone()
     except sqlite3.Error as exc:
         raise ContainerHealthError(f"SQLite check failed: {path}: {exc}") from exc
-    result = str(row[0] if row else "").strip().lower()
-    _require(result == "ok", f"SQLite quick_check failed: {path}: {result or 'empty result'}")
+    if full:
+        result = str(row[0] if row else "").strip().lower()
+        _require(result == "ok", f"SQLite quick_check failed: {path}: {result or 'empty result'}")
 
 
 def _process_named(name: str) -> bool:
@@ -148,8 +153,8 @@ def _drop_to_runtime_user(user_name: str = "adr") -> None:
 
 
 def _check_worker_processes(runtime_user: str) -> None:
-    if os.environ.get("MODE", "cron").strip().lower() == "manual":
-        return
+    # Manual mode still runs the opted-in Zotero weekly tick; its crontab
+    # contains no daily research or other user-deployment schedules.
     _require(_process_named("cron"), "cron daemon is not running")
     try:
         account = pwd.getpwnam(runtime_user)
@@ -199,6 +204,7 @@ def _worker_checks(runtime_user: str, *, full: bool = False) -> None:
         "modes.history_omission_scan",
         "modes.legacy_import",
         "modes.trend_research",
+        "modes.zotero_keyword_sync",
         "notifications",
         "utils.backup",
         "utils.webdav_sync",
@@ -219,26 +225,27 @@ def _worker_checks(runtime_user: str, *, full: bool = False) -> None:
     for database in {Path(settings.DAILY_RESEARCH_DB_PATH), Path(settings.KEYWORD_DB_PATH)}:
         _check_sqlite(database)
     _check_lock_files(data_dir)
-    _check_trigger_consumer(data_dir)
+    _check_trigger_consumer(PROJECT_ROOT / "data")
 
 
 def _webui_paths(config: dict) -> tuple[Path, Path, set[Path]]:
-    paths = config.get("paths") if isinstance(config.get("paths"), dict) else {}
-    daily = config.get("daily_research") if isinstance(config.get("daily_research"), dict) else {}
-    raw_data = paths.get("data_dir", "data")
-    data_dir = (PROJECT_ROOT / str(raw_data)).resolve()
-    raw_db = daily.get("db_path", "data/daily_research/daily_research.db")
-    database = (PROJECT_ROOT / str(raw_db)).resolve()
+    from utils.config_io import resolve_storage_path, storage_path_settings
+
+    paths = storage_path_settings(config)
+    data_dir = resolve_storage_path(PROJECT_ROOT, "data_dir", paths["data_dir"])
+    database = resolve_storage_path(
+        PROJECT_ROOT, "daily_research_db_path", paths["daily_research_db_path"]
+    )
     return data_dir, database, {data_dir, PROJECT_ROOT / "logs", PROJECT_ROOT / "configs"}
 
 
-def _webui_checks(url: str, runtime_user: str) -> None:
+def _webui_checks(url: str, runtime_user: str, *, full: bool = False) -> None:
     _drop_to_runtime_user(runtime_user)
     from utils.config_io import read_config_json, read_env
 
     config = read_config_json()
     read_env()
-    data_dir, database, directories = _webui_paths(config)
+    _, database, directories = _webui_paths(config)
     for directory in directories:
         _check_writable_directory(directory)
     # A fresh installation has no SQLite file yet.  The modern WebUI can be
@@ -253,8 +260,9 @@ def _webui_checks(url: str, runtime_user: str) -> None:
         raise ContainerHealthError(
             f"database directory cannot be initialized: {database.parent}: {exc}"
         ) from exc
-    _check_sqlite(database)
-    _check_writable_directory(data_dir / "run" / "webui_triggers")
+    _check_sqlite(database, full=full)
+    # The watcher and WebUI share a stable control queue on the Docker data mount.
+    _check_writable_directory(PROJECT_ROOT / "data" / "run" / "webui_triggers")
     try:
         with urllib.request.urlopen(url, timeout=5) as response:
             body = response.read(64).decode("utf-8", errors="replace").strip().lower()
@@ -270,7 +278,7 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--full",
         action="store_true",
-        help="run Worker imports and SQLite checks in addition to the liveness probe",
+        help="run SQLite integrity scans and, for Worker, module and lock diagnostics",
     )
     parser.add_argument(
         "--url",
@@ -286,7 +294,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.mode == "worker":
             _worker_checks(args.runtime_user, full=args.full)
         else:
-            _webui_checks(args.url, args.runtime_user)
+            _webui_checks(args.url, args.runtime_user, full=args.full)
     except Exception as exc:
         print(json.dumps({"healthy": False, "error": str(exc)}, ensure_ascii=True))
         return 1

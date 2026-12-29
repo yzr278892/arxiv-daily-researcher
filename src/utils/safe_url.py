@@ -7,19 +7,23 @@ import socket
 from urllib.parse import urlsplit
 
 
-def safe_http_url(value: object) -> str:
+def safe_http_url(value: object, *, prefer_https: bool = False) -> str:
     """Return a normalized HTTP(S) URL, or an empty string when unsafe.
 
     Paper metadata and LLM-derived content are external input.  HTML escaping
     an attribute prevents quote injection but does not make a ``javascript:``
     or ``data:`` URL safe to follow, so report and notification renderers must
     validate the scheme before creating a link.
+
+    ``prefer_https`` is intended for rendered links only: it upgrades an
+    absolute HTTP URL to HTTPS.  Download and service-endpoint callers keep the
+    original scheme because a self-hosted or legacy host may not serve TLS.
     """
     if value is None:
         return ""
 
     url = str(value).strip()
-    if not url or any(ord(character) < 0x20 for character in url):
+    if not url or "\\" in url or any(ord(character) < 0x20 for character in url):
         return ""
 
     try:
@@ -29,7 +33,21 @@ def safe_http_url(value: object) -> str:
 
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         return ""
+    if prefer_https and parsed.scheme.lower() == "http":
+        return parsed._replace(scheme="https").geturl()
     return url
+
+
+def normalize_paper_display_url(value: object) -> str:
+    """Normalize a paper landing URL for storage and display.
+
+    New paper records should not persist ``http://`` links that browsers may
+    block or warn about.  Non-HTTP values are returned unchanged so an unusual
+    source URL is not silently dropped; renderers still validate the scheme.
+    """
+    raw = str(value or "").strip()
+    normalized = safe_http_url(raw, prefer_https=True)
+    return normalized or raw
 
 
 def safe_configured_http_url(value: object, *, allow_query: bool = True) -> str:
@@ -81,16 +99,67 @@ def _numeric_host_address(hostname: str):
         return None
 
 
+def _is_public_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True only when an IP (including IPv4-mapped IPv6) is globally routable."""
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return (
+        address.is_global
+        and not address.is_private
+        and not address.is_loopback
+        and not address.is_link_local
+        and not address.is_multicast
+        and not address.is_reserved
+        and not address.is_unspecified
+    )
+
+
+class UnsafeExternalAddressError(ValueError):
+    """A hostname or its resolved socket addresses are not public."""
+
+
+def resolve_public_address(value: object) -> str:
+    """Resolve one external URL and return a validated public socket address.
+
+    Every returned address is checked, rather than letting the HTTP client
+    select a different record later. The downloader uses this value to pin its
+    direct connection; a trusted proxy path performs resolution elsewhere.
+    """
+    url = safe_external_http_url(value)
+    if not url:
+        raise UnsafeExternalAddressError("URL 不是允许的外部 HTTP(S) 地址")
+    parsed = urlsplit(url)
+    hostname = parsed.hostname or ""
+    numeric_address = _numeric_host_address(hostname.rstrip("."))
+    if numeric_address is not None:
+        return str(numeric_address)
+    try:
+        records = socket.getaddrinfo(
+            hostname, parsed.port or (443 if parsed.scheme == "https" else 80),
+            type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP,
+        )
+    except (socket.gaierror, UnicodeError) as exc:
+        raise UnsafeExternalAddressError("外部地址无法安全解析") from exc
+    if not records:
+        raise UnsafeExternalAddressError("外部地址没有可用解析结果")
+    addresses = []
+    for record in records:
+        address = ipaddress.ip_address(record[4][0].split("%", 1)[0])
+        if not _is_public_ip(address):
+            raise UnsafeExternalAddressError("外部地址解析到非公网地址")
+        addresses.append(str(address))
+    return addresses[0]
+
+
 def safe_external_http_url(value: object) -> str:
-    """Return a URL safe enough for an unattended external HTTP fetch.
+    """Return a URL whose literal host is allowed for an external fetch.
 
     This is deliberately stricter than :func:`safe_http_url`, which is used
     only to render links.  It rejects embedded credentials and direct local or
-    non-global numeric addresses so untrusted paper metadata cannot turn PDF
-    parsing into a request to a local service.  Hostname DNS is not resolved
-    here: resolving would break proxy deployments and cannot eliminate DNS
-    rebinding by itself.  Callers must still validate every redirect and bound
-    response size.
+    non-global numeric addresses. Direct downloads must additionally use
+    :func:`resolve_public_address` and pin the connection; a configured proxy
+    remains responsible for the actual destination connection.
     """
     url = safe_http_url(value)
     if not url:
@@ -112,6 +181,6 @@ def safe_external_http_url(value: object) -> str:
     ):
         return ""
     numeric_address = _numeric_host_address(normalized_host)
-    if numeric_address is not None and not numeric_address.is_global:
+    if numeric_address is not None and not _is_public_ip(numeric_address):
         return ""
     return url

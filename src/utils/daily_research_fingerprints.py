@@ -13,7 +13,7 @@ import json
 from typing import Any, Dict, Mapping
 
 from config import settings
-from scoring_policy import WEIGHTED_KEYWORD_WITH_PENALTIES_V1
+from scoring_policy import LEARNED_PREFERENCE_V1, WEIGHTED_KEYWORD_WITH_PENALTIES_V1
 # New score audit records derive the identifier from settings for each actual
 # decision; historical audit JSON continues to carry its own fixed value.
 SCORE_PROMPT_REVISION = "daily-keyword-score-v4"
@@ -41,11 +41,9 @@ def stage_input_fingerprint(value: Any) -> str:
 
 
 def _model_settings(model: Any, temperature: Any) -> Dict[str, Any]:
-    """Keep only non-secret model settings that affect generated output."""
-    return {
-        "model_name": str(getattr(model, "model_name", "")),
-        "temperature": temperature,
-    }
+    from utils.llm_model_identity import model_cache_identity
+
+    return model_cache_identity(model, temperature)
 
 
 def _primary_keyword_entries() -> list[list[Any]]:
@@ -89,6 +87,11 @@ def build_score_audit_metadata(
     paper: Any,
     keywords: Mapping[str, Any],
     score_input_fingerprint: str | None,
+    *,
+    primary_keywords_override: list[str] | None = None,
+    zotero_ranking_fingerprint: str | None = None,
+    model_configs: Mapping[str, Any] | None = None,
+    learned_terms: Mapping[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Return non-secret evidence needed to audit one persisted score.
 
@@ -99,13 +102,21 @@ def build_score_audit_metadata(
     include an API key, provider URL, or the potentially private free-text
     research context itself.
     """
+    models = model_configs if isinstance(model_configs, Mapping) else {}
+    cheap_model = models.get("cheap", settings.CHEAP_LLM)
+    effective_primary = (
+        [str(keyword) for keyword in primary_keywords_override]
+        if primary_keywords_override is not None
+        else [str(keyword) for keyword in settings.PRIMARY_KEYWORDS]
+    )
+    zotero_policy = _zotero_ranking_policy(zotero_ranking_fingerprint)
     policy_input = {
         "schema": "daily-research-score-policy-v1",
         "strategy_id": configured_score_strategy_id(),
         "keywords": [[str(keyword), weight] for keyword, weight in keywords.items()],
         # Primary-keyword membership changes the V2 qualification rule even
         # when the merged keyword dictionary happens to stay identical.
-        "primary_keywords": [str(keyword) for keyword in settings.PRIMARY_KEYWORDS],
+        "primary_keywords": effective_primary,
         "primary_keyword_entries": _primary_keyword_entries(),
         "negative_keyword_entries": _negative_keyword_entries(),
         "score_settings": {
@@ -125,9 +136,17 @@ def build_score_audit_metadata(
                 str(settings.RESEARCH_CONTEXT)
             ),
         },
-        "model": _model_settings(settings.CHEAP_LLM, settings.CHEAP_LLM.temperature),
+        "model": _model_settings(cheap_model, cheap_model.temperature),
         "prompt_revision": SCORE_PROMPT_REVISION,
     }
+    if zotero_policy is not None:
+        policy_input["zotero_ranking"] = zotero_policy
+    if configured_score_strategy_id() == LEARNED_PREFERENCE_V1:
+        policy_input["learned_preference"] = {
+            "terms_fingerprint": stage_input_fingerprint(learned_terms or {}),
+            "weight_dampening": settings.LEARNED_WEIGHT_DAMPENING,
+            "term_weight_cap": settings.LEARNED_TERM_WEIGHT_CAP,
+        }
     return {
         "schema": "daily-research-score-audit-v1",
         "strategy_id": configured_score_strategy_id(),
@@ -141,7 +160,7 @@ def build_score_audit_metadata(
             {"keyword": str(keyword), "weight": weight}
             for keyword, weight in keywords.items()
         ],
-        "primary_keywords": [str(keyword) for keyword in settings.PRIMARY_KEYWORDS],
+        "primary_keywords": effective_primary,
         "primary_keyword_entries": _primary_keyword_entries(),
         "negative_keyword_entries": _negative_keyword_entries(),
         # The actual configured expert list and free-text research context
@@ -150,6 +169,22 @@ def build_score_audit_metadata(
         "score_settings": policy_input["score_settings"],
         "model": policy_input["model"],
         "prompt_revision": SCORE_PROMPT_REVISION,
+        **({"zotero_ranking": zotero_policy} if zotero_policy is not None else {}),
+        **({"learned_preference": policy_input["learned_preference"]}
+           if "learned_preference" in policy_input else {}),
+    }
+
+
+def _zotero_ranking_policy(fingerprint: str | None) -> Dict[str, Any] | None:
+    """Describe only non-secret ranking inputs when Zotero is active."""
+    if not fingerprint:
+        return None
+    return {
+        "terms_fingerprint": fingerprint,
+        "time_weight_half_life_days": settings.ZOTERO_TIME_WEIGHT_HALF_LIFE_DAYS,
+        "ranking_dampening": settings.ZOTERO_RANKING_DAMPENING,
+        "term_weight_cap": settings.ZOTERO_TERM_WEIGHT_CAP,
+        "adjustment_cap": settings.ZOTERO_ADJUSTMENT_CAP,
     }
 
 
@@ -157,6 +192,10 @@ def build_stage_input_fingerprints(
     paper: Any,
     keywords: Mapping[str, Any],
     deep_template: Mapping[str, Any],
+    *,
+    primary_keywords_override: list[str] | None = None,
+    zotero_ranking_fingerprint: str | None = None,
+    model_configs: Mapping[str, Any] | None = None,
 ) -> Dict[str, str]:
     """Build score, translation and deep-analysis cache keys for one paper.
 
@@ -164,6 +203,9 @@ def build_stage_input_fingerprints(
     prompt without adding a new configuration field, incrementing its revision
     invalidates only that stage's incomplete cached output.
     """
+    models = model_configs if isinstance(model_configs, Mapping) else {}
+    cheap_model = models.get("cheap", settings.CHEAP_LLM)
+    smart_model = models.get("smart", settings.SMART_LLM)
     paper_for_score = {
         "source": str(getattr(paper, "source", "")),
         "paper_id": str(getattr(paper, "paper_id", "")),
@@ -176,7 +218,11 @@ def build_stage_input_fingerprints(
         "paper": paper_for_score,
         # Preserve configured order as it also defines the prompt's order.
         "keywords": [[str(key), value] for key, value in keywords.items()],
-        "primary_keywords": [str(keyword) for keyword in settings.PRIMARY_KEYWORDS],
+        "primary_keywords": (
+            [str(keyword) for keyword in primary_keywords_override]
+            if primary_keywords_override is not None
+            else [str(keyword) for keyword in settings.PRIMARY_KEYWORDS]
+        ),
         "primary_keyword_entries": _primary_keyword_entries(),
         "negative_keyword_entries": _negative_keyword_entries(),
         "research_context": str(settings.RESEARCH_CONTEXT),
@@ -193,15 +239,18 @@ def build_stage_input_fingerprints(
             "core_keyword_min_score": settings.CORE_KEYWORD_MIN_SCORE,
             "reference_ranking_weight": settings.REFERENCE_RANKING_WEIGHT,
         },
-        "model": _model_settings(settings.CHEAP_LLM, settings.CHEAP_LLM.temperature),
+        "model": _model_settings(cheap_model, cheap_model.temperature),
         "prompt_revision": SCORE_PROMPT_REVISION,
     }
+    # Zotero evidence and time decay are applied locally to cached model
+    # scores. They remain in audit metadata, but cannot invalidate an LLM
+    # result whose prompt has not changed.
 
     translation_payload = {
         "schema": "daily-research-translation-input-v1",
         "abstract": paper_for_score["abstract"],
         # _call_cheap_llm_plain intentionally uses this fixed temperature.
-        "model": _model_settings(settings.CHEAP_LLM, 0.3),
+        "model": _model_settings(cheap_model, 0.3),
         "prompt_revision": "daily-abstract-translation-v1",
     }
 
@@ -225,15 +274,14 @@ def build_stage_input_fingerprints(
             "mode": settings.PDF_PARSER_MODE,
             "mineru_model_version": settings.MINERU_MODEL_VERSION,
             "fallback_to_abstract": True,
-            "content_limit_characters": 15000,
-            "pymupdf_page_limit": 20,
+            "content_limit_characters": None,
+            "pymupdf_page_limit": None,
         },
-        "model": _model_settings(settings.SMART_LLM, settings.SMART_LLM.temperature),
+        "model": _model_settings(smart_model, smart_model.temperature),
         "template": dict(deep_template),
-        # v3 adds locally asserted PDF/abstract provenance and the optional
-        # full-text TL;DR contract. Incomplete cache entries must be
-        # regenerated so a fallback result can never masquerade as PDF-based.
-        "prompt_revision": "daily-deep-analysis-v3",
+        # v4 submits every parsed page and character. Older head-only
+        # analyses cannot satisfy the complete-text coverage contract.
+        "prompt_revision": "daily-deep-analysis-v4",
     }
 
     return {

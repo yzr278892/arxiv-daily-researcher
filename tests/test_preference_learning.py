@@ -265,6 +265,32 @@ class LearnedScoringAgentTests(unittest.TestCase):
         self.assertIsNone(response.learned_adjustment)
         self.assertEqual(response.learned_keywords_matched, [])
 
+    def test_zotero_terms_change_ranking_without_changing_qualification_or_total(self):
+        agent = self._agent()
+        common = {
+            "title": "Quantum sensing",
+            "authors": ["Alice Smith"],
+            "abstract": "abstract",
+            "keywords_dict": {"quantum sensing": 1.0, "noise": 0.5},
+        }
+        with patch.object(settings, "SCORE_STRATEGY", LEGACY_WEIGHTED_KEYWORD_V1), patch.object(
+            settings, "ENABLE_AUTHOR_BONUS", False
+        ):
+            base = agent.score_paper_with_keywords(**common)
+            ranked = agent.score_paper_with_keywords(
+                **common,
+                zotero_ranking_terms=[
+                    {"term": "metrology", "term_type": "keyword", "weight": 1.0}
+                ],
+                zotero_ranking_dampening=0.25,
+            )
+
+        self.assertEqual(ranked.is_qualified, base.is_qualified)
+        self.assertEqual(ranked.total_score, base.total_score)
+        self.assertAlmostEqual(ranked.ranking_score, base.ranking_score + 0.25)
+        self.assertAlmostEqual(ranked.zotero_ranking_adjustment, 0.25)
+        self.assertEqual(ranked.zotero_keywords_matched, ["metrology"])
+
     def test_learned_settings_validated(self):
         agent = self._agent()
         agent._call_cheap_llm = lambda _prompt, **_kwargs: self.fail("LLM must not be called")

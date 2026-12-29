@@ -8,6 +8,7 @@ API 文档: https://mineru.net/apiManage/docs
 """
 
 import io
+import threading
 import time
 import logging
 import zipfile
@@ -15,7 +16,7 @@ import requests
 from typing import Optional
 
 from config import settings
-from utils.safe_download import ExternalDownloadError, download_external_bytes
+from utils.safe_download import ExternalDownloadError, download_external_bytes, public_get
 from utils.safe_url import safe_external_http_url
 
 logger = logging.getLogger(__name__)
@@ -66,6 +67,7 @@ class MineruParser:
         self.poll_interval = settings.MINERU_POLL_INTERVAL
         self.poll_timeout = settings.MINERU_POLL_TIMEOUT
         self._available = True  # 本次运行内的可用性标记
+        self._state_lock = threading.Lock()
 
     def _get_headers(self) -> dict:
         """构建 MinerU API 请求头。"""
@@ -85,11 +87,15 @@ class MineruParser:
         当 Token 过期、额度耗尽等不可恢复的错误发生时，_available 会被设为 False，
         后续同一次运行中的所有论文将直接跳过 MinerU，避免重复请求浪费时间。
         """
-        return self.is_configured() and self._available
+        with self._state_lock:
+            return self.is_configured() and self._available
 
     def _mark_unavailable(self, reason: str, error_code: str = ""):
-        """标记 MinerU 在本次运行中不可用，并发送错误告警通知。"""
-        self._available = False
+        """标记 MinerU 在本次运行中不可用，并发送一次错误告警通知（线程安全）。"""
+        with self._state_lock:
+            if not self._available:
+                return
+            self._available = False
         logger.warning(f"MinerU 已标记为不可用（本次运行），原因: {reason}")
         logger.warning("后续论文将自动使用 PyMuPDF 本地解析")
         self._send_error_notification(reason, error_code)
@@ -271,7 +277,7 @@ class MineruParser:
         try:
             zip_bytes = download_external_bytes(
                 zip_url,
-                requests.get,
+                public_get,
                 max_bytes=max(1, int(settings.PDF_DOWNLOAD_MAX_BYTES)),
                 request_kwargs={"timeout": 60},
                 required_magic=b"PK\x03\x04",
@@ -310,7 +316,13 @@ class MineruParser:
                 if target_info.file_size > max_uncompressed:
                     logger.error("MinerU ZIP 目标文本超过安全上限")
                     return None
-                text = zf.read(target_file).decode("utf-8", errors="replace")
+                # Stream-read with a hard byte limit so forged ZIP headers cannot exhaust RAM.
+                with zf.open(target_info, "r") as member_handle:
+                    raw_text = member_handle.read(max_uncompressed + 1)
+                if len(raw_text) > max_uncompressed:
+                    logger.error("MinerU ZIP 目标文本实际解压大小超过安全上限")
+                    return None
+                text = raw_text.decode("utf-8", errors="replace")
                 logger.info(f"MinerU 文本提取成功: {len(text)} 字符 (from {target_file})")
                 return text
 

@@ -5,7 +5,8 @@ import unittest
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from threading import Event
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -15,6 +16,7 @@ from modes import daily_research as daily_research_module  # noqa: E402
 from modes.daily_research import (  # noqa: E402
     DailyResearchPipeline,
     _keyword_configuration_error,
+    _load_zotero_ranking_terms,
     _score_or_hydrate_paper,
 )
 from sources.base_source import PaperMetadata  # noqa: E402
@@ -56,11 +58,13 @@ class _Agent:
         self.score_result = score_result or _score()
         self.translation_result = translation_result
         self.score_calls = 0
+        self.score_kwargs = []
         self.translation_calls = 0
         self.external_tldr_calls = 0
 
     def score_paper_with_keywords(self, **_kwargs):
         self.score_calls += 1
+        self.score_kwargs.append(_kwargs)
         if isinstance(self.score_result, BaseException):
             raise self.score_result
         return self.score_result
@@ -166,10 +170,29 @@ class DailyResearchStateTests(unittest.TestCase):
             )
 
             self.assertEqual(changed_agent.score_calls, 1)
-            self.assertEqual(changed_agent.translation_calls, 1)
+            self.assertEqual(changed_agent.translation_calls, 0)
             record = store.get_paper_record("arxiv", paper.paper_id)
             self.assertEqual(record["score_status"], "succeeded")
             self.assertEqual(record["translation_status"], "succeeded")
+
+    def test_independent_stage_hash_changes_keep_other_outputs(self):
+        for changed_stage in ("score", "translation", "analysis"):
+            with self.subTest(stage=changed_stage), tempfile.TemporaryDirectory() as temp_dir:
+                store = DailyResearchStore(Path(temp_dir) / "daily.db")
+                paper = _paper()
+                run_id = store.start_run(1)
+                fingerprints = {stage: stage + "-v1" for stage in ("score", "translation", "analysis")}
+                store.upsert_paper_seen(run_id, "arxiv", paper, fingerprints)
+                with store._connect() as conn:
+                    conn.execute("UPDATE daily_papers SET score_json = '{}', abstract_cn = '合成译文', "
+                                 "analysis_json = '{\"content\":\"synthetic\"}', score_status = 'succeeded', "
+                                 "translation_status = 'succeeded', analysis_status = 'succeeded'")
+                fingerprints[changed_stage] += "-changed"
+                store.upsert_paper_seen(run_id, "arxiv", paper, fingerprints)
+                record = store.get_paper_record("arxiv", paper.paper_id)
+                for stage, column in (("score", "score_json"), ("translation", "abstract_cn"), ("analysis", "analysis_json")):
+                    self.assertEqual(record[column] is None, stage == changed_stage)
+                    self.assertEqual(record[stage + "_status"], "pending" if stage == changed_stage else "succeeded")
 
     def test_stable_inputs_reuse_persisted_score_and_translation(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -318,7 +341,8 @@ class DailyResearchStateTests(unittest.TestCase):
         self.assertEqual(audit["strategy_id"], settings.normalized_score_strategy())
         self.assertIn("policy_fingerprint", audit)
         serialized = json.dumps(audit).lower()
-        self.assertNotIn("api_key", serialized)
+        self.assertNotIn('"api_key":', serialized)
+        self.assertNotIn(settings.CHEAP_LLM.api_key, serialized)
         self.assertNotIn("base_url", serialized)
         self.assertNotIn("research_context\"", serialized)
 
@@ -353,6 +377,73 @@ class DailyResearchStateTests(unittest.TestCase):
         ):
             second = build_stage_input_fingerprints(paper, {"quantum": 1.0}, {})["score"]
         self.assertNotEqual(first, second)
+
+    def test_selected_keyword_sources_and_zotero_ranking_reach_scoring(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = DailyResearchStore(Path(temp_dir) / "daily.db")
+            paper = _paper()
+            agent = _Agent()
+            terms = [{"term": "quantum", "term_type": "keyword", "weight": 0.8,
+                      "observed_at": "2026-09-01T00:00:00Z"}]
+            _score_or_hydrate_paper(
+                store.start_run(1), "arxiv", paper, agent, {"reference": 0.8},
+                {}, __import__("threading").Lock(), store,
+                primary_keywords_override=["reference"],
+                zotero_ranking_terms=terms,
+                zotero_ranking_fingerprint="selected-scope-v1",
+            )
+            self.assertEqual(agent.score_calls, 1)
+            self.assertEqual(agent.score_kwargs[0]["primary_keywords_override"], ["reference"])
+            self.assertIs(agent.score_kwargs[0]["zotero_ranking_terms"], terms)
+            audit = json.loads(store.get_paper_record("arxiv", paper.paper_id)["score_audit_json"])
+            self.assertEqual(audit["primary_keywords"], ["reference"])
+            self.assertEqual(audit["zotero_ranking"]["terms_fingerprint"], "selected-scope-v1")
+
+    def test_zotero_ranking_change_preserves_all_model_stage_fingerprints(self):
+        paper = _paper()
+        first = build_stage_input_fingerprints(
+            paper, {"quantum": 1.0}, {},
+            primary_keywords_override=["quantum"],
+            zotero_ranking_fingerprint="scope-a",
+        )
+        changed = build_stage_input_fingerprints(
+            paper, {"quantum": 1.0}, {},
+            primary_keywords_override=["quantum"],
+            zotero_ranking_fingerprint="scope-b",
+        )
+        disabled = build_stage_input_fingerprints(
+            paper, {"quantum": 1.0}, {},
+            primary_keywords_override=["quantum"],
+        )
+        self.assertEqual(first["score"], changed["score"])
+        self.assertEqual(first["score"], disabled["score"])
+        self.assertEqual(first["translation"], changed["translation"])
+        self.assertEqual(first["analysis"], changed["analysis"])
+
+    def test_daily_ranking_uses_only_the_selected_zotero_folder_scope(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = DailyResearchStore(Path(temp_dir) / "daily.db")
+            for scope, term in (
+                ("user:123:ROOT0001", "selected term"),
+                ("user:123:OTHER001", "old folder term"),
+            ):
+                store.replace_keyword_library_snapshot("zotero", scope, [{
+                    "item_key": term.replace(" ", "-"),
+                    "fingerprint": "fixture",
+                    "terms": [{"term": term, "term_type": "keyword", "weight": 0.8}],
+                }])
+            selection = {
+                "zotero_library_kind": "user",
+                "zotero_library_id": "123",
+                "zotero_collection_keys": ["ROOT0001"],
+            }
+            with patch("utils.config_io.read_config_json", return_value={}), patch(
+                "utils.config_io.flatten_config_dict", return_value=selection
+            ), patch.object(settings, "ZOTERO_KEYWORDS_ENABLED", True), patch.object(
+                settings, "USE_ZOTERO_KEYWORD_LIBRARY", True
+            ):
+                rows = _load_zotero_ranking_terms(store)
+            self.assertEqual({row["term"] for row in rows}, {"selected term"})
 
     def test_penalty_terms_invalidate_only_penalty_strategy_score_fingerprint(self):
         paper = _paper()
@@ -461,12 +552,6 @@ class DailyResearchStateTests(unittest.TestCase):
                 stack.enter_context(patch("modes.daily_research.SearchAgent", _SearchAgent))
                 stack.enter_context(patch("modes.daily_research.AnalysisAgent", _AnalysisAgent))
                 stack.enter_context(patch("modes.daily_research.Reporter", _Reporter))
-                stack.enter_context(
-                    patch(
-                        "modes.daily_research.deliver_pending_after_report_syncs",
-                        return_value={"claimed": 0},
-                    )
-                )
                 stack.enter_context(
                     patch("modes.daily_research.after_report_sync_maintenance_entry", return_value=None)
                 )
@@ -592,12 +677,6 @@ class DailyResearchStateTests(unittest.TestCase):
                 )
                 stack.enter_context(patch("modes.daily_research.Reporter", _Reporter))
                 stack.enter_context(
-                    patch(
-                        "modes.daily_research.deliver_pending_after_report_syncs",
-                        return_value={"claimed": 0},
-                    )
-                )
-                stack.enter_context(
                     patch("modes.daily_research.after_report_sync_maintenance_entry", return_value=None)
                 )
                 result = DailyResearchPipeline().run()
@@ -703,12 +782,6 @@ class DailyResearchStateTests(unittest.TestCase):
                 stack.enter_context(patch("modes.daily_research.AnalysisAgent", _Agent))
                 stack.enter_context(patch("modes.daily_research.Reporter", _Reporter))
                 stack.enter_context(
-                    patch(
-                        "modes.daily_research.deliver_pending_after_report_syncs",
-                        return_value={"claimed": 0},
-                    )
-                )
-                stack.enter_context(
                     patch("modes.daily_research.after_report_sync_maintenance_entry", return_value=None)
                 )
                 result = DailyResearchPipeline().run()
@@ -773,6 +846,7 @@ class DailyResearchStateTests(unittest.TestCase):
                 raise _FatalError("invalid api key")
 
         agent = _FatalAgent()
+        blocked = Event()
         with patch.object(settings, "RETRY_MAX_ATTEMPTS", 3), patch.object(
             settings, "RETRY_MIN_WAIT", 0
         ):
@@ -785,11 +859,25 @@ class DailyResearchStateTests(unittest.TestCase):
                         "pdf_url": "https://example.test/paper.pdf",
                     },
                     agent,
+                    blocked,
                 )
+            with self.assertRaises(daily_research_module._HighCostModelBlocked):
+                daily_research_module._deep_analyze_single_paper({}, agent, blocked)
 
         self.assertEqual(agent.downloads, 1)
         self.assertEqual(agent.calls, 1)
         self.assertIn("invalid api key", str(raised.exception))
+
+    def test_deep_analysis_checks_gate_again_after_an_inflight_pdf(self):
+        blocked = Event()
+        agent = Mock()
+        agent._download_and_parse_pdf.side_effect = lambda _url: blocked.set()
+        with self.assertRaises(daily_research_module._HighCostModelBlocked):
+            daily_research_module._deep_analyze_single_paper(
+                {"pdf_url": "https://example.test/paper.pdf"}, agent, blocked,
+            )
+        agent._download_and_parse_pdf.assert_called_once()
+        agent.deep_analyze.assert_not_called()
 
     def test_deep_analyze_reports_a_fatal_error_instead_of_returning_none(self):
         """The fatal/transient distinction must survive the agent boundary."""
@@ -909,12 +997,6 @@ class DailyResearchStateTests(unittest.TestCase):
                 )
                 stack.enter_context(
                     patch("modes.daily_research._score_or_hydrate_paper", side_effect=_recording_score)
-                )
-                stack.enter_context(
-                    patch(
-                        "modes.daily_research.deliver_pending_after_report_syncs",
-                        return_value={"claimed": 0},
-                    )
                 )
                 stack.enter_context(
                     patch("modes.daily_research.after_report_sync_maintenance_entry", return_value=None)

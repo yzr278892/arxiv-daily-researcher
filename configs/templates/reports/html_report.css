@@ -80,37 +80,60 @@ h2 {
 
 /* ── 统计栏 ── */
 .stats-bar {
-    display: flex;
-    gap: 14px;
-    flex-wrap: wrap;
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    gap: 16px;
     margin-bottom: 32px;
 }
 
 .stat {
-    flex: 1;
-    min-width: 110px;
-    background: var(--color-surface);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 0;
+    min-height: 116px;
+    background: linear-gradient(145deg, var(--color-surface), #f8fafc);
     border: 1px solid var(--color-border);
-    border-radius: var(--radius-md);
-    padding: 16px 20px;
-    text-align: center;
+    border-radius: var(--radius-lg);
+    padding: 20px 24px;
+    text-align: left;
     box-shadow: var(--shadow-sm);
 }
 
 .stat .num {
-    font-size: 2rem;
-    font-weight: 700;
-    line-height: 1.1;
-    color: var(--color-primary);
     display: block;
+    font-size: 2.25rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.045em;
+    line-height: 1.1;
+    color: var(--color-text);
 }
 
 .stat .label {
-    font-size: 0.78rem;
+    margin-top: 9px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    line-height: 1.4;
     color: var(--color-muted);
-    margin-top: 4px;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
+    letter-spacing: 0.01em;
+}
+
+.stats-bar-daily .stat-qualified,
+.stats-bar-daily .stat-pass-rate {
+    background: linear-gradient(135deg, #f3fbf5 0%, #e3f3e8 100%);
+    border-color: #cce2d2;
+}
+
+.stats-bar-daily .stat-qualified .num,
+.stats-bar-daily .stat-pass-rate .num {
+    color: #2f7650;
+}
+
+.stats-bar-daily .stat-qualified .label,
+.stats-bar-daily .stat-pass-rate .label {
+    color: #52715d;
 }
 
 /* ── 论文卡片 ── */
@@ -296,16 +319,22 @@ summary:hover {
     }
 
     .stats-bar {
+        grid-auto-flow: row;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 10px;
     }
 
     .stat {
-        min-width: 80px;
-        padding: 12px 14px;
+        min-height: 104px;
+        padding: 18px 16px;
+    }
+
+    .stat:last-child:nth-child(odd) {
+        grid-column: 1 / -1;
     }
 
     .stat .num {
-        font-size: 1.6rem;
+        font-size: 1.9rem;
     }
 
     .card {

@@ -17,6 +17,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterable
 
+from utils.safe_markdown import markdown_math_text, normalize_latex_math_delimiters
+
 logger = logging.getLogger(__name__)
 
 _CARD_OPEN_RE = re.compile(
@@ -28,6 +30,12 @@ _HREF_RE = re.compile(r'<a\b[^>]*\bhref=["\'](?P<href>[^"\']+)["\']', re.IGNOREC
 _TLDR_BLOCK_RE = re.compile(
     r'<div\b[^>]*\bclass=["\']tldr["\'][^>]*>\s*'
     r"<strong>\s*TL;DR:\s*</strong>.*?</div>",
+    re.IGNORECASE | re.DOTALL,
+)
+_V2_TLDR_BLOCK_RE = re.compile(
+    r'<div\b[^>]*\bclass=["\']tldr is-llm["\'][^>]*>\s*'
+    r'<div\b[^>]*\bclass=["\']nr-tldr-head["\'][^>]*>\s*TL;DR\s*</div>\s*'
+    r'<div\b[^>]*\bclass=["\']nr-tldr-body["\'][^>]*>.*?</div>\s*</div>',
     re.IGNORECASE | re.DOTALL,
 )
 _TRANSLATION_BLOCK_RE = re.compile(
@@ -71,6 +79,11 @@ def _atomic_write(path: Path, content: str) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def write_text_atomic(path: Path, content: str) -> None:
+    """Public wrapper used by report maintenance tasks."""
+    _atomic_write(path, content)
 
 
 def _card_end(document: str, start: int) -> int | None:
@@ -129,8 +142,32 @@ def _analysis_label_map() -> Dict[str, str]:
     return labels
 
 
-def _html_analysis_block(analysis: Dict[str, Any]) -> str:
+def _html_analysis_block(analysis: Dict[str, Any], *, is_v2: bool = False) -> str:
     labels = _analysis_label_map()
+    if is_v2:
+        parts = [
+            '<details class="nr-fold" data-fold="spark"><summary>深度分析（补全）</summary>'
+            '<div class="analysis-content"><div class="nr-deep-grid">'
+        ]
+        for key, value in analysis.items():
+            if key == "__meta" or value in (None, "", [], {}):
+                continue
+            label = html.escape(labels.get(str(key), str(key).replace("_", " ").title()))
+            if isinstance(value, list):
+                body = "<ul>" + "".join(
+                    f"<li>{html.escape(str(item))}</li>" for item in value if str(item).strip()
+                ) + "</ul>"
+            elif isinstance(value, dict):
+                body = "<ul>" + "".join(
+                    f"<li><strong>{html.escape(str(item_key))}:</strong> {html.escape(str(item_value))}</li>"
+                    for item_key, item_value in value.items()
+                ) + "</ul>"
+            else:
+                body = f"<p>{html.escape(str(value))}</p>"
+            parts.append(f'<div class="nr-deep-item"><div class="nr-deep-label">{label}</div>{body}</div>')
+        parts.append("</div></div></details>")
+        return "".join(parts)
+
     parts = ['<details><summary>深度分析（补全）</summary><div class="analysis-content">']
     for key, value in analysis.items():
         if key == "__meta" or value in (None, "", [], {}):
@@ -156,36 +193,78 @@ def _html_analysis_block(analysis: Dict[str, Any]) -> str:
 def _patch_html_card(card: str, updates: Dict[str, Any]) -> str:
     """Insert or replace the small field blocks inside one matched HTML card."""
     working = card
-    inserts: list[str] = []
+    is_v2 = "nr-score-row" in working or "nr-details-stack" in working or "nr-fold" in working
+    tldr_inserts: list[str] = []
+    detail_inserts: list[str] = []
     tldr = str(updates.get("tldr") or "").strip()
     if tldr:
-        tldr_html = f'<div class="tldr"><strong>TL;DR:</strong> {html.escape(tldr)}</div>'
-        if _TLDR_BLOCK_RE.search(working):
-            working = _TLDR_BLOCK_RE.sub(tldr_html, working, count=1)
+        if is_v2:
+            tldr_html = (
+                '<div class="tldr is-llm"><div class="nr-tldr-head">TL;DR</div>'
+                f'<div class="nr-tldr-body">{html.escape(tldr)}</div></div>'
+            )
         else:
-            inserts.append(tldr_html)
+            tldr_html = f'<div class="tldr"><strong>TL;DR:</strong> {html.escape(tldr)}</div>'
+        if _V2_TLDR_BLOCK_RE.search(working):
+            working = _V2_TLDR_BLOCK_RE.sub(lambda _: tldr_html, working, count=1)
+        elif _TLDR_BLOCK_RE.search(working):
+            working = _TLDR_BLOCK_RE.sub(lambda _: tldr_html, working, count=1)
+        else:
+            tldr_inserts.append(tldr_html)
 
     translation = str(updates.get("abstract_cn") or "").strip()
     if translation:
-        translation_html = (
-            '<details open><summary>摘要翻译</summary><div class="analysis-content"><p>'
-            f"{html.escape(translation)}</p></div></details>"
-        )
-        if _TRANSLATION_BLOCK_RE.search(working):
-            working = _TRANSLATION_BLOCK_RE.sub(translation_html, working, count=1)
+        if is_v2:
+            translation_html = (
+                '<details class="nr-fold" data-fold="lang" open><summary>摘要翻译</summary>'
+                '<div class="analysis-content"><p>'
+                f"{html.escape(normalize_latex_math_delimiters(translation))}</p></div></details>"
+            )
         else:
-            inserts.append(translation_html)
+            translation_html = (
+                '<details open><summary>摘要翻译</summary><div class="analysis-content"><p>'
+                f"{html.escape(normalize_latex_math_delimiters(translation))}</p></div></details>"
+            )
+        if _TRANSLATION_BLOCK_RE.search(working):
+            working = _TRANSLATION_BLOCK_RE.sub(lambda _: translation_html, working, count=1)
+        else:
+            detail_inserts.append(translation_html)
 
     analysis = updates.get("analysis")
     if isinstance(analysis, dict) and analysis:
-        analysis_html = _html_analysis_block(analysis)
+        analysis_html = _html_analysis_block(analysis, is_v2=is_v2)
         if _ANALYSIS_BLOCK_RE.search(working):
-            working = _ANALYSIS_BLOCK_RE.sub(analysis_html, working, count=1)
+            working = _ANALYSIS_BLOCK_RE.sub(lambda _: analysis_html, working, count=1)
         else:
-            inserts.append(analysis_html)
+            detail_inserts.append(analysis_html)
 
-    if not inserts:
+    if not tldr_inserts and not detail_inserts:
         return working
+    if is_v2:
+        stack_match = re.search(r'<div\b[^>]*\bclass="[^"]*\bnr-details-stack\b[^"]*"[^>]*>', working, re.IGNORECASE)
+        if tldr_inserts:
+            tldr_chunk = "\n" + "\n".join(tldr_inserts) + "\n"
+            if stack_match is not None:
+                working = working[: stack_match.start()] + tldr_chunk + working[stack_match.start() :]
+                stack_match = re.search(r'<div\b[^>]*\bclass="[^"]*\bnr-details-stack\b[^"]*"[^>]*>', working, re.IGNORECASE)
+            else:
+                closing = working.rfind("</div>")
+                if closing == -1:
+                    raise ValueError("报告卡片缺少结束 div")
+                working = working[:closing] + tldr_chunk + working[closing:]
+        if detail_inserts:
+            detail_chunk = "\n" + "\n".join(detail_inserts) + "\n"
+            if stack_match is not None:
+                working = working[: stack_match.end()] + detail_chunk + working[stack_match.end() :]
+            else:
+                closing = working.rfind("</div>")
+                if closing == -1:
+                    raise ValueError("报告卡片缺少结束 div")
+                wrapped = f'\n<div class="nr-details-stack">{detail_chunk}</div>\n'
+                working = working[:closing] + wrapped + working[closing:]
+        return working
+
+    inserts = tldr_inserts + detail_inserts
     first_details = re.search(r"<details\b", working, re.IGNORECASE)
     insertion = "\n" + "\n".join(inserts) + "\n"
     if first_details is not None:
@@ -272,8 +351,9 @@ def patch_markdown_report(
     additions: list[str] = []
     if str(updates.get("tldr") or "").strip() and "TL;DR" not in block:
         additions.append(f"> **TL;DR（补全）**: {str(updates['tldr']).strip()}")
-    if str(updates.get("abstract_cn") or "").strip() and "摘要翻译" not in block:
-        additions.append(f"**摘要翻译（补全）**: {str(updates['abstract_cn']).strip()}")
+    translation = str(updates.get("abstract_cn") or "").strip()
+    if translation and "摘要翻译" not in block:
+        additions.append(f"**摘要翻译（补全）**: {markdown_math_text(translation)}")
     if isinstance(updates.get("analysis"), dict) and "深度分析" not in block:
         additions.append(_markdown_analysis_block(updates["analysis"]))
     if not additions:

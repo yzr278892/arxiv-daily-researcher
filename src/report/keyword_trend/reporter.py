@@ -245,9 +245,16 @@ class KeywordTrendReporter:
             f"由 ArXiv Daily Researcher 关键词趋势模块生成 | {today}</p>"
         )
         parts.append("</body></html>")
+        html_content = "\n".join(parts)
+        if settings.html_report_template_version() == "v2":
+            from utils.html_report_templates import convert_report_html
+
+            html_content, _, _ = convert_report_html(
+                html_content, "v2", path=filepath
+            )
 
         with open(filepath, "w", encoding="utf-8") as f:
-            f.write("\n".join(parts))
+            f.write(html_content)
 
     def _render_trend_table(self, trends) -> str:
         """渲染关键词趋势热图表格（按周聚合）"""

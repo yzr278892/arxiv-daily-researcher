@@ -32,7 +32,7 @@ def _paper(pid: str) -> PaperMetadata:
 class _Agent:
     deep_template = {}
 
-    def score_paper_with_keywords(self, title, authors, abstract, keywords_dict, learned_terms=None):
+    def score_paper_with_keywords(self, title, authors, abstract, keywords_dict, learned_terms=None, **_kwargs):
         from agents.analysis_agent import WeightedScoreResponse
 
         return WeightedScoreResponse(
@@ -98,12 +98,6 @@ def _pipeline_overrides(root: Path, db_path: Path, report_path: Path, reporter_l
         stack.enter_context(patch("modes.daily_research.KeywordAgent", _KeywordAgent))
         stack.enter_context(patch("modes.daily_research.AnalysisAgent", _AnalysisAgent))
         stack.enter_context(patch("modes.daily_research.Reporter", _Reporter))
-        stack.enter_context(
-            patch(
-                "modes.daily_research.deliver_pending_after_report_syncs",
-                return_value={"claimed": 0},
-            )
-        )
         stack.enter_context(
             patch(
                 "modes.daily_research.after_report_sync_maintenance_entry",
@@ -185,6 +179,74 @@ class SupplementRunTests(unittest.TestCase):
 
             self.assertTrue(result.success)
             self.assertEqual(reporter_log, [])
+            with DailyResearchStore(db_path)._connect() as conn:
+                self.assertEqual(
+                    tuple(conn.execute("SELECT status, error FROM daily_runs").fetchone()),
+                    ("completed", None),
+                )
+
+    def test_source_cooldown_preserves_backlog_and_original_retry_deadline(self):
+        from utils.arxiv_request import ArxivRequestDeferred
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            db_path = root / "daily.db"
+            store = DailyResearchStore(db_path)
+            store.record_supplement_backlog([{
+                "source": "arxiv", "canonical_id": "2602.70", "version": 1,
+                "paper_id": "2602.70v1", "reason": "missing_data",
+            }])
+            deferred = ArxivRequestDeferred(2_000_000_000, now=1_999_999_940)
+            with _pipeline_overrides(root, db_path, root / "report.html", []), patch(
+                "sources.arxiv_source.ArxivSource.fetch_papers_by_ids",
+                side_effect=deferred,
+            ) as fetch:
+                with self.assertRaises(ArxivRequestDeferred) as caught:
+                    DailyResearchPipeline().run(run_kind="supplement")
+
+            self.assertIs(caught.exception, deferred)
+            self.assertEqual(caught.exception.retry_at, 2_000_000_000)
+            fetch.assert_called_once()
+            with store._connect() as conn:
+                self.assertEqual(
+                    conn.execute("SELECT status FROM supplement_backlog").fetchone()[0],
+                    "pending",
+                )
+                status, error = conn.execute("SELECT status, error FROM daily_runs").fetchone()
+            self.assertEqual(status, "failed")
+            self.assertIn("429", error)
+
+            # The same persisted row can complete after the source recovers.
+            with _pipeline_overrides(root, db_path, root / "report.html", []), patch(
+                "sources.arxiv_source.ArxivSource.fetch_papers_by_ids",
+                return_value={"2602.70v1": _paper("2602.70v1")},
+            ):
+                result = DailyResearchPipeline().run(run_kind="supplement")
+            self.assertTrue(result.success)
+            self.assertEqual(store.supplement_backlog_summary()["pending"], 0)
+
+    def test_all_metadata_missing_is_a_failed_run_without_a_false_cap_warning(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            db_path = root / "daily.db"
+            store = DailyResearchStore(db_path)
+            store.record_supplement_backlog([{
+                "source": "arxiv", "canonical_id": "2602.71", "version": 1,
+                "paper_id": "2602.71v1", "reason": "missing_data",
+            }])
+            with _pipeline_overrides(root, db_path, root / "report.html", []), patch(
+                "sources.arxiv_source.ArxivSource.fetch_papers_by_ids", return_value={},
+            ):
+                result = DailyResearchPipeline().run(run_kind="supplement")
+
+            self.assertFalse(result.success)
+            self.assertIn("元数据获取失败", result.error_message)
+            self.assertFalse(any("最多处理论文数" in issue for issue in result.issues))
+            self.assertEqual(store.supplement_backlog_summary()["pending"], 1)
+            with store._connect() as conn:
+                status, error = conn.execute("SELECT status, error FROM daily_runs").fetchone()
+            self.assertEqual(status, "failed")
+            self.assertEqual(error, result.error_message)
 
     def test_supplement_paper_limit_can_override_the_daily_cap_for_history_tasks(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -248,7 +310,7 @@ class SupplementRunTests(unittest.TestCase):
                 "modes.daily_research.settings"
             ) as fake_settings, patch(
                 "sources.arxiv_source.ArxivSource.fetch_papers_by_ids",
-                return_value={"2602.3": _paper("2602.3v1")},
+                return_value={"2602.3v1": _paper("2602.3v1")},
             ):
                 fake_settings.DAILY_MAX_PAPERS_PER_RUN = 10
                 fake_settings.HISTORY_DIR = root
@@ -300,7 +362,7 @@ class SupplementRunTests(unittest.TestCase):
 
             with patch("modes.daily_research.settings") as fake_settings, patch(
                 "sources.arxiv_source.ArxivSource.fetch_papers_by_ids",
-                return_value={"2602.4": _paper("2602.4v1")},
+                return_value={"2602.4v1": _paper("2602.4v1")},
             ):
                 fake_settings.DAILY_MAX_PAPERS_PER_RUN = 10
                 fake_settings.HISTORY_DIR = root
@@ -339,6 +401,60 @@ class SupplementRunTests(unittest.TestCase):
                 [(row["canonical_id"], row["reason"]) for row in rows],
                 [("2602.41", "missed_scan")],
             )
+
+    def test_versioned_repair_stays_retryable_until_its_exact_metadata_is_found(self):
+        from modes.daily_research import _load_supplement_candidates
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            store = DailyResearchStore(root / "db.sqlite")
+            v2 = _paper("2602.30001v2")
+            store.import_legacy_paper(
+                {
+                    "source": "arxiv",
+                    "paper_id": v2.paper_id,
+                    "canonical_id": v2.canonical_id,
+                    "version": v2.version,
+                    "paper_json": v2.to_dict(),
+                },
+                delivered=True,
+            )
+            store.record_supplement_backlog([
+                {
+                    "source": "arxiv",
+                    "canonical_id": "2602.30001",
+                    "version": 1,
+                    "paper_id": "2602.30001",
+                    "reason": "missing_data",
+                    "paper_json": v2.to_dict(),
+                },
+            ])
+            with patch.object(settings, "HISTORY_DIR", root), patch(
+                "sources.arxiv_source.ArxivSource.fetch_papers_by_ids",
+                side_effect=[
+                    {"2602.30001v1": v2},
+                    {"2602.30001v1": _paper("2602.30001v1")},
+                ],
+            ) as fetch:
+                result = _load_supplement_candidates(store, store.start_run(0), paper_limit=1)
+                self.assertEqual(result, ({}, [], 1))
+                self.assertEqual(
+                    store.supplement_backlog_summary()["breakdown"],
+                    {"missing_data": {"failed": 1}},
+                )
+                papers, selected, failures = _load_supplement_candidates(
+                    store, store.start_run(0), paper_limit=1
+                )
+
+            self.assertEqual([call.args[0] for call in fetch.call_args_list], [
+                ["2602.30001v1"],
+                ["2602.30001v1"],
+            ])
+            self.assertEqual([paper.paper_id for paper in papers["arxiv"]], ["2602.30001v1"])
+            self.assertEqual(selected, [("arxiv", "2602.30001", 1)])
+            self.assertEqual(failures, 0)
+            self.assertTrue(store.is_paper_delivered_strict("arxiv", "2602.30001v2"))
+            self.assertFalse(store.is_paper_delivered_strict("arxiv", "2602.30001v1"))
 
     def test_unfetchable_repair_does_not_consume_the_supplement_report_cap(self):
         """A retry failure stays visible but a later missed scan can still run."""
@@ -463,8 +579,24 @@ class ReporterSupplementKindTests(unittest.TestCase):
                 / "Supplement_Report_2026-03-15_14-23-05_000000.md",
             )
             content = html_path.read_text(encoding="utf-8")
+            self.assertIn('data-report-template="v2"', content)
             self.assertIn("补充报告 (Supplement Report)", content)
-            self.assertIn("Generated: 2026-03-15 14:23:05", content)
+            self.assertIn("2026-03-15 14:23:05", content)
+
+            with ExitStack() as stack:
+                for name, value in {**overrides, "HTML_REPORT_TEMPLATE_V2": False}.items():
+                    stack.enter_context(patch.object(settings, name, value))
+                v1_paths = Reporter().generate_reports_by_source(
+                    {"arxiv": [paper_info]},
+                    {"quantum": 1.0},
+                    analyses_by_source={},
+                    token_usage=None,
+                    report_kind="supplement",
+                    report_timestamp=datetime(2026, 3, 15, 14, 23, 5),
+                )
+            v1_content = v1_paths["arxiv_html"].read_text(encoding="utf-8")
+            self.assertIn("补充报告 (Supplement Report)", v1_content)
+            self.assertIn("Generated: 2026-03-15 14:23:05", v1_content)
 
 
 if __name__ == "__main__":

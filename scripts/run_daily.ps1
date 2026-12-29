@@ -89,9 +89,9 @@ function Setup-Venv {
     if ($LASTEXITCODE -ne 0) {
         Write-Log "依赖未完整安装，正在安装..."
 
-        $requirementsFile = Join-Path $PROJECT_DIR "requirements.txt"
+        $requirementsFile = Join-Path $PROJECT_DIR "requirements-core.txt"
         if (Test-Path $requirementsFile) {
-            $pipResult = & pip install -r $requirementsFile 2>&1
+            $pipResult = & python -m pip install -r $requirementsFile 2>&1
             Write-Log ($pipResult | Out-String)
             if ($LASTEXITCODE -ne 0) {
                 Write-Log "ERROR: 安装依赖失败"
@@ -99,7 +99,8 @@ function Setup-Venv {
             }
             Write-Log "依赖安装成功"
         } else {
-            Write-Log "WARNING: requirements.txt 不存在"
+            Write-Log "ERROR: requirements-core.txt 不存在，无法安装 Worker 依赖"
+            exit 1
         }
     } else {
         Write-Log "依赖检查通过"

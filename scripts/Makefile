@@ -1,38 +1,49 @@
-.PHONY: build run stop logs run-once build-multi clean
+.PHONY: build up run stop logs run-once run-now build-multi deploy clean
 
-# Docker compose 文件路径
-COMPOSE_FILE := ../docker-compose.yml
+# 路径按本 Makefile 定位，支持 make -C scripts 或 make -f scripts/Makefile。
+PROJECT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
+COMPOSE_FILE := $(PROJECT_DIR)/tests/docker-compose.yml
+COMPOSE := docker compose --env-file "$(PROJECT_DIR)/.env" -f "$(COMPOSE_FILE)"
+DEPLOY_COMPOSE := docker compose --env-file "$(PROJECT_DIR)/.env" -f "$(PROJECT_DIR)/docker-compose.yml"
 
-# 构建 Docker 镜像
+# 构建本机源码 Worker/WebUI 镜像
 build:
-	docker compose -f $(COMPOSE_FILE) build
+	$(COMPOSE) build
 
-# 启动容器 (后台运行，按 CRON_SCHEDULE 定时执行)
-run:
-	docker compose -f $(COMPOSE_FILE) up -d
+# 启动本机源码服务；tests Compose 的 Worker 使用 manual 模式。
+up run:
+	$(COMPOSE) up -d
 
-# 停止容器
+# 停止本机源码服务
 stop:
-	docker compose -f $(COMPOSE_FILE) down
+	$(COMPOSE) down
 
-# 查看实时日志
+# 查看本机源码服务的实时日志
 logs:
-	docker compose -f $(COMPOSE_FILE) logs -f
+	$(COMPOSE) logs -f
 
 # 立即运行一次 (容器运行完即退出)
 run-once:
-	docker compose -f $(COMPOSE_FILE) run --rm -e MODE=run-once arxiv-daily-researcher
+	$(COMPOSE) run --rm -e MODE=run-once worker
 
-# 启动并立即运行一次 (之后继续按计划定时运行)
+# 启动本机源码服务并立即运行一次
 run-now:
-	docker compose -f $(COMPOSE_FILE) up -d
-	docker compose -f $(COMPOSE_FILE) exec -T --user adr arxiv-daily-researcher python main.py
+	$(COMPOSE) up -d
+	$(COMPOSE) exec -T --user adr worker python main.py
 
-# 多架构构建 (支持 NAS ARM64)
+# 分别构建 Worker/WebUI 的多架构目标（支持 NAS ARM64）。
 build-multi:
 	docker buildx build --platform linux/amd64,linux/arm64 \
-		-f ../docker/Dockerfile -t arxiv-daily-researcher:latest ..
+		--target worker -f "$(PROJECT_DIR)/docker/Dockerfile" \
+		-t arxiv-daily-researcher-test-worker:local "$(PROJECT_DIR)"
+	docker buildx build --platform linux/amd64,linux/arm64 \
+		--target webui -f "$(PROJECT_DIR)/docker/Dockerfile" \
+		-t arxiv-daily-researcher-test-webui:local "$(PROJECT_DIR)"
 
-# 清理容器和镜像
-clean:
-	docker compose -f $(COMPOSE_FILE) down --rmi local --volumes --remove-orphans
+# 部署已发布的 GHCR 镜像，版本由根目录 docker-compose.yml 指定。
+deploy:
+	$(DEPLOY_COMPOSE) pull
+	$(DEPLOY_COMPOSE) up -d
+
+# 本机源码服务使用持久运行数据；清理容器时保留镜像和挂载数据。
+clean: stop

@@ -7,45 +7,82 @@
     <title>arXiv Daily Researcher</title>
     <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png?v=__ASSET_VERSION__" />
     <link rel="icon" type="image/svg+xml" href="/assets/icon.svg?v=__ASSET_VERSION__" />
+    <script>
+      (() => {
+        try {
+          if (localStorage.getItem("adr-modern-glass") === "off") document.documentElement.dataset.glass = "off";
+          const theme = localStorage.getItem("adr-modern-theme");
+          if (["light", "dark", "blue", "blue-dark", "yellow", "yellow-dark"].includes(theme)) {
+            document.documentElement.dataset.theme = theme;
+            document.documentElement.style.colorScheme = theme.endsWith("dark") ? "dark" : "light";
+          }
+          if (localStorage.getItem("adr-modern-language") === "en") {
+            const catalogue = document.createElement("link");
+            catalogue.rel = "modulepreload";
+            catalogue.href = "/assets/app-en.js?v=__ASSET_VERSION__";
+            document.head.append(catalogue);
+          }
+        } catch (_) { /* Storage may be unavailable in hardened browser profiles. */ }
+      })();
+    </script>
     <link rel="stylesheet" href="/assets/app.css?v=__ASSET_VERSION__" />
   </head>
   <body>
     <div id="app" class="app-shell" hidden>
       <aside class="sidebar">
-        <div class="brand">
+        <button id="brand-toggle" class="brand" type="button" aria-label="折叠侧边栏" aria-expanded="true" aria-controls="sidebar-content" aria-describedby="current-version">
           <img class="brand-mark" src="/assets/icon.svg?v=__ASSET_VERSION__" alt="" width="38" height="38" />
-          <div>
-            <strong>arXiv Researcher</strong>
-            <span id="version-label">现代管理面板</span>
+          <span class="brand-copy">
+            <strong>arXiv Daily</strong>
+            <span class="brand-sub">
+              Researcher
+              <span id="current-version" class="brand-version" translate="no"></span>
+            </span>
+          </span>
+        </button>
+        <div id="sidebar-content" class="sidebar-content">
+          <nav id="group-navigation" class="group-navigation" aria-label="主导航"></nav>
+          <div id="sidebar-actions" class="sidebar-actions">
+            <button id="save-button" class="primary-button wide-button" title="Ctrl+S / ⌘S" aria-keyshortcuts="Control+S Meta+S">保存所有更改</button>
+            <div class="sidebar-actions-group configuration-actions">
+              <button id="reload-button" class="secondary-button wide-button" title="重新加载配置">重载配置</button>
+              <button id="restart-worker-button" class="secondary-button wide-button" title="重启研究容器">重启容器</button>
+            </div>
+            <div class="sidebar-actions-group appearance-actions" role="group" aria-label="外观与语言">
+              <button id="theme-button" class="secondary-button sidebar-tool-button" type="button" title="深色模式" aria-label="深色模式" translate="no"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg><span class="sidebar-tool-label">深色模式</span></button>
+              <button id="palette-button" class="secondary-button sidebar-tool-button" type="button" title="浅蓝主题" aria-label="浅蓝主题" translate="no"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 1.7-4.3 1.5 1.5 0 0 1 1-2.7H18a3 3 0 0 0 3-3c0-4.4-4-8-9-8Z"></path><circle cx="7.5" cy="10" r=".8"></circle><circle cx="10.5" cy="6.8" r=".8"></circle><circle cx="15" cy="7.5" r=".8"></circle><circle cx="6.8" cy="14" r=".8"></circle></svg><span class="sidebar-tool-label">浅蓝主题</span></button>
+              <button id="glass-button" class="secondary-button sidebar-tool-button" type="button" title="液态玻璃" aria-label="液态玻璃" aria-pressed="true" translate="no"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="9" width="11" height="11" rx="3"></rect><path d="M9 9V7a3 3 0 0 1 3-3h5a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3h-2"></path></svg><span class="sidebar-tool-label">液态玻璃</span></button>
+              <button id="language-button" class="secondary-button sidebar-tool-button" type="button" title="English" aria-label="English" translate="no"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12M9 3v2M5 5c.5 4 3 7.5 7 10M13 5c-.5 4-4 8-9 11M13 21l4-10 4 10M14.5 17h5"></path></svg><span class="sidebar-tool-label">English</span></button>
+            </div>
+            <div id="sidebar-user-card" class="sidebar-user-card">
+              <div class="sidebar-user-info">
+                <span id="sidebar-user-avatar" class="sidebar-user-avatar" aria-hidden="true">A</span>
+                <span class="sidebar-user-text">
+                  <strong id="sidebar-user-name">admin</strong>
+                  <span id="sidebar-user-role">管理员</span>
+                </span>
+              </div>
+              <button id="logout-button" class="sidebar-logout-button sidebar-tool-button" type="button" title="退出登录" aria-label="退出登录"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H4v16h5M9 12h12M17 8l4 4-4 4"></path></svg><span class="sidebar-tool-label">退出登录</span></button>
+            </div>
           </div>
-        </div>
-        <nav id="group-navigation" class="group-navigation" aria-label="主导航"></nav>
-        <div class="sidebar-actions">
-          <button id="save-button" class="primary-button wide-button">保存所有更改</button>
-          <div class="sidebar-actions-group">
-            <button id="reload-button" class="secondary-button wide-button">重新加载配置</button>
-            <button id="restart-worker-button" class="secondary-button wide-button">重启研究容器</button>
+          <div class="sidebar-meta">
+            <p id="file-status" hidden></p>
+            <a id="version-update" href="https://github.com/yzr278892/arxiv-daily-researcher/releases" target="_blank" rel="noopener noreferrer" hidden></a>
           </div>
-          <div class="sidebar-actions-group">
-            <button id="theme-button" class="secondary-button wide-button" type="button">深色模式</button>
-            <button id="palette-button" class="secondary-button wide-button" type="button">浅蓝主题</button>
-            <button id="language-button" class="secondary-button wide-button" type="button">English</button>
-          </div>
-          <button id="logout-button" class="secondary-button wide-button" type="button">退出登录</button>
-        </div>
-        <div class="sidebar-meta">
-          <p id="file-status">正在读取配置文件…</p>
-          <p id="current-version">当前版本</p>
-          <a id="version-update" href="https://github.com/yzr278892/arxiv-daily-researcher/releases" target="_blank" rel="noopener noreferrer" hidden></a>
         </div>
       </aside>
       <main class="main-area">
-        <div id="top-tabs" class="top-tabs" role="tablist" aria-label="页面导航"></div>
-        <section id="page-root" class="page-root" aria-live="polite"></section>
+        <div class="top-tabs-sentinel" aria-hidden="true"></div>
+        <div class="top-tabs-shell">
+          <div class="top-tabs-frame">
+            <div id="top-tabs" class="top-tabs" role="tablist" aria-label="页面导航"></div>
+          </div>
+        </div>
+        <section id="page-root" class="page-root" role="tabpanel" aria-live="polite"></section>
       </main>
     </div>
 
-    <div id="auth" class="auth-shell" hidden>
+    <div id="auth" class="auth-shell">
       <section class="auth-card">
         <img class="brand-mark large" src="/assets/icon.svg?v=__ASSET_VERSION__" alt="" width="52" height="52" />
         <p class="eyebrow">arXiv Daily Researcher</p>
@@ -53,21 +90,30 @@
         <p id="auth-hint" class="muted">正在读取账户设置…</p>
         <form id="login-form" class="stack-form" hidden>
           <label>用户名<input id="login-username" autocomplete="username" required /></label>
-          <label>密码<input id="login-password" type="password" autocomplete="current-password" required /></label>
+          <label>密码（访客留空）<input id="login-password" type="password" autocomplete="current-password" /></label>
           <button class="primary-button" type="submit">登录</button>
         </form>
+        <form id="register-form" class="stack-form" hidden>
+          <label>用户名<input id="register-username" autocomplete="username" minlength="3" maxlength="64" required /></label>
+          <p class="hint-text">访客可查看报告、检索论文、查看收藏和用量。</p>
+          <button class="primary-button" type="submit">注册并登录</button>
+        </form>
+        <button id="auth-mode-toggle" class="secondary-button wide-button auth-mode-toggle" type="button" hidden>注册访客账户</button>
         <form id="setup-form" class="stack-form" hidden>
           <label>管理员用户名<input id="setup-username" autocomplete="username" required /></label>
           <label>密码（至少 6 个字符）<input id="setup-password" type="password" autocomplete="new-password" required /></label>
           <label>确认密码<input id="setup-password-confirmation" type="password" autocomplete="new-password" required /></label>
+          <label>初始化令牌（远程或反向代理访问时必填）<input id="setup-token" type="password" autocomplete="off" maxlength="1024" /></label>
           <button class="primary-button" type="submit">创建管理员账户</button>
           <button id="skip-auth-button" class="secondary-button" type="button">仅内网使用，跳过登录</button>
         </form>
         <p id="auth-error" class="error-message" role="alert"></p>
+        <button id="auth-retry" class="secondary-button wide-button" type="button" hidden>重试</button>
       </section>
     </div>
 
     <div id="toast" class="toast-stack" role="status" aria-live="polite"></div>
+    <script src="/assets/report-preview.js?v=__ASSET_VERSION__" defer></script>
     <script src="/assets/app.js?v=__ASSET_VERSION__" defer></script>
   </body>
 </html>

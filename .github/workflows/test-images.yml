@@ -1,0 +1,128 @@
+name: Verify Container Startup
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Stage images by digest for this release tag
+        type: string
+        default: ''
+
+jobs:
+  image-smoke:
+    name: Verify images on ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Derive registry image references
+        id: images
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf 'worker=%s\nwebui=%s-config-panel\nversion=%s\n' \
+            "$repo" "$repo" "${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ inputs.release_tag != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Worker for startup checks
+        id: worker
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: worker
+          platforms: linux/${{ matrix.arch }}
+          load: ${{ inputs.release_tag == '' }}
+          tags: ${{ inputs.release_tag == '' && 'adr-smoke-worker:ci' || '' }}
+          outputs: ${{ inputs.release_tag != '' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.images.outputs.worker) || '' }}
+          build-args: |
+            PIP_INDEX_URL=https://pypi.org/simple
+            PIP_TRUSTED_HOST=pypi.org
+          labels: |
+            org.opencontainers.image.title=ArXiv Daily Researcher
+            org.opencontainers.image.description=LLM-powered paper monitoring and analysis worker
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.images.outputs.version }}
+          cache-from: type=gha,scope=worker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=worker-${{ matrix.arch }}
+
+      - name: Build WebUI for startup checks
+        id: webui
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: webui
+          platforms: linux/${{ matrix.arch }}
+          load: ${{ inputs.release_tag == '' }}
+          tags: ${{ inputs.release_tag == '' && 'adr-smoke-webui:ci' || '' }}
+          outputs: ${{ inputs.release_tag != '' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.images.outputs.webui) || '' }}
+          build-args: |
+            PIP_INDEX_URL=https://pypi.org/simple
+            PIP_TRUSTED_HOST=pypi.org
+          labels: |
+            org.opencontainers.image.title=ArXiv Daily Researcher Modern WebUI
+            org.opencontainers.image.description=Modern management WebUI for ArXiv Daily Researcher
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.images.outputs.version }}
+          cache-from: type=gha,scope=webui-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=webui-${{ matrix.arch }}
+
+      - name: Start Worker, WebUI, and collector with isolated mounts
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          WORKER_REF: ${{ steps.images.outputs.worker }}@${{ steps.worker.outputs.digest }}
+          WEBUI_REF: ${{ steps.images.outputs.webui }}@${{ steps.webui.outputs.digest }}
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            docker pull "$WORKER_REF"
+            docker pull "$WEBUI_REF"
+          else
+            WORKER_REF=adr-smoke-worker:ci
+            WEBUI_REF=adr-smoke-webui:ci
+          fi
+          bash scripts/smoke_containers.sh "$WORKER_REF" "$WEBUI_REF"
+          bash scripts/smoke_arxiv_collector.sh "$WORKER_REF"
+
+      - name: Record verified release digests
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          WORKER_DIGEST: ${{ steps.worker.outputs.digest }}
+          WEBUI_DIGEST: ${{ steps.webui.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/adr-image-digests"
+          printf '%s\n' "$WORKER_DIGEST" > "$RUNNER_TEMP/adr-image-digests/worker"
+          printf '%s\n' "$WEBUI_DIGEST" > "$RUNNER_TEMP/adr-image-digests/webui"
+
+      - name: Upload verified release digests
+        if: ${{ inputs.release_tag != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-image-digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/adr-image-digests/
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true

@@ -13,7 +13,8 @@ from utils.deep_analysis_contract import (
     analysis_source_label,
     is_pdf_grounded_analysis,
 )
-from utils.safe_markdown import markdown_link, markdown_text
+from utils.safe_markdown import markdown_link, markdown_math_text, markdown_text
+from utils.safe_url import safe_http_url
 
 from .base_module import BaseModuleRenderer, FormatHelper
 from .trend_renderer import TrendRenderer
@@ -95,16 +96,16 @@ class MetadataRenderer(BaseModuleRenderer):
             if is_arxiv_source:
                 # ArXiv 来源：直接显示 arXiv 链接
                 if paper_meta and paper_meta.url:
-                    field_values['arxiv_url'] = markdown_link(paper_meta.url, paper_meta.url)
+                    url = safe_http_url(paper_meta.url, prefer_https=True)
+                    field_values['arxiv_url'] = markdown_link(url, url)
                 else:
-                    url = data.get('url', '#')
+                    url = safe_http_url(data.get('url', '#'), prefer_https=True)
                     field_values['arxiv_url'] = markdown_link(url, url)
             else:
                 # 期刊来源：如果有arXiv链接，显示在DOI上方
                 if paper_meta and paper_meta.arxiv_url:
-                    field_values['arxiv_url'] = markdown_link(
-                        paper_meta.arxiv_url, paper_meta.arxiv_url
-                    )
+                    url = safe_http_url(paper_meta.arxiv_url, prefer_https=True)
+                    field_values['arxiv_url'] = markdown_link(url, url)
 
                 # 期刊来源：必须显示DOI
                 doi = paper_meta.doi if paper_meta and hasattr(paper_meta, 'doi') else data.get('doi', '')
@@ -224,7 +225,7 @@ class AbstractCnRenderer(BaseModuleRenderer):
             lines.append(f"**{markdown_text(label, multiline=False)}**:")
             lines.append("")
 
-        content_lines = self.apply_format(abstract_cn, config)
+        content_lines = self.apply_format(markdown_math_text(abstract_cn), config)
         lines.extend(content_lines)
 
         return lines
@@ -379,6 +380,12 @@ class ScoringRenderer(BaseModuleRenderer):
         else:
             lines.append(
                 f"**评分**: {score_resp.total_score:.1f} / {score_resp.passing_score:.1f} {status_icon}"
+            )
+        zotero_adjustment = getattr(score_resp, "zotero_ranking_adjustment", 0.0) or 0.0
+        if zotero_adjustment:
+            lines.append(
+                f"**Zotero 排序调整**: {zotero_adjustment:+.1f}；"
+                f"**排序分**: {ranking_score_for(score_resp):.1f}"
             )
         lines.append("")
 

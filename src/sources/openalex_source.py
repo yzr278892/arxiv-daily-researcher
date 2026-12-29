@@ -10,10 +10,13 @@ import re
 import requests
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, List, Dict, Optional
+from typing import Any, List, Dict, Iterator, Optional
 from tenacity import retry, stop_after_attempt, wait_exponential, before_sleep_log
 
+from .arxiv_source import ARXIV_ID_LOOKUP_BATCH_SIZE
 from .base_source import BasePaperSource, PaperMetadata
+from utils.arxiv_request import ArxivRequestDeferred
+from utils.request_identity import PROJECT_USER_AGENT
 from utils.source_registry import OPENALEX_JOURNAL_CATALOG
 
 logger = logging.getLogger(__name__)
@@ -83,11 +86,7 @@ class OpenAlexSource(BasePaperSource):
         self.journal_catalog = journal_catalog or OPENALEX_JOURNAL_CATALOG
 
         self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": "ArxivDailyResearcher/2.0 (https://github.com/yzr278892/arxiv-daily-researcher; yzr278892@gmail.com)"
-            }
-        )
+        self.session.headers["User-Agent"] = PROJECT_USER_AGENT
         if api_key:
             # The official API supports a bearer token as an alternative to
             # ``api_key`` in the query string.  Keep a secret out of request
@@ -136,13 +135,23 @@ class OpenAlexSource(BasePaperSource):
         """获取期刊信息"""
         return self.journal_catalog.get(journal_code.lower())
 
-    def fetch_papers(self, days: int, journals: List[str] = None, **kwargs) -> List[PaperMetadata]:
+    def fetch_papers(
+        self,
+        days: int,
+        journals: List[str] = None,
+        *,
+        scan_started_at: Optional[datetime] = None,
+        days_by_journal: Optional[Dict[str, int]] = None,
+        enrich_arxiv: bool = True,
+        **kwargs,
+    ) -> List[PaperMetadata]:
         """
         从 OpenAlex 抓取指定期刊最近 N 天的论文。
 
         参数:
             days: 搜索最近 N 天的论文
             journals: 期刊代码列表，如 ["prl", "pra"]
+            scan_started_at: 日报首次扫描时间，使用其本地日期确定起止日期。
 
         返回:
             List[PaperMetadata]: 论文元数据列表
@@ -174,13 +183,20 @@ class OpenAlexSource(BasePaperSource):
         self.journals = normalized_journals
 
         all_papers = []
-        from_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        scan_day = (scan_started_at or datetime.now()).date()
+        from_date = (scan_day - timedelta(days=days)).isoformat()
+        to_date = scan_day.isoformat() if scan_started_at is not None else None
 
         logger.info(f"[OpenAlex] 开始抓取期刊论文")
         logger.info(f"  目标期刊: {self.journals}")
-        logger.info(f"  时间范围: 最近 {days} 天（从 {from_date}）")
+        if to_date is None:
+            logger.info("  时间范围: 最近 %s 天（从 %s）", days, from_date)
+        else:
+            logger.info("  时间范围: %s 至 %s", from_date, to_date)
 
         for journal_code in self.journals:
+            journal_days = days_by_journal.get(journal_code, days) if days_by_journal else days
+            journal_from = (scan_day - timedelta(days=journal_days)).isoformat()
             journal_info = self.get_journal_info(journal_code)
             # The journal list above is validated, but retain this guard for
             # future changes to the journal map.
@@ -191,14 +207,16 @@ class OpenAlexSource(BasePaperSource):
             journal_name = journal_info["full_name"]
             display_name = journal_info["display_name"]
 
-            logger.info(f"  正在抓取 {journal_name}...")
+            logger.info("  正在抓取 %s（从 %s）...", journal_name, journal_from)
 
             try:
                 papers = self._fetch_journal_papers(
                     issn_list=issn_list,
                     journal_code=journal_code,
                     journal_name=journal_name,
-                    from_date=from_date,
+                    from_date=journal_from,
+                    to_date=to_date,
+                    enrich_arxiv=enrich_arxiv,
                 )
                 all_papers.extend(papers)
                 logger.info(f"    {display_name}: 发现 {len(papers)} 篇新论文")
@@ -312,6 +330,8 @@ class OpenAlexSource(BasePaperSource):
         journal_name: str,
         doi: str,
         arxiv_id: str,
+        source_date: date,
+        openalex_work_id: Optional[str] = None,
     ) -> PaperMetadata:
         """Rebuild one arXiv record under its journal identity.
 
@@ -331,52 +351,25 @@ class OpenAlexSource(BasePaperSource):
             url=record.url,
             source=journal_code,  # 保留期刊代码
             pdf_url=record.pdf_url,
-            doi=doi,  # 使用期刊的 DOI
+            doi=doi if not doi.startswith("openalex:") else None,
             journal=journal_name,  # 标注期刊名称
             arxiv_id=arxiv_id,
             arxiv_url=record.url,
             categories=list(record.categories or []),
+            source_date=source_date,
+            openalex_work_id=openalex_work_id,
         )
 
-    def _fetch_from_arxiv(
-        self, arxiv_id: str, journal_code: str, journal_name: str, doi: str
-    ) -> Optional[PaperMetadata]:
-        """
-        通过 arXiv ID 从 ArXiv 获取论文元数据。
-
-        保留单篇兼容路径：批量预取未命中的论文仍按需单独获取。
-
-        参数:
-            arxiv_id: arXiv ID
-            journal_code: 期刊代码
-            journal_name: 期刊全名
-            doi: DOI
-
-        返回:
-            Optional[PaperMetadata]: 论文元数据，失败时返回 None
-        """
+    def _fetch_single_arxiv_record(self, arxiv_id: str) -> Optional[PaperMetadata]:
+        """Look up an ID absent from a successful batch."""
         try:
             record = self._fetch_arxiv_records([arxiv_id]).get(arxiv_id)
-            if record is None:
-                logger.warning(f"    ⚠️  arXiv API 未找到论文: {arxiv_id}")
-                return None
-
-            metadata = self._journal_metadata_from_arxiv(
-                record,
-                journal_code=journal_code,
-                journal_name=journal_name,
-                doi=doi,
-                arxiv_id=arxiv_id,
-            )
-
-            logger.info(
-                f"    ✅ [{metadata.title[:30]}...] 使用 arXiv 源获取完整元数据 (arXiv:{arxiv_id})"
-            )
-            return metadata
-
-        except Exception as e:
-            logger.warning(f"    ⚠️  从 arXiv 获取论文失败 ({arxiv_id}): {e}")
+        except Exception as exc:
+            logger.warning("    ⚠️  从 arXiv 获取论文失败 (%s): %s", arxiv_id, exc)
             return None
+        if record is None:
+            logger.warning("    ⚠️  arXiv API 未找到论文: %s", arxiv_id)
+        return record
 
     def _has_legacy_arxiv_history(self, arxiv_id: str) -> bool:
         """Recognize pre-v3.3 journal history written with an arXiv ID.
@@ -534,21 +527,12 @@ class OpenAlexSource(BasePaperSource):
         self,
         results: List[Any],
         journal_code: str,
-        journal_name: str,
         page: int,
         *,
         filter_processed: bool,
-    ) -> Dict[str, PaperMetadata]:
-        """Resolve the arXiv versions of one OpenAlex page with one request.
-
-        Journal pages routinely contain many records that also exist on arXiv.
-        Resolving each of them through its own client and request dominated a
-        journal scan, so the page is collected first and resolved with a
-        batched ``id_list`` lookup.  Only records the scan will keep are
-        requested; a record the API cannot resolve still falls back to the
-        per-paper path at the point of use.
-        """
-        candidates: Dict[str, str] = {}
+    ) -> tuple[dict[str, PaperMetadata], set[str]]:
+        """Return raw arXiv records and IDs missing from successful batches."""
+        candidates = []
         for item_index, item in enumerate(results, start=1):
             if not isinstance(item, dict):
                 continue
@@ -567,29 +551,104 @@ class OpenAlexSource(BasePaperSource):
                     continue
             except Exception:
                 continue
-            candidates.setdefault(arxiv_id, doi)
-        if not candidates:
-            return {}
-        try:
-            records = self._fetch_arxiv_records(list(candidates))
-        except Exception as exc:
-            logger.warning(f"    ⚠️  arXiv 批量补全失败，回退为按需获取: {exc}")
-            return {}
-        prefetched: Dict[str, PaperMetadata] = {}
-        for arxiv_id, doi in candidates.items():
-            record = records.get(arxiv_id)
-            if record is None:
+            candidates.append(arxiv_id)
+        return self._lookup_arxiv_batches(list(dict.fromkeys(candidates)))
+
+    def _lookup_arxiv_batches(self, arxiv_ids: List[str]) -> tuple[dict[str, PaperMetadata], set[str]]:
+        records = {}
+        missing_ids = set()
+        for offset in range(0, len(arxiv_ids), ARXIV_ID_LOOKUP_BATCH_SIZE):
+            batch = arxiv_ids[offset : offset + ARXIV_ID_LOOKUP_BATCH_SIZE]
+            try:
+                found = self._fetch_arxiv_records(batch)
+            except Exception as exc:
+                logger.warning("    ⚠️  arXiv 批量补全失败，相关作品使用 OpenAlex 元数据: %s", exc)
+                if isinstance(exc, ArxivRequestDeferred):
+                    missing_ids.clear()
+                    break
                 continue
-            prefetched[arxiv_id] = self._journal_metadata_from_arxiv(
-                record,
-                journal_code=journal_code,
-                journal_name=journal_name,
-                doi=doi,
-                arxiv_id=arxiv_id,
-            )
-        if prefetched:
-            logger.info("    ⚡ 已批量获取 %d 篇论文的 arXiv 元数据", len(prefetched))
-        return prefetched
+            records.update(found)
+            missing_ids.update(arxiv_id for arxiv_id in batch if arxiv_id not in found)
+        if records:
+            logger.info("    ⚡ 已批量获取 %d 篇论文的 arXiv 元数据", len(records))
+        return records, missing_ids
+
+    def enrich_arxiv_metadata(self, papers: List[PaperMetadata]) -> None:
+        """Look up arXiv metadata for selected journal papers after queue selection."""
+        selected = [paper for paper in papers if paper.arxiv_id and paper.url != paper.arxiv_url]
+        records, missing = self._lookup_arxiv_batches(list(dict.fromkeys(paper.arxiv_id for paper in selected)))
+        for paper in selected:
+            arxiv_id = paper.arxiv_id
+            if arxiv_id in missing:
+                missing.remove(arxiv_id)
+                if record := self._fetch_single_arxiv_record(arxiv_id):
+                    records[arxiv_id] = record
+            if record := records.get(arxiv_id):
+                paper.title = record.title
+                paper.authors = list(record.authors)
+                paper.abstract = record.abstract
+                paper.published_date = record.published_date
+                paper.url = paper.arxiv_url = record.url
+                paper.pdf_url = record.pdf_url or paper.pdf_url
+                paper.categories = list(record.categories)
+
+    def _iter_work_pages(self, params: dict) -> Iterator[list]:
+        """Validate cursor or offset pagination before handing pages to enrichment."""
+        url = f"{self.API_BASE_URL}/works"
+        per_page = 100
+        basic_limit = 10_000
+        cursor = "*" if self.api_key else None
+        seen_cursors = set()
+        page = api_total = 0
+        while True:
+            page += 1
+            request = {**params, "per_page": per_page}
+            if cursor is None:
+                request["page"] = page
+            else:
+                seen_cursors.add(cursor)
+                request["cursor"] = cursor
+
+            logger.debug("  正在获取第 %s 页...", page)
+            data = self._api_request(url, request)
+            if not isinstance(data, dict):
+                raise OpenAlexFetchError("OpenAlex API 响应不是 JSON 对象")
+            results = data.get("results")
+            if not isinstance(results, list):
+                raise OpenAlexFetchError(f"OpenAlex 第 {page} 页缺少有效的 results 列表")
+            meta = data.get("meta")
+            total = meta.get("count") if isinstance(meta, dict) else None
+            if type(total) is not int or total < 0:
+                raise OpenAlexFetchError(f"OpenAlex 第 {page} 页缺少有效的 meta.count")
+            api_total += len(results)
+            if len(results) > per_page or api_total > total:
+                raise OpenAlexFetchError(f"OpenAlex 第 {page} 页结果数与分页总数不一致")
+
+            if cursor is None:
+                # Anonymous calls can use offsets up to 10,000 results. A
+                # short page before the final offset would leave a gap.
+                if total > basic_limit:
+                    raise OpenAlexFetchError("OpenAlex 匿名查询超过 10,000 条，请配置免费 OpenAlex API Key")
+                if len(results) != min(per_page, max(0, total - (page - 1) * per_page)):
+                    raise OpenAlexFetchError(f"OpenAlex 第 {page} 页结果数与分页总数不一致")
+                complete = api_total == total
+            else:
+                if "next_cursor" not in meta:
+                    raise OpenAlexFetchError(f"OpenAlex 第 {page} 页缺少 next_cursor")
+                next_cursor = meta["next_cursor"]
+                complete = next_cursor is None
+                if complete:
+                    if api_total != total:
+                        raise OpenAlexFetchError(f"OpenAlex 第 {page} 页已结束，但只抓取 {api_total}/{total} 条")
+                else:
+                    if not isinstance(next_cursor, str) or not next_cursor.strip():
+                        raise OpenAlexFetchError(f"OpenAlex 第 {page} 页的 next_cursor 无效")
+                    cursor = next_cursor.strip()
+                    if cursor in seen_cursors or not results:
+                        raise OpenAlexFetchError(f"OpenAlex 第 {page} 页的 next_cursor 未推进抓取")
+            yield results
+            if complete:
+                return
 
     def _fetch_journal_papers(
         self,
@@ -599,6 +658,7 @@ class OpenAlexSource(BasePaperSource):
         from_date: str,
         to_date: Optional[str] = None,
         filter_processed: bool = True,
+        enrich_arxiv: bool = True,
     ) -> List[PaperMetadata]:
         """
         抓取单个期刊的论文。
@@ -614,73 +674,42 @@ class OpenAlexSource(BasePaperSource):
         """
         papers = []
 
-        # 构建 ISSN 过滤器（支持多个ISSN）
+        # max_results remains an API-compatible constructor option. Exhaust
+        # the date window so a display limit never hides journal works.
         issn_filter = "|".join(issn_list)
-
-        url = f"{self.API_BASE_URL}/works"
-
-        base_params = {}
-
-        # Daily fetches must exhaust the date window.  ``max_results`` remains
-        # an API-compatible constructor field for older configurations, but it
-        # is not a result budget: a quiet day can have hundreds of papers and
-        # truncating at a user-facing display limit silently loses them.
-        #
-        # OpenAlex supports offset paging only up to a finite depth.  Cursor
-        # paging is therefore required here: a busy journal or a wider retry
-        # window must not silently stop at that API limit.
-        page = 0
-        per_page = 100  # OpenAlex documented per-page maximum
+        date_filter = f"from_publication_date:{from_date}"
+        if to_date:
+            date_filter += f",to_publication_date:{to_date}"
+        params = {
+            "filter": f"primary_location.source.issn:{issn_filter},{date_filter}",
+            "sort": "publication_date:desc",
+            "select": "id,doi,title,authorships,abstract_inverted_index,publication_date,primary_location,open_access,locations,best_oa_location,ids",
+        }
+        seen_work_ids = set()
         api_total = 0
-        cursor = "*"
-        seen_cursors = set()
-
-        while True:
-            if cursor in seen_cursors:
-                raise OpenAlexFetchError("OpenAlex 分页 cursor 重复，无法确认抓取完整性")
-            seen_cursors.add(cursor)
-            page += 1
-            date_filter = f"from_publication_date:{from_date}"
-            if to_date:
-                date_filter += f",to_publication_date:{to_date}"
-            params = {
-                "filter": f"primary_location.source.issn:{issn_filter},{date_filter}",
-                "per-page": per_page,
-                "cursor": cursor,
-                "sort": "publication_date:desc",
-                "select": "id,doi,title,authorships,abstract_inverted_index,publication_date,primary_location,open_access,locations,best_oa_location,ids",
-            }
-            params.update(base_params)
-
-            logger.debug(f"  正在获取第 {page} 页...")
-            data = self._api_request(url, params)
-            if not isinstance(data, dict):
-                raise OpenAlexFetchError("OpenAlex API 响应不是 JSON 对象")
-
-            results = data.get("results", [])
-            if not isinstance(results, list):
-                raise OpenAlexFetchError("OpenAlex API 响应 results 字段不是列表")
+        for page, results in enumerate(self._iter_work_pages(params), start=1):
             if not results:
-                logger.debug(f"  第 {page} 页无更多结果，停止分页")
                 break
             api_total += len(results)
 
-            # Resolve this page's arXiv versions in one batched lookup before
-            # the per-record loop needs them; the loop still validates each
-            # record and falls back to a single fetch on a miss.
-            prefetched_arxiv = self._prefetch_page_arxiv(
-                results,
-                journal_code,
-                journal_name,
-                page,
-                filter_processed=filter_processed,
-            )
+            arxiv_records, missing_arxiv_ids = {}, set()
+            if enrich_arxiv:
+                arxiv_records, missing_arxiv_ids = self._prefetch_page_arxiv(
+                    results, journal_code, page, filter_processed=filter_processed,
+                )
 
             for item_index, item in enumerate(results, start=1):
                 try:
                     if not isinstance(item, dict):
                         raise OpenAlexFetchError("条目不是 JSON 对象")
 
+                    raw_id = item.get("id")
+                    work_id = None
+                    if isinstance(raw_id, str) and (match := _OPENALEX_WORK_ID_RE.fullmatch(raw_id.strip())):
+                        work_id = match.group("work_id").upper()
+                        if work_id in seen_work_ids:
+                            raise OpenAlexFetchError("分页重复返回同一个 OpenAlex work ID")
+                        seen_work_ids.add(work_id)
                     doi = self._work_identity(item)
                     title = self._clean_title(item.get("title"))
                     published_date = self._parse_date(item.get("publication_date"))
@@ -772,23 +801,25 @@ class OpenAlexSource(BasePaperSource):
                             title[:30],
                         )
                         continue
-                    logger.info(
-                        f"    🔄 [{title[:30]}...] 检测到 arXiv 版本: {arxiv_id}，转而使用 ArXiv 源获取完整元数据"
-                    )
-                    arxiv_metadata = prefetched_arxiv.get(arxiv_id)
-                    if arxiv_metadata is None:
-                        arxiv_metadata = self._fetch_from_arxiv(
-                            arxiv_id, journal_code, journal_name, doi
+                    if arxiv_id in missing_arxiv_ids:
+                        missing_arxiv_ids.remove(arxiv_id)
+                        found = self._fetch_single_arxiv_record(arxiv_id)
+                        if found is not None:
+                            arxiv_records[arxiv_id] = found
+                    arxiv_record = arxiv_records.get(arxiv_id)
+                    if arxiv_record is not None:
+                        metadata = self._journal_metadata_from_arxiv(
+                            arxiv_record,
+                            journal_code=journal_code,
+                            journal_name=journal_name,
+                            doi=doi,
+                            arxiv_id=arxiv_id,
+                            source_date=published_date.date(),
+                            openalex_work_id=work_id,
                         )
-                    if arxiv_metadata:
-                        arxiv_metadata.source_date = published_date.date()
-                        papers.append(arxiv_metadata)
-                        continue  # 跳过 OpenAlex 的元数据提取，直接处理下一篇论文
-                    logger.warning(f"    ⚠️  从 ArXiv 获取失败，回退到 OpenAlex 元数据")
-                else:
-                    logger.debug(
-                        f"    ℹ️  [{title[:30]}...] 未找到 arXiv 版本，使用 OpenAlex 元数据"
-                    )
+                        papers.append(metadata)
+                        logger.debug("    [%s] 使用 arXiv 元数据 (%s)", title[:30], arxiv_id)
+                        continue
 
                 # 构建论文元数据
                 metadata = PaperMetadata(
@@ -804,23 +835,9 @@ class OpenAlexSource(BasePaperSource):
                     journal=journal_name,
                     arxiv_id=arxiv_id,
                     arxiv_url=arxiv_url,
+                    openalex_work_id=work_id,
                 )
                 papers.append(metadata)
-
-            # A short page is the normal terminal signal.  A full cursor page
-            # must contain a usable continuation token.  Treating a missing
-            # token as an ordinary end would turn an API/proxy truncation into
-            # a plausible-looking, but incomplete, daily report.
-            if len(results) < per_page:
-                break
-
-            meta = data.get("meta")
-            next_cursor = meta.get("next_cursor") if isinstance(meta, dict) else None
-            if not isinstance(next_cursor, str) or not next_cursor.strip():
-                raise OpenAlexFetchError(
-                    f"OpenAlex 第 {page} 页已满但未返回有效 next_cursor"
-                )
-            cursor = next_cursor.strip()
 
         logger.info(f"  共获取 {len(papers)} 篇论文（API 返回 {api_total} 条，分 {page} 页）")
         return papers

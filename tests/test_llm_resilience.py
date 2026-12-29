@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from config import Settings  # noqa: E402
 from utils.config_io import build_config_dict, flatten_config_dict  # noqa: E402
+from utils.llm_protocol import LLMResponseError  # noqa: E402
 from utils.llm_resilience import (  # noqa: E402
     build_llm_client,
     is_retryable_llm_error,
@@ -50,6 +51,15 @@ class LLMErrorClassificationTests(unittest.TestCase):
         ]
         for exc in transient:
             self.assertTrue(is_retryable_llm_error(exc), msg=repr(exc))
+
+    def test_wrapped_gateway_status_retains_its_retry_classification(self):
+        for status in (400, 401, 413, 415, 422, 429, 500, 503):
+            for link in ("__cause__", "__context__"):
+                with self.subTest(status=status, link=link):
+                    inner = _status_error(openai.APIStatusError, status)
+                    wrapper = LLMResponseError("Synthetic protocol failure")
+                    setattr(wrapper, link, inner)
+                    self.assertEqual(is_retryable_llm_error(wrapper), status == 429 or status >= 500)
 
 
 class LLMClientBoundsTests(unittest.TestCase):
@@ -96,6 +106,29 @@ class LLMRetryPolicyTests(unittest.TestCase):
             with self.assertRaises(openai.AuthenticationError):
                 call()
         self.assertEqual(calls["n"], 1)
+
+    def test_wrapped_payload_limit_sends_only_one_sdk_request(self):
+        requests = []
+
+        def transport(request):
+            requests.append(request)
+            return httpx.Response(413, json={"error": {"message": "Synthetic payload limit"}})
+
+        with openai.OpenAI(
+            api_key="synthetic-only", base_url="https://relay.test/v1", max_retries=0,
+            http_client=httpx.Client(transport=httpx.MockTransport(transport)),
+        ) as client, patch.multiple("utils.llm_resilience.settings", **self._WAIT_PATCH):
+            @llm_retry()
+            def call():
+                try:
+                    client.chat.completions.create(model="synthetic", messages=[])
+                except openai.APIStatusError as exc:
+                    raise LLMResponseError("Synthetic protocol failure") from exc
+
+            with self.assertRaises(LLMResponseError) as raised:
+                call()
+            self.assertEqual(raised.exception.__cause__.status_code, 413)
+        self.assertEqual(len(requests), 1)
 
     def test_exhausted_retries_reraise_original_error(self):
         with patch.multiple("utils.llm_resilience.settings", **self._WAIT_PATCH):

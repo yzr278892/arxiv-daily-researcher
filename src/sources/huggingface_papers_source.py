@@ -376,29 +376,48 @@ class HuggingFacePapersSource(BasePaperSource):
             params = None
             current_page = next_page
 
-    def _feed_dates(self, days: int, now: Optional[datetime] = None) -> List[date]:
+    def _feed_dates(
+        self,
+        days: int,
+        now: Optional[datetime] = None,
+        *,
+        availability_lag_days: Optional[int] = None,
+        lookback_grace_days: Optional[int] = None,
+    ) -> List[date]:
         normal_days = max(1, int(days))
         now_utc = now or datetime.now(timezone.utc)
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=timezone.utc)
         else:
             now_utc = now_utc.astimezone(timezone.utc)
-        newest_available = now_utc.date() - timedelta(days=self.availability_lag_days)
-        total_days = normal_days + self.lookback_grace_days
+        lag = self.availability_lag_days if availability_lag_days is None else availability_lag_days
+        grace = self.lookback_grace_days if lookback_grace_days is None else lookback_grace_days
+        newest_available = now_utc.date() - timedelta(days=lag)
+        total_days = normal_days + grace
         return [newest_available - timedelta(days=offset) for offset in range(total_days)]
 
     def fetch_papers(
-        self, days: int, now: Optional[datetime] = None, **_kwargs: Any
+        self,
+        days: int,
+        now: Optional[datetime] = None,
+        *,
+        availability_lag_days: Optional[int] = None,
+        lookback_grace_days: Optional[int] = None,
+        **_kwargs: Any,
     ) -> List[PaperMetadata]:
         """Fetch all unprocessed HF daily-paper entries in the safe date window."""
-        feed_dates = self._feed_dates(days, now=now)
+        feed_dates = self._feed_dates(
+            days,
+            now=now,
+            availability_lag_days=availability_lag_days,
+            lookback_grace_days=lookback_grace_days,
+        )
         logger.info("[Hugging Face Papers] 开始抓取补充论文流")
         logger.info(
-            "  日榜日期: %s 至 %s（可用性滞后 %s 天，额外回看 %s 天）",
+            "  日榜日期: %s 至 %s（共 %s 天）",
             feed_dates[-1].isoformat(),
             feed_dates[0].isoformat(),
-            self.availability_lag_days,
-            self.lookback_grace_days,
+            len(feed_dates),
         )
         logger.info("  抓取策略: 每个日期完整跟随分页至空页（不受结果数量限制）")
 

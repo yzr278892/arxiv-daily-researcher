@@ -17,7 +17,9 @@
 import json
 import html
 import logging
+import re
 import smtplib
+import ssl
 import hashlib
 import hmac
 import base64
@@ -36,6 +38,7 @@ from typing import List, Dict, Optional, Any
 import requests
 
 from utils.safe_url import safe_configured_http_url, safe_http_url
+from utils.secret_redaction import redact_credentials
 from utils.safe_markdown import markdown_link, markdown_text
 
 logger = logging.getLogger(__name__)
@@ -47,6 +50,18 @@ TEMPLATE_DIR = (
 EMAIL_TEMPLATE_DIR = (
     Path(__file__).resolve().parent.parent.parent / "configs" / "templates" / "email"
 )
+
+
+def _delivery_error(exc: Exception) -> str:
+    """Summarize a delivery error for logs, outbox state, and callers."""
+    if isinstance(exc, requests.exceptions.RequestException):
+        # Transport diagnostics can contain a credential-bearing path or
+        # proxy URL, including in relative request targets.
+        name = type(exc).__name__
+        if exc.response is not None:
+            return f"{name} (HTTP {exc.response.status_code})"
+        return name
+    return redact_credentials(exc, limit=420, hide_urls=True) or type(exc).__name__
 
 
 def _load_template(name: str, platform: Optional[str] = None) -> Optional[str]:
@@ -85,12 +100,17 @@ def _load_template(name: str, platform: Optional[str] = None) -> Optional[str]:
         return None
 
 
+_TEMPLATE_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+
+
 def _render_template(template: str, **kwargs) -> str:
-    """渲染模板，将 {变量名} 替换为实际值。未提供的变量保留原样。"""
-    result = template
-    for key, value in kwargs.items():
-        result = result.replace(f"{{{key}}}", str(value))
-    return result
+    """单次扫描渲染模板，避免已替换内容中的花括号触发二次替换。"""
+    if not kwargs:
+        return template
+    return _TEMPLATE_PLACEHOLDER_RE.sub(
+        lambda match: str(kwargs[match.group(1)]) if match.group(1) in kwargs else match.group(0),
+        template,
+    )
 
 
 def _load_email_template(name: str) -> Optional[str]:
@@ -164,6 +184,8 @@ class WorkflowResult:
     # a retryable repair, skipped source, or capped sub-batch remains.
     issues: List[str] = field(default_factory=list)
     error_message: Optional[str] = None
+    started: bool = False
+    partial: bool = False
 
 
 @dataclass
@@ -262,22 +284,65 @@ class EmailNotifier(BaseNotifier):
                     part.add_header("Content-Disposition", f"attachment; filename={filepath.name}")
                     msg.attach(part)
 
-        # 发送
+        # 发送（显式校验 TLS 证书与主机名）
+        tls_context = ssl.create_default_context()
         if self.port == 465:
             # SSL 直连
-            with smtplib.SMTP_SSL(self.host, self.port, timeout=30) as server:
+            with smtplib.SMTP_SSL(self.host, self.port, timeout=30, context=tls_context) as server:
                 server.login(self.user, self.password)
                 server.sendmail(self.from_addr, self.to_addrs, msg.as_string())
         else:
             # STARTTLS
             with smtplib.SMTP(self.host, self.port, timeout=30) as server:
                 if self.use_tls:
-                    server.starttls()
+                    server.starttls(context=tls_context)
                 server.login(self.user, self.password)
                 server.sendmail(self.from_addr, self.to_addrs, msg.as_string())
 
         logger.info(f"邮件已发送至: {', '.join(self.to_addrs)}")
         return True
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int, suffix: str = "\n\n...(内容已截断)") -> str:
+    """Truncate text so its UTF-8 encoding never exceeds ``max_bytes``."""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    suffix_bytes = suffix.encode("utf-8")
+    budget = max(0, max_bytes - len(suffix_bytes))
+    trimmed = raw[:budget].decode("utf-8", errors="ignore")
+    return trimmed + suffix
+
+
+def _truncate_telegram_html(text: str, max_chars: int = 4000, suffix: str = "\n\n...(内容已截断)") -> str:
+    """Truncate Telegram HTML without splitting an open tag or leaving unclosed tags."""
+    if len(text) <= max_chars:
+        return text
+    budget = max(0, max_chars - len(suffix) - 64)
+    cut = text[:budget]
+    # Avoid cutting inside an incomplete HTML tag or entity
+    last_lt = cut.rfind("<")
+    last_gt = cut.rfind(">")
+    if last_lt > last_gt:
+        cut = cut[:last_lt]
+    last_amp = cut.rfind("&")
+    last_semi = cut.rfind(";")
+    if last_amp > last_semi and len(cut) - last_amp <= 10:
+        cut = cut[:last_amp]
+    # Close any still-open Telegram HTML tags in reverse order
+    stack: list[str] = []
+    for match in re.finditer(r"<(/?)(b|i|u|s|code|pre|blockquote|a)(?:\s[^>]*)?>", cut, re.IGNORECASE):
+        closing, tag = match.group(1), match.group(2).lower()
+        if closing:
+            if tag in stack:
+                while stack:
+                    popped = stack.pop()
+                    if popped == tag:
+                        break
+        else:
+            stack.append(tag)
+    closing_tags = "".join(f"</{tag}>" for tag in reversed(stack))
+    return cut + closing_tags + suffix
 
 
 class WebhookNotifier(BaseNotifier):
@@ -316,9 +381,14 @@ class WebhookNotifier(BaseNotifier):
         }
         if self.proxies:
             request_kwargs["proxies"] = self.proxies
-        resp = requests.post(url, **request_kwargs)
-        resp.raise_for_status()
-        self._validate_platform_response(resp)
+        try:
+            resp = requests.post(url, **request_kwargs)
+            resp.raise_for_status()
+            self._validate_platform_response(resp)
+        except (requests.exceptions.RequestException, RuntimeError) as exc:
+            # The WebUI test action logs a traceback. Suppress the raw
+            # request exception even when this sender is used on its own.
+            raise RuntimeError(_delivery_error(exc)) from None
         logger.info(f"Webhook [{self.platform}] 通知已发送")
         return True
 
@@ -331,7 +401,7 @@ class WebhookNotifier(BaseNotifier):
             # Slack incoming webhooks conventionally return a bare `ok` body,
             # rather than JSON.
             if response.text.strip().lower() != "ok":
-                raise RuntimeError(f"Webhook [slack] 业务失败: {response.text[:500]!r}")
+                raise RuntimeError("Webhook [slack] 业务失败，响应应为 ok")
             return
 
         try:
@@ -342,27 +412,28 @@ class WebhookNotifier(BaseNotifier):
             ) from exc
 
         if not isinstance(body, dict):
-            raise RuntimeError(f"Webhook [{self.platform}] 返回了无效响应: {body!r}")
+            raise RuntimeError(f"Webhook [{self.platform}] 返回了无效响应")
 
         if self.platform in ("wechat_work", "dingtalk"):
-            if body.get("errcode") != 0:
-                raise RuntimeError(
-                    f"Webhook [{self.platform}] 业务失败: "
-                    f"errcode={body.get('errcode')!r}, errmsg={body.get('errmsg', '')!r}"
-                )
+            code_field = "errcode"
+            if body.get(code_field) == 0:
+                return
         elif self.platform == "telegram":
-            if body.get("ok") is not True:
-                raise RuntimeError(
-                    f"Webhook [telegram] 业务失败: "
-                    f"description={body.get('description', '')!r}"
-                )
+            code_field = "error_code"
+            if body.get("ok") is True:
+                return
+        else:
+            return
+
+        # Keep provider error codes. Response text may echo a raw secret.
+        code = body.get(code_field)
+        detail = f" ({code_field}={code})" if type(code) is int else ""
+        raise RuntimeError(f"Webhook [{self.platform}] 业务失败{detail}")
 
     def _format_wechat_work(self, subject: str, body: str):
         """企业微信机器人 — body 已含完整 Markdown 模板内容"""
-        content = body
-        # 企业微信 markdown 限制 4096 字节
-        if len(content.encode("utf-8")) > 4000:
-            content = content[:1300] + "\n\n...(内容已截断)"
+        # 企业微信 markdown 限制 4096 字节，按 UTF-8 字节安全截断
+        content = _truncate_utf8_bytes(body, 4000)
         payload = {"msgtype": "markdown", "markdown": {"content": content}}
         return self.webhook_url, payload, {"Content-Type": "application/json"}
 
@@ -397,19 +468,18 @@ class WebhookNotifier(BaseNotifier):
     def _format_telegram(self, subject: str, body: str):
         """Telegram Bot"""
         chat_id = self.extra.get("chat_id", "")
-        text = f"<b>{html.escape(subject)}</b>\n\n{body}"
-        # Telegram 消息限 4096 字符
-        if len(text) > 4000:
-            text = text[:3900] + "\n\n...(内容已截断)"
+        text = _truncate_telegram_html(f"<b>{html.escape(subject)}</b>\n\n{body}", max_chars=4000)
         payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
         return self.webhook_url, payload, {"Content-Type": "application/json"}
 
     def _format_slack(self, subject: str, body: str):
         """Slack Incoming Webhook"""
+        header_text = subject if len(subject) <= 150 else subject[:147] + "..."
+        section_text = body if len(body) <= 3000 else body[:2985] + "\n\n...(内容已截断)"
         payload = {
             "blocks": [
-                {"type": "header", "text": {"type": "plain_text", "text": subject}},
-                {"type": "section", "text": {"type": "mrkdwn", "text": body}},
+                {"type": "header", "text": {"type": "plain_text", "text": header_text}},
+                {"type": "section", "text": {"type": "mrkdwn", "text": section_text}},
             ]
         }
         return self.webhook_url, payload, {"Content-Type": "application/json"}
@@ -697,9 +767,10 @@ class NotifierAgent:
             try:
                 self.send_run_result_to_channel(channel, result)
                 outcomes[channel] = None
-            except Exception as e:
-                outcomes[channel] = str(e)
-                logger.warning("通知发送失败 (%s): %s", channel, e)
+            except Exception as exc:
+                error = _delivery_error(exc)
+                outcomes[channel] = error
+                logger.warning("通知发送失败 (%s): %s", channel, error)
         return outcomes
 
     def enqueue_run_result(self, store, run_id: str, result: RunResult) -> int:
@@ -720,86 +791,17 @@ class NotifierAgent:
                 created += 1
         return created
 
-    def deliver_pending_run_results(self, store, limit: int = 100) -> Dict[str, int]:
-        """Deliver due daily-report notifications, preserving per-channel state.
+    def deliver_pending_run_results(
+        self, store, limit: int = 100, *, run_id: Optional[str] = None
+    ) -> Dict[str, int]:
+        """Deliver due daily notifications, preserving per-channel state.
 
-        A failed channel is rescheduled in the outbox; it never changes the
-        completed-paper state or reopens an already delivered report as new work.
+        Failure notices get one attempt per dispatch. A channel outage should
+        not keep a failed scan running through the whole retry budget.
         """
-        rows = store.claim_due_notifications(event_type="daily_run_result", limit=limit)
-        summary = {"claimed": len(rows), "sent": 0, "deferred": 0}
-        max_attempts = max(1, int(getattr(self.settings, "RETRY_MAX_ATTEMPTS", 3)))
-
-        for row in rows:
-            outbox_id = row["outbox_id"]
-            channel = row["channel"]
-            try:
-                payload = json.loads(row["payload_json"])
-                result = RunResult(**payload["result"])
-            except Exception as exc:
-                store.reschedule_notification(
-                    outbox_id,
-                    f"通知 payload 无法恢复: {exc}",
-                    self._retry_delay(max_attempts),
-                )
-                logger.error("通知 outbox payload 无法恢复 (id=%s): %s", outbox_id, exc)
-                summary["deferred"] += 1
-                continue
-
-            if channel not in self.notifiers_by_channel:
-                delay = max(60, self._retry_delay(max_attempts))
-                store.reschedule_notification(
-                    outbox_id,
-                    f"通知渠道当前未配置: {channel}",
-                    delay,
-                )
-                logger.warning(
-                    "通知 outbox 暂不发送 (id=%s, channel=%s)：渠道未配置，%ss 后重试",
-                    outbox_id,
-                    channel,
-                    delay,
-                )
-                summary["deferred"] += 1
-                continue
-
-            sent = False
-            last_error = None
-            for attempt in range(1, max_attempts + 1):
-                try:
-                    self.send_run_result_to_channel(channel, result)
-                    store.mark_notification_sent(outbox_id)
-                    summary["sent"] += 1
-                    sent = True
-                    break
-                except Exception as exc:
-                    last_error = exc
-                    if attempt < max_attempts:
-                        wait_seconds = self._retry_delay(attempt)
-                        logger.warning(
-                            "通知发送失败，将重试 (outbox=%s, channel=%s, %s/%s, %ss): %s",
-                            outbox_id,
-                            channel,
-                            attempt,
-                            max_attempts,
-                            wait_seconds,
-                            exc,
-                        )
-                        store.increment_notification_attempt(outbox_id)
-                        time.sleep(wait_seconds)
-
-            if not sent:
-                retry_after = self._retry_delay(max_attempts)
-                store.reschedule_notification(outbox_id, str(last_error), retry_after)
-                logger.error(
-                    "通知多次发送失败，已保留待补发 (outbox=%s, channel=%s, %ss 后重试): %s",
-                    outbox_id,
-                    channel,
-                    retry_after,
-                    last_error,
-                )
-                summary["deferred"] += 1
-
-        return summary
+        return self._deliver_pending_outbox(
+            store, "daily_run_result", RunResult, self.send_run_result_to_channel, limit, run_id=run_id
+        )
 
     # ------------------------------------------------------------------
     # 长任务汇总通知
@@ -840,8 +842,9 @@ class NotifierAgent:
                 self.send_workflow_result_to_channel(channel, result)
                 outcomes[channel] = None
             except Exception as exc:
-                outcomes[channel] = str(exc)
-                logger.warning("长任务通知发送失败 (%s): %s", channel, exc)
+                error = _delivery_error(exc)
+                outcomes[channel] = error
+                logger.warning("长任务通知发送失败 (%s): %s", channel, error)
         return outcomes
 
     def enqueue_workflow_result(self, store, run_id: str, result: WorkflowResult) -> int:
@@ -851,9 +854,11 @@ class NotifierAgent:
         automatic supplement workflows, and historical-report queues.  Its
         uniqueness key keeps a retry/restart from sending a second summary.
         """
-        if result.success and not self.settings.NOTIFY_ON_SUCCESS:
-            return 0
-        if not result.success and not self.settings.NOTIFY_ON_FAILURE:
+        if result.started:
+            allowed = self.settings.NOTIFY_ON_SUCCESS or self.settings.NOTIFY_ON_FAILURE
+        else:
+            allowed = self.settings.NOTIFY_ON_SUCCESS if result.success else self.settings.NOTIFY_ON_FAILURE
+        if not allowed:
             return 0
 
         payload = {"result": asdict(result)}
@@ -865,78 +870,105 @@ class NotifierAgent:
 
     def deliver_pending_workflow_results(self, store, limit: int = 100) -> Dict[str, int]:
         """Deliver durable long-task summaries with the same retry policy as reports."""
-        rows = store.claim_due_notifications(event_type="workflow_result", limit=limit)
-        summary = {"claimed": len(rows), "sent": 0, "deferred": 0}
-        max_attempts = max(1, int(getattr(self.settings, "RETRY_MAX_ATTEMPTS", 3)))
+        return self._deliver_pending_outbox(
+            store, "workflow_result", WorkflowResult, self.send_workflow_result_to_channel, limit
+        )
 
-        for row in rows:
+    def _deliver_pending_outbox(
+        self, store, event_type, result_type, send_result, limit, *, run_id=None
+    ) -> Dict[str, int]:
+        summary = {"claimed": 0, "sent": 0, "deferred": 0}
+        max_attempts = max(1, int(getattr(self.settings, "RETRY_MAX_ATTEMPTS", 3)))
+        daily = event_type == "daily_run_result"
+        label = "通知" if daily else "长任务通知"
+
+        for row in store.iter_claimed_notifications(event_type, limit, run_id=run_id):
+            summary["claimed"] += 1
             outbox_id = row["outbox_id"]
+            claim_token = row["claim_token"]
             channel = row["channel"]
             try:
                 payload = json.loads(row["payload_json"])
-                result = WorkflowResult(**payload["result"])
+                result = result_type(**payload["result"])
+                if daily and (
+                    not isinstance(result.report_paths, dict)
+                    or any(not isinstance(path, str) for path in result.report_paths.values())
+                    or not isinstance(payload.get("report_archive", ""), str)
+                ):
+                    raise ValueError("Invalid notification report metadata")
             except Exception as exc:
-                store.reschedule_notification(
-                    outbox_id,
-                    f"长任务通知 payload 无法恢复: {exc}",
-                    self._retry_delay(max_attempts),
-                )
-                logger.error("长任务通知 outbox payload 无法恢复 (id=%s): %s", outbox_id, exc)
-                summary["deferred"] += 1
+                error = _delivery_error(exc)
+                if store.fail_notification_permanently(
+                    outbox_id, claim_token, f"{label} payload 无法恢复: {error}"
+                ):
+                    logger.error(
+                        "%s payload 无法恢复，已转入失败终态 (id=%s): %s", label, outbox_id, error
+                    )
+                    summary["failed"] = summary.get("failed", 0) + 1
                 continue
+
+            if daily and result.success and result.report_paths:
+                from utils.report_publication import make_committed_reports_available
+
+                # The archive may change in settings while a durable row is
+                # waiting. New rows keep the archive used by their producer.
+                archive = payload.get("report_archive") or getattr(self.settings, "REPORTS_DIR", None)
+                try:
+                    ready = make_committed_reports_available(
+                        Path(archive) if archive is not None else None, row["run_id"], result.report_paths
+                    )
+                except (OSError, ValueError):
+                    ready = False
+                if not ready:
+                    if store.reschedule_notification(outbox_id, claim_token, "日报文件等待恢复发布。", 60):
+                        summary["deferred"] += 1
+                    continue
 
             if channel not in self.notifiers_by_channel:
                 delay = max(60, self._retry_delay(max_attempts))
-                store.reschedule_notification(
-                    outbox_id,
-                    f"通知渠道当前未配置: {channel}",
-                    delay,
-                )
-                logger.warning(
-                    "长任务通知 outbox 暂不发送 (id=%s, channel=%s)：渠道未配置，%ss 后重试",
-                    outbox_id,
-                    channel,
-                    delay,
-                )
-                summary["deferred"] += 1
+                if store.reschedule_notification(
+                    outbox_id, claim_token, f"通知渠道当前未配置: {channel}", delay
+                ):
+                    logger.warning(
+                        "%s outbox 暂不发送 (id=%s, channel=%s)：渠道未配置，%ss 后重试",
+                        label, outbox_id, channel, delay,
+                    )
+                    summary["deferred"] += 1
                 continue
 
-            sent = False
-            last_error = None
-            for attempt in range(1, max_attempts + 1):
-                try:
-                    self.send_workflow_result_to_channel(channel, result)
-                    store.mark_notification_sent(outbox_id)
-                    summary["sent"] += 1
-                    sent = True
+            attempt_limit = 1 if daily and not result.success else max_attempts
+            for attempt in range(1, attempt_limit + 1):
+                attempts = store.renew_notification_claim(outbox_id, claim_token, retry=attempt > 1)
+                if attempts is None:
                     break
+                try:
+                    send_result(channel, result)
                 except Exception as exc:
-                    last_error = exc
-                    if attempt < max_attempts:
+                    last_error = _delivery_error(exc)
+                    if attempt < attempt_limit:
                         wait_seconds = self._retry_delay(attempt)
                         logger.warning(
-                            "长任务通知发送失败，将重试 (outbox=%s, channel=%s, %s/%s, %ss): %s",
-                            outbox_id,
-                            channel,
-                            attempt,
-                            max_attempts,
-                            wait_seconds,
-                            exc,
+                            "%s发送失败，将重试 (outbox=%s, channel=%s, %s/%s, %ss): %s",
+                            label, outbox_id, channel, attempt, attempt_limit, wait_seconds, last_error,
                         )
-                        store.increment_notification_attempt(outbox_id)
                         time.sleep(wait_seconds)
-
-            if not sent:
-                retry_after = self._retry_delay(max_attempts)
-                store.reschedule_notification(outbox_id, str(last_error), retry_after)
-                logger.error(
-                    "长任务通知多次发送失败，已保留待补发 (outbox=%s, channel=%s, %ss 后重试): %s",
-                    outbox_id,
-                    channel,
-                    retry_after,
-                    last_error,
-                )
-                summary["deferred"] += 1
+                else:
+                    # Record the receipt outside the transport exception handler.
+                    # If SQLite fails, lease expiry makes the row recoverable.
+                    if store.mark_notification_sent(outbox_id, claim_token):
+                        summary["sent"] += 1
+                    break
+            else:
+                # The transport failed on every attempt. Settlement still
+                # requires ownership because the last send may outlive its lease.
+                retry_attempt = min(attempts, max_attempts) if daily else max_attempts
+                retry_after = self._retry_delay(retry_attempt)
+                if store.reschedule_notification(outbox_id, claim_token, last_error, retry_after):
+                    logger.error(
+                        "%s发送失败，已保留待补发 (outbox=%s, channel=%s, %ss 后重试): %s",
+                        label, outbox_id, channel, retry_after, last_error,
+                    )
+                    summary["deferred"] += 1
 
         return summary
 
@@ -975,8 +1007,10 @@ class NotifierAgent:
                     notifier.send(subject, body, attachments, html_body=html_body)
                 else:
                     notifier.send(subject, body, attachments)
-            except Exception as e:
-                logger.warning(f"趋势通知发送失败 ({type(notifier).__name__}): {e}")
+            except Exception as exc:
+                logger.warning(
+                    "趋势通知发送失败 (%s): %s", type(notifier).__name__, _delivery_error(exc)
+                )
 
     # ------------------------------------------------------------------
     # 错误告警通知
@@ -1015,8 +1049,10 @@ class NotifierAgent:
                     notifier.send(subject, body, html_body=html_body)
                 else:
                     notifier.send(subject, body)
-            except Exception as e:
-                logger.warning(f"错误告警发送失败 ({type(notifier).__name__}): {e}")
+            except Exception as exc:
+                logger.warning(
+                    "错误告警发送失败 (%s): %s", type(notifier).__name__, _delivery_error(exc)
+                )
 
     # ------------------------------------------------------------------
     # 格式化辅助方法
@@ -1089,31 +1125,29 @@ class NotifierAgent:
         return issues[:8] + ([f"另有 {len(issues) - 8} 项问题，详见运行日志"] if len(issues) > 8 else [])
 
     def _format_workflow_subject(self, result: WorkflowResult) -> str:
-        status = "INTERRUPTED" if result.interrupted else ("SUCCESS" if result.success else "FAILED")
+        status = self._workflow_status(result)[0]
         workflow = markdown_text(result.workflow, multiline=False)
         timestamp = markdown_text(result.run_timestamp, multiline=False)
         return f"ArXiv Daily Researcher - {workflow} {status} ({timestamp})"
 
     @staticmethod
-    def _workflow_status_label(result: WorkflowResult) -> str:
-        if result.interrupted:
-            return "已中断"
-        return "已完成" if result.success else "失败"
-
-    @staticmethod
-    def _workflow_status_theme(result: WorkflowResult) -> tuple[str, str, str, str, str]:
+    def _workflow_status(result: WorkflowResult) -> tuple[str, str, str, str, str, str]:
         """Return the shared status label and email palette for one workflow."""
+        if result.started:
+            return "STARTED", "已开始", "已开始", "#193955", "#2563eb", "#eff6ff"
         if result.interrupted:
-            return "已中断", "⏸ 已中断", "#5a3811", "#d97706", "#fff7ed"
+            return "INTERRUPTED", "已中断", "⏸ 已中断", "#5a3811", "#d97706", "#fff7ed"
+        if result.partial:
+            return "PARTIAL", "部分完成", "部分完成", "#5a3811", "#d97706", "#fff7ed"
         if result.success:
-            return "已完成", "✓ 已完成", "#1a1f36", "#27ae60", "#eaf6f0"
-        return "失败", "✕ 失败", "#4a1f1f", "#e53e3e", "#fff5f5"
+            return "SUCCESS", "已完成", "✓ 已完成", "#1a1f36", "#27ae60", "#eaf6f0"
+        return "FAILED", "失败", "✕ 失败", "#4a1f1f", "#e53e3e", "#fff5f5"
 
     def _format_workflow_body_for_platform(
         self, result: WorkflowResult, platform: Optional[str]
     ) -> str:
         """Render the same compact workflow notice for every chat platform."""
-        status = self._workflow_status_label(result)
+        status = self._workflow_status(result)[1]
         if platform == "telegram":
             summary = self._workflow_summary_items(result)
             lines = [
@@ -1180,7 +1214,7 @@ class NotifierAgent:
 
     def _format_workflow_html_body(self, result: WorkflowResult) -> str:
         """Build a status-card email matching the daily-report visual language."""
-        status, badge, header_color, accent_color, surface_color = self._workflow_status_theme(result)
+        _, status, badge, header_color, accent_color, surface_color = self._workflow_status(result)
         row_html = "".join(
             f'<tr style="background:{"#ffffff" if index % 2 == 0 else "#fafbfe"};">'
             f'<th style="width:38%;padding:11px 14px;text-align:left;color:#526078;font-size:12px;'
@@ -1281,7 +1315,9 @@ class NotifierAgent:
         )
 
     @staticmethod
-    def _format_daily_markdown_fragments(result: RunResult) -> tuple[str, str, str]:
+    def _format_daily_markdown_fragments(
+        result: RunResult, *, wechat_tags: bool = False
+    ) -> tuple[str, str, str]:
         """Render external daily-result fields into safe Markdown fragments."""
         source_lines = []
         for source in sorted(result.papers_by_source.keys()):
@@ -1324,9 +1360,12 @@ class NotifierAgent:
                     )
                 else:
                     score_label = f"Score: {score:.1f}"
-                top_lines.append(
-                    f'> <font color="comment">{score_label} | {tldr}</font>'
-                )
+                if wechat_tags:
+                    top_lines.append(
+                        f'> <font color="comment">{score_label} | {tldr}</font>'
+                    )
+                else:
+                    top_lines.append(f"> {score_label} | {tldr}")
                 if link:
                     top_lines.append(f"> {link}")
 
@@ -1366,7 +1405,9 @@ class NotifierAgent:
         template_name = "success" if result.success else "failure"
         template = _load_template(template_name)
 
-        source_summary, report_list, top_papers = self._format_daily_markdown_fragments(result)
+        source_summary, report_list, top_papers = self._format_daily_markdown_fragments(
+            result, wechat_tags=(platform == "wechat_work")
+        )
 
         if template:
             return _render_template(
@@ -1409,7 +1450,7 @@ class NotifierAgent:
                 has_separate_relevance = bool(paper.get("has_separate_relevance_score"))
                 src = self._html_escape(paper.get("source", "").upper())
                 tldr = self._html_escape(paper.get("tldr", "")[:140])
-                url = safe_http_url(paper.get("url", ""))
+                url = safe_http_url(paper.get("url", ""), prefer_https=True)
                 score_label = f"Score: <b>{score:.1f}</b>"
                 if has_separate_relevance and isinstance(relevance_score, (int, float)) and isinstance(
                     qualification_threshold, (int, float)
@@ -1530,7 +1571,7 @@ class NotifierAgent:
                 has_separate_relevance = bool(p.get("has_separate_relevance_score"))
                 src = markdown_text(p.get("source", "").upper(), multiline=False)
                 tldr = markdown_text(p.get("tldr", "")[:120], multiline=False)
-                url = safe_http_url(p.get("url", ""))
+                url = safe_http_url(p.get("url", ""), prefer_https=True)
                 lines.append(f"  {i}. [{src}] {title}")
                 if has_separate_relevance and isinstance(relevance_score, (int, float)) and isinstance(
                     qualification_threshold, (int, float)
@@ -1640,7 +1681,7 @@ class NotifierAgent:
             has_separate_relevance = bool(p.get("has_separate_relevance_score"))
             src = self._html_escape(p.get("source", "").upper())
             tldr = self._html_escape(p.get("tldr", "")[:200])
-            url = safe_http_url(p.get("url", ""))
+            url = safe_http_url(p.get("url", ""), prefer_https=True)
             link_html = (
                 (
                     f'<p style="margin:8px 0 0;">'

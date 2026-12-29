@@ -21,10 +21,11 @@ services:
     tty: true
     network_mode: host
 
-    env_file:
-      - ../.env
-
+    # Tasks read the mounted .env on startup. Only container controls
+    # belong in the environment inherited by each task.
     environment:
+      - ADR_REPAIR_OWNERSHIP=${ADR_REPAIR_OWNERSHIP:-false}
+      - LOG_KEEP_DAYS=${LOG_KEEP_DAYS:-30}
       - TZ=Asia/Shanghai
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -60,7 +61,7 @@ services:
     restart: unless-stopped
 
     ports:
-      - "${ADR_WEBUI_BIND_ADDRESS:-0.0.0.0}:${ADR_TEST_WEBUI_PORT:-8501}:8501"
+      - "${ADR_WEBUI_BIND_ADDRESS:-127.0.0.1}:${ADR_TEST_WEBUI_PORT:-8501}:8501"
     extra_hosts:
       - host.docker.internal:host-gateway
     command:
@@ -76,6 +77,8 @@ services:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
       - WEBUI_COOKIE_SECURE=${WEBUI_COOKIE_SECURE:-false}
+      - WEBUI_SETUP_TOKEN=${WEBUI_SETUP_TOKEN:-}
+      - WEBUI_GUEST_REGISTRATION_ENABLED=${WEBUI_GUEST_REGISTRATION_ENABLED:-false}
 
     volumes:
       - ../configs:/app/configs
@@ -91,3 +94,32 @@ services:
       timeout: 15s
       retries: 3
       start_period: 20s
+
+  # Opt in on the one host responsible for metadata acquisition. Other hosts
+  # configure its URL/token; an unavailable collector never falls back direct.
+  arxiv-collector:
+    profiles: [arxiv-collector]
+    image: arxiv-daily-researcher-test-worker:local
+    restart: unless-stopped
+    network_mode: host
+    entrypoint: ["/arxiv-collector-entrypoint.sh"]
+    command: ["--host", "${ADR_ARXIV_COLLECTOR_BIND_ADDRESS:-127.0.0.1}", "--port", "${ADR_ARXIV_COLLECTOR_PORT:-8731}"]
+    # The collector reads the read-only mounted .env on startup. Keep only
+    # container controls in its inherited process environment.
+    environment:
+      - TZ=Asia/Shanghai
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - ADR_ARXIV_COLLECTOR_BIND_ADDRESS=${ADR_ARXIV_COLLECTOR_BIND_ADDRESS:-127.0.0.1}
+      - ADR_ARXIV_COLLECTOR_PORT=${ADR_ARXIV_COLLECTOR_PORT:-8731}
+    volumes:
+      - ../data:/app/data
+      - ../configs:/app/configs:ro
+      - ../runtime:/app/runtime:ro
+      - ../.env:/app/.env:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request; h=os.environ.get('ADR_ARXIV_COLLECTOR_BIND_ADDRESS','127.0.0.1'); h='::1' if h=='::' else ('127.0.0.1' if h=='0.0.0.0' else h); host=f'[{h}]' if ':' in h and not h.startswith('[') else h; p=os.environ.get('ADR_ARXIV_COLLECTOR_PORT','8731'); r=urllib.request.urlopen(f'http://{host}:{p}/health',timeout=5); assert r.status==200"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s

@@ -1,14 +1,23 @@
 """Authoritative SQLite history and resumable state for daily research."""
 
+import hashlib
 import json
 import math
 import re
 import sqlite3
 import threading
 import uuid
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Collection, Dict, Iterable, Iterator, Optional, Sequence, Tuple, TYPE_CHECKING
+
+from utils.llm_providers import provider_secret_key
+from utils.paper_search_index import (
+    CANDIDATE_ENTITIES_SQL, PAPER_ACTIVITY_SQL, PAPER_PUBLISHED_SQL, PaperSearchIndex, candidate_expression,
+)
+from utils.secret_redaction import redact_credentials
+from utils.run_lock import current_run_owner
 
 if TYPE_CHECKING:
     from agents.analysis_agent import Stage2Response
@@ -25,6 +34,47 @@ V1_PASS_SIGNAL_STRENGTH = 0.25
 # (JSON: {run_id, phase, updated_at}); cleared when the run reaches a
 # terminal state and consumed by the WebUI progress panel.
 _RUN_PHASE_STATE_KEY = "daily_run_phase"
+
+_NOTIFICATION_LEASE_SECONDS = 900
+_OPERATIONAL_RUN_KINDS = "run_kind IN ('daily', 'daily_research', 'backfill', 'backfill_run')"
+_SUPPLEMENT_BACKLOG_PAGE_SIZE = 50
+_SUPPLEMENT_BACKLOG_RETRY_ORDER = "CASE status WHEN 'pending' THEN 0 ELSE 1 END"
+_SUPPLEMENT_BACKLOG_REASON_ORDER = "CASE reason WHEN 'missed_scan' THEN 1 ELSE 0 END"
+_SUPPLEMENT_BACKLOG_ORDER = (
+    f"{_SUPPLEMENT_BACKLOG_RETRY_ORDER}, {_SUPPLEMENT_BACKLOG_REASON_ORDER}, "
+    "created_at, backlog_id"
+)
+_SUPPLEMENT_BACKLOG_READY = "status IN ('pending', 'failed')"
+_HISTORY_MAINTENANCE_PARENT = (
+    "CASE WHEN json_valid(progress_json) THEN json_extract(progress_json, '$.retry_of') END"
+)
+_HISTORY_MAINTENANCE_ORDER = (
+    "CASE WHEN json_valid(progress_json) THEN "
+    "COALESCE(json_extract(progress_json, '$.completed_at'), "
+    "json_extract(progress_json, '$.started_at')) END"
+)
+
+EDITABLE_PAPER_METADATA = frozenset({
+    "title", "abstract", "authors", "categories", "journal", "published_date",
+})
+
+
+def _finite_paper_score(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        score = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return score if math.isfinite(score) else None
+
+
+class PaperRevisionConflict(ValueError):
+    """The exact stored paper changed between selection and the write."""
+
+    def __init__(self, current_revision: str):
+        super().__init__("The paper has changed. Read its current revision and retry.")
+        self.current_revision = current_revision
 
 
 class DailyResearchStore:
@@ -48,9 +98,11 @@ class DailyResearchStore:
         "pdf_url",
     )
 
-    def __init__(self, db_path: Path):
+    def __init__(
+        self, db_path: Path, *, connection_gate: Callable[[], AbstractContextManager] = nullcontext,
+    ):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._connection_gate = connection_gate
         self._lock = threading.Lock()
         self._connection_guard = threading.RLock()
         # One connection per thread, opened on first use and kept for the life
@@ -60,16 +112,12 @@ class DailyResearchStore:
         # Connections are never shared between threads, and each call site
         # keeps its existing ``with conn`` commit/rollback semantics.
         self._local = threading.local()
+        self._connections: set[sqlite3.Connection] = set()
         self._database_identity: tuple[int, int] | None = None
-        self._coverage_connection: sqlite3.Connection | None = None
-        self._coverage_identity: tuple[int, int] | None = None
-        self._coverage_data_version: int | None = None
-        # ``daily_papers`` and ``paper_entities`` are aligned once the backfill
-        # has run.  Probing for gaps means scanning the whole paper table, which
-        # every archive read did; remember the confirmed state and invalidate it
-        # whenever this store inserts a paper row.
-        self._entity_coverage_valid = False
-        self._init_db()
+        self._paper_search_index = PaperSearchIndex()
+        with self._connection_gate():
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_db()
 
     @staticmethod
     def _paper_identity_or_none():
@@ -147,6 +195,25 @@ class DailyResearchStore:
             return None
         return stat.st_dev, stat.st_ino
 
+    @staticmethod
+    @contextmanager
+    def read_only_connection(db_path: Path):
+        """Open a snapshot without initializing, migrating or creating the ledger."""
+        uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            with conn:
+                conn.execute("BEGIN")
+                yield conn
+
+    @contextmanager
+    def read_snapshot(self):
+        """Keep related reads in one transaction and across the restore gate."""
+        with self._connection_gate(), self._connect() as conn:
+            conn.execute("BEGIN")
+            yield conn
+
     def _connect(self):
         """Return this thread's ledger connection, opening it on first use.
 
@@ -160,432 +227,104 @@ class DailyResearchStore:
             conn = getattr(self._local, "connection", None)
             if conn is not None and identity == getattr(self._local, "identity", None):
                 return conn
-            if conn is not None:
-                conn.close()
-            conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA busy_timeout=30000")
-            identity = self._file_identity()
-            self._local.connection = conn
-            self._local.identity = identity
-            if self._database_identity is None:
-                self._database_identity = identity
-            elif identity != self._database_identity:
-                # A restore or WebDAV download atomically replaced the file.
-                # Old SQLite handles keep referring to its previous inode.
-                self._database_identity = identity
-                self._entity_coverage_valid = False
-                self._init_db()
-            return conn
+            # Even a read endpoint can write the journal mode or run a schema
+            # migration when first opening the ledger or observing a restore.
+            with self._connection_gate():
+                if conn is not None:
+                    self._connections.discard(conn)
+                    conn.close()
+                conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA busy_timeout=30000")
+                identity = self._file_identity()
+                self._connections.add(conn)
+                self._local.connection = conn
+                self._local.identity = identity
+                if self._database_identity is None:
+                    self._database_identity = identity
+                elif identity != self._database_identity:
+                    # A restore or WebDAV download atomically replaced the file.
+                    # Old SQLite handles keep referring to its previous inode.
+                    self._database_identity = identity
+                    self._init_db()
+                return conn
+
+    def __enter__(self) -> "DailyResearchStore":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close all tracked per-thread SQLite connections held by this store."""
+        with self._connection_guard:
+            connections = list(self._connections)
+            self._connections.clear()
+            self._local = threading.local()
+            for conn in connections:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _init_db(self):
-        with self._connect() as conn:
-            # Records which one-time data migrations already completed.  It is
-            # created first because the migrations below consult it before they
-            # scan or rewrite completed rows.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    migration TEXT PRIMARY KEY,
-                    applied_at TEXT NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS daily_runs (
-                    run_id TEXT PRIMARY KEY,
-                    started_at TEXT NOT NULL,
-                    scan_started_at TEXT,
-                    scan_days INTEGER,
-                    scanned_sources_json TEXT,
-                    completed_at TEXT,
-                    status TEXT NOT NULL,
-                    total_papers INTEGER DEFAULT 0,
-                    error TEXT,
-                    report_paths_json TEXT,
-                    run_kind TEXT NOT NULL DEFAULT 'daily'
-                )
-                """
-            )
-            self._migrate_run_scan_state(conn)
-            self._migrate_run_kind(conn)
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS daily_papers (
-                    source TEXT NOT NULL,
-                    paper_id TEXT NOT NULL,
-                    canonical_id TEXT NOT NULL DEFAULT '',
-                    version INTEGER NOT NULL DEFAULT 0,
-                    entity_id TEXT,
-                    first_seen_at TEXT NOT NULL,
-                    last_seen_at TEXT NOT NULL,
-                    run_id TEXT,
-                    paper_json TEXT NOT NULL,
-                    score_json TEXT,
-                    score_audit_json TEXT,
-                    abstract_cn TEXT,
-                    analysis_json TEXT,
-                    scored_at TEXT,
-                    translated_at TEXT,
-                    analyzed_at TEXT,
-                    score_input_fingerprint TEXT,
-                    translation_input_fingerprint TEXT,
-                    analysis_input_fingerprint TEXT,
-                    completed_at TEXT,
-                    last_error TEXT,
-                    tldr_status TEXT NOT NULL DEFAULT 'pending',
-                    report_repair_status TEXT NOT NULL DEFAULT 'not_needed',
-                    report_repair_error TEXT,
-                    legacy_report_at TEXT,
-                    queue_scope TEXT NOT NULL DEFAULT 'daily',
-                    backfill_target_date TEXT,
-                    PRIMARY KEY (source, paper_id)
-                )
-                """
-            )
-            self._run_migration(conn, "paper_identity", self._migrate_paper_identity)
-            # Quarantining pre-scope backfill leftovers is a one-time repair; the
-            # modern write path already stores the correct queue scope, so the
-            # unconditional UPDATE plus EXISTS subquery must not rescan
-            # ``daily_papers`` on every process start.
-            self._run_migration(
-                conn, "paper_queue_scope", self._migrate_paper_queue_scope
-            )
-            self._migrate_stage_state(conn)
-            self._run_migration(conn, "tldr_state", self._migrate_tldr_state)
-            self._migrate_report_repair_state(conn)
-            self._migrate_legacy_report_timestamp(conn)
-            self._migrate_stage_fingerprints(conn)
-            self._migrate_score_audit_state(conn)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_papers_run ON daily_papers(run_id)")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_daily_papers_completed ON daily_papers(completed_at)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_daily_papers_scope_pending "
-                "ON daily_papers(queue_scope, completed_at)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_daily_papers_identity "
-                "ON daily_papers(source, canonical_id, version)"
-            )
+        from utils.daily_research_store_schema import initialize_daily_research_schema
 
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS paper_deliveries (
-                    delivery_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    run_id TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    paper_id TEXT NOT NULL,
-                    canonical_id TEXT NOT NULL,
-                    version INTEGER NOT NULL DEFAULT 0,
-                    report_path TEXT,
-                    report_at TEXT,
-                    delivered_at TEXT NOT NULL,
-                    UNIQUE(run_id, source, paper_id)
-                )
-                """
-            )
-            self._run_migration(
-                conn, "delivery_identity", self._migrate_delivery_identity
-            )
-            self._migrate_delivery_report_timestamp(conn)
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_paper_deliveries_identity "
-                "ON paper_deliveries(source, canonical_id, version)"
-            )
-            self._migrate_delivery_exact_version_constraint(conn)
+        initialize_daily_research_schema(self)
 
-            # An outbox makes notification delivery independent from paper completion.
-            # A notification can be retried without allowing the paper back into a
-            # later daily scan as a supposedly new result.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS notification_outbox (
-                    outbox_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    run_id TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    channel TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending',
-                    attempt_count INTEGER NOT NULL DEFAULT 0,
-                    next_attempt_at TEXT NOT NULL,
-                    claimed_at TEXT,
-                    last_error TEXT,
-                    created_at TEXT NOT NULL,
-                    sent_at TEXT,
-                    UNIQUE(run_id, event_type, channel)
-                )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_notification_outbox_pending "
-                "ON notification_outbox(status, next_attempt_at)"
-            )
+    @staticmethod
+    def _migrate_notification_claim_token(conn: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(notification_outbox)")}
+        if "claim_token" not in columns:
+            try:
+                conn.execute("ALTER TABLE notification_outbox ADD COLUMN claim_token TEXT")
+            except sqlite3.OperationalError:
+                # Another process can open and upgrade the same ledger first.
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(notification_outbox)")}
+                if "claim_token" not in columns:
+                    raise
 
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS maintenance_outbox (
-                    task_key TEXT PRIMARY KEY,
-                    payload_json TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending',
-                    attempt_count INTEGER NOT NULL DEFAULT 0,
-                    next_attempt_at TEXT NOT NULL,
-                    claimed_at TEXT,
-                    last_error TEXT,
-                    created_at TEXT NOT NULL,
-                    completed_at TEXT
-                )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_maintenance_outbox_pending "
-                "ON maintenance_outbox(status, next_attempt_at)"
-            )
+    @staticmethod
+    def _migrate_backfill_retry_at(conn: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(backfill_queue)")}
+        if "retry_at" not in columns:
+            conn.execute("ALTER TABLE backfill_queue ADD COLUMN retry_at REAL")
 
-            # A per-source checkpoint is advanced only in the same
-            # transaction that completes a successful daily scan/report.  If
-            # any fetch, scoring, translation, analysis, report generation,
-            # or final delivery commit fails, its old checkpoint remains in
-            # place and the next run expands its lookback window instead of
-            # letting those papers age out of the fixed daily scan window.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS daily_scan_watermarks (
-                    source TEXT PRIMARY KEY,
-                    successful_scan_started_at TEXT NOT NULL,
-                    run_id TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
+    @classmethod
+    def _migrate_supplement_backlog_day(cls, conn: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(supplement_backlog)")}
+        if "published_day" not in columns:
+            try:
+                conn.execute("ALTER TABLE supplement_backlog ADD COLUMN published_day TEXT")
+            except sqlite3.OperationalError:
+                # Worker and WebUI can upgrade a shared ledger concurrently.
+                if not any(
+                    row["name"] == "published_day"
+                    for row in conn.execute("PRAGMA table_info(supplement_backlog)")
+                ):
+                    raise
+        cursor = conn.execute(
+            "SELECT backlog_id, paper_json FROM supplement_backlog "
+            "WHERE paper_json IS NOT NULL ORDER BY backlog_id"
+        )
+        while rows := cursor.fetchmany(500):
+            dates = []
+            for row in rows:
+                day = cls._published_date_from_payload(cls._paper_payload_from_row(row))
+                dates.append((day.isoformat() if day else None, row["backlog_id"]))
+            conn.executemany(
+                "UPDATE supplement_backlog SET published_day = ? WHERE backlog_id = ?", dates
             )
-            # Scan receipts complement the checkpoint; they never replace it.
-            # A watermark answers "what interval is safe to recover from?",
-            # while this table answers "what did this run actually query?".
-            # Keep failed receipts too: they are exactly the evidence needed to
-            # distinguish a genuinely quiet day from an incomplete scan.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS daily_scan_receipts (
-                    receipt_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    run_id TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    receipt_json TEXT NOT NULL,
-                    recorded_at TEXT NOT NULL,
-                    UNIQUE(run_id, source)
-                )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_daily_scan_receipts_run "
-                "ON daily_scan_receipts(run_id, receipt_id)"
-            )
-            # Append-only, cross-workflow source observations.  Daily scan
-            # receipts remain the authoritative checkpoint evidence and keep
-            # their one-row-per-run/source shape; this table additionally
-            # records historical range scans, supplement metadata lookups and
-            # optional enrichment requests for the health panel.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS source_health_events (
-                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    run_id TEXT,
-                    task_kind TEXT NOT NULL DEFAULT '',
-                    source TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed')),
-                    candidate_count INTEGER,
-                    error_summary TEXT,
-                    occurred_at TEXT NOT NULL,
-                    origin_key TEXT UNIQUE
-                )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_source_health_events_source_time "
-                "ON source_health_events(source, occurred_at DESC, event_id DESC)"
-            )
-            self._backfill_source_health_events(conn)
-            self._migrate_backfill_target_dates(conn)
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_daily_papers_backfill_pending "
-                "ON daily_papers(queue_scope, backfill_target_date, completed_at)"
-            )
-            # Small key/value scratch state for cross-run decisions such as
-            # "this remote version was already announced". Values are opaque
-            # strings owned by the caller; nothing here is ever deleted.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS app_state (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            # LLM token usage per run and model, persisted when a run ends.
-            # Trend runs use a synthetic run id and mode='trend_research'.
-            # Rows are append-only history; nothing is ever pruned.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS run_token_usage (
-                    run_id TEXT NOT NULL,
-                    mode TEXT NOT NULL DEFAULT 'daily_research',
-                    model TEXT NOT NULL,
-                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
-                    cached_prompt_tokens INTEGER NOT NULL DEFAULT 0,
-                    completion_tokens INTEGER NOT NULL DEFAULT 0,
-                    total_tokens INTEGER NOT NULL DEFAULT 0,
-                    recorded_at TEXT NOT NULL,
-                    PRIMARY KEY (run_id, model)
-                )
-                """
-            )
-            self._migrate_token_usage_cached_input(conn)
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_run_token_usage_recorded "
-                "ON run_token_usage(recorded_at)"
-            )
-            # Lightweight health observations from *real* LLM calls.  They
-            # intentionally sit beside run/token history so the WebUI can
-            # inspect one authoritative local database without making an
-            # extra paid provider request.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS llm_health_events (
-                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    role TEXT NOT NULL CHECK (role IN ('cheap', 'smart')),
-                    model TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed')),
-                    error_summary TEXT,
-                    occurred_at TEXT NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_llm_health_events_role_time "
-                "ON llm_health_events(role, occurred_at DESC, event_id DESC)"
-            )
-            # Reader-owned paper preferences (like/dislike). Rows are never
-            # deleted: clearing a preference writes 'none' so the history of
-            # what was marked stays intact. Snapshots of title/authors keep
-            # each row self-contained even if the paper is later re-queued.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS paper_preferences (
-                    source TEXT NOT NULL,
-                    paper_id TEXT NOT NULL,
-                    canonical_id TEXT,
-                    version INTEGER,
-                    preference TEXT NOT NULL
-                        CHECK (preference IN ('like', 'dislike', 'none')),
-                    title TEXT NOT NULL,
-                    authors_json TEXT NOT NULL DEFAULT '[]',
-                    categories_json TEXT NOT NULL DEFAULT '[]',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (source, paper_id)
-                )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_paper_preferences_updated "
-                "ON paper_preferences(updated_at)"
-            )
-
-            # Learned-preference evidence. Rows are upserted in place (never
-            # deleted), so a changed opinion updates its own contribution and
-            # the aggregate weight evolves with every new signal.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS preference_learning_signals (
-                    source TEXT NOT NULL,
-                    paper_id TEXT NOT NULL,
-                    term TEXT NOT NULL,
-                    term_type TEXT NOT NULL
-                        CHECK (term_type IN ('keyword', 'author')),
-                    signal_kind TEXT NOT NULL
-                        CHECK (signal_kind IN ('preference', 'v1_pass')),
-                    signal REAL NOT NULL,
-                    recorded_at TEXT NOT NULL,
-                    PRIMARY KEY (source, paper_id, term, term_type, signal_kind)
-                )
-                """
-            )
-
-            # Papers that need a supplement run: legacy entries whose data is
-            # incomplete (missing card / translation / analysis) and papers a
-            # historical range scan found to be entirely missing.  Rows are
-            # resolved by marking them delivered; failed fetch attempts stay
-            # re-selectable so a later supplement run can retry them.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS supplement_backlog (
-                    backlog_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    source TEXT NOT NULL,
-                    canonical_id TEXT NOT NULL,
-                    version INTEGER NOT NULL DEFAULT 0,
-                    paper_id TEXT,
-                    reason TEXT NOT NULL
-                        CHECK (reason IN (
-                            'missing_data', 'missing_analysis',
-                            'missing_translation', 'missed_scan'
-                        )),
-                    detail TEXT,
-                    paper_json TEXT,
-                    status TEXT NOT NULL DEFAULT 'pending'
-                        CHECK (status IN ('pending', 'delivered', 'failed', 'skipped')),
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    resolved_run_id TEXT,
-                    UNIQUE(source, canonical_id, version)
-                )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_supplement_backlog_status "
-                "ON supplement_backlog(status, reason, created_at)"
-            )
-
-            # A requested historical date range is durable work, not merely a
-            # transient WebUI click.  Each calendar day gets its own queue row
-            # so the worker can process reports sequentially and retain the
-            # remaining dates across a restart or a per-day failure.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS backfill_queue (
-                    backfill_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    batch_id TEXT NOT NULL,
-                    target_date TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending'
-                        CHECK (status IN ('pending', 'running', 'completed', 'failed')),
-                    requested_at TEXT NOT NULL,
-                    started_at TEXT,
-                    completed_at TEXT,
-                    run_id TEXT,
-                    error TEXT,
-                    UNIQUE(batch_id, target_date)
-                )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_backfill_queue_pending "
-                "ON backfill_queue(status, requested_at, target_date, backfill_id)"
-            )
-            self._run_migration(conn, "paper_entities", self._migrate_paper_entities)
 
     @staticmethod
     def _run_migration(conn: sqlite3.Connection, name: str, migration) -> None:
         """Run a one-time data migration unless it already completed.
 
-        Each of these migrations scans completed rows and re-parses their
-        metadata JSON.  The columns they normalise are written correctly by the
-        current code, so re-running them on every process start only delayed a
-        worker or WebUI boot on a populated database.  A recorded name marks
-        the pass as complete; a failure raises before the row is written, so
-        the next open retries the migration.
+        Some migrations scan or rewrite the historical ledger. Current
+        writes already maintain the migrated data, so reopening the ledger
+        should skip that work. The completion marker is written only after a
+        successful pass, so a failure leaves the migration eligible to retry.
 
         ``_ensure_paper_entity_coverage`` still repairs gaps that older tools
         or direct compatibility callers insert after the initial pass.
@@ -616,14 +355,35 @@ class DailyResearchStore:
             "scan_started_at": "TEXT",
             "scan_days": "INTEGER",
             "scanned_sources_json": "TEXT",
+            "scan_window_options_json": "TEXT",
+            "scan_source_days_json": "TEXT",
         }
         for name, definition in additions.items():
             if name not in columns:
                 conn.execute(f"ALTER TABLE daily_runs ADD COLUMN {name} {definition}")
 
     @staticmethod
-    def _migrate_run_kind(conn):
-        """Tag pre-4.1 run rows as ordinary daily runs."""
+    def _migrate_initial_scan_windows(conn):
+        conn.execute("""CREATE TABLE IF NOT EXISTS daily_initial_scan_windows (
+            source TEXT PRIMARY KEY, window_start TEXT NOT NULL
+        )""")
+        # Recover the oldest outstanding window from plans recorded by older workers.
+        conn.execute("""
+            INSERT INTO daily_initial_scan_windows (source, window_start)
+            SELECT lower(trim(sources.value)),
+                   min(strftime('%Y-%m-%dT%H:%M:%f+00:00', julianday(r.scan_started_at) - r.scan_days))
+            FROM daily_runs r, json_each(CASE WHEN json_valid(r.scanned_sources_json)
+                                             THEN r.scanned_sources_json ELSE '[]' END) sources
+            WHERE r.run_kind = 'daily' AND r.status IN ('failed', 'interrupted', 'deferred', 'running')
+              AND r.scan_days > 0 AND julianday(r.scan_started_at) IS NOT NULL
+              AND sources.type = 'text' AND trim(sources.value) != ''
+              AND NOT EXISTS (SELECT 1 FROM daily_scan_watermarks w WHERE w.source = lower(trim(sources.value)))
+            GROUP BY lower(trim(sources.value))
+        """)
+
+    @staticmethod
+    def _migrate_run_tracking(conn):
+        """Identify run kinds and leave pre-existing owner information unset."""
         columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(daily_runs)").fetchall()
         }
@@ -631,6 +391,28 @@ class DailyResearchStore:
             conn.execute(
                 "ALTER TABLE daily_runs ADD COLUMN run_kind TEXT NOT NULL DEFAULT 'daily'"
             )
+        if "run_owner" not in columns:
+            conn.execute("ALTER TABLE daily_runs ADD COLUMN run_owner TEXT")
+        conn.execute(
+            f"""CREATE INDEX IF NOT EXISTS idx_daily_runs_operational
+                ON daily_runs(started_at DESC, run_id DESC) WHERE {_OPERATIONAL_RUN_KINDS}"""
+        )
+
+    @staticmethod
+    def _migrate_daily_run_retry(conn):
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(daily_runs)")}
+        for name, definition in (
+            ("retry_at", "REAL"),
+            ("retry_attempt", "INTEGER NOT NULL DEFAULT 0"),
+            ("retry_submitted_conflicts", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE daily_runs ADD COLUMN {name} {definition}")
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_daily_runs_retry ON daily_runs(retry_at)
+               WHERE run_kind = 'daily' AND retry_at IS NOT NULL
+                 AND status IN ('deferred', 'running')"""
+        )
 
     @staticmethod
     def _migrate_token_usage_cached_input(conn):
@@ -831,18 +613,24 @@ class DailyResearchStore:
             if name not in columns:
                 conn.execute(f"ALTER TABLE daily_papers ADD COLUMN {name} {definition}")
 
+        # Earlier upgrades may have added the columns before the backfill
+        # finished. Repair those databases too, with one pass over the ledger.
         conn.execute(
-            "UPDATE daily_papers SET score_status = 'succeeded' "
-            "WHERE score_json IS NOT NULL AND score_status = 'pending'"
-        )
-        conn.execute(
-            "UPDATE daily_papers SET translation_status = 'succeeded' "
-            "WHERE abstract_cn IS NOT NULL AND trim(abstract_cn) <> '' "
-            "AND translation_status = 'pending'"
-        )
-        conn.execute(
-            "UPDATE daily_papers SET analysis_status = 'succeeded' "
-            "WHERE analysis_json IS NOT NULL AND analysis_status = 'pending'"
+            """
+            UPDATE daily_papers
+            SET score_status = CASE
+                    WHEN score_status = 'pending' AND score_json IS NOT NULL THEN 'succeeded'
+                    ELSE score_status END,
+                translation_status = CASE
+                    WHEN translation_status = 'pending' AND trim(abstract_cn) <> '' THEN 'succeeded'
+                    ELSE translation_status END,
+                analysis_status = CASE
+                    WHEN analysis_status = 'pending' AND analysis_json IS NOT NULL THEN 'succeeded'
+                    ELSE analysis_status END
+            WHERE (score_status = 'pending' AND score_json IS NOT NULL)
+               OR (translation_status = 'pending' AND trim(abstract_cn) <> '')
+               OR (analysis_status = 'pending' AND analysis_json IS NOT NULL)
+            """
         )
 
     @staticmethod
@@ -941,6 +729,34 @@ class DailyResearchStore:
         }
         if "score_audit_json" not in columns:
             conn.execute("ALTER TABLE daily_papers ADD COLUMN score_audit_json TEXT")
+
+    @staticmethod
+    def _migrate_paper_edits(conn: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(daily_papers)")}
+        if "metadata_updated_at" not in columns:
+            conn.execute("ALTER TABLE daily_papers ADD COLUMN metadata_updated_at TEXT")
+        if "metadata_edits_json" not in columns:
+            conn.execute("ALTER TABLE daily_papers ADD COLUMN metadata_edits_json TEXT")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS paper_rescore_results (
+                request_id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                paper_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                scored_at TEXT NOT NULL,
+                revision TEXT NOT NULL,
+                total_score REAL NOT NULL,
+                is_qualified INTEGER NOT NULL,
+                strategy_id TEXT NOT NULL,
+                retry_of TEXT,
+                request_fingerprint TEXT
+            )
+            """
+        )
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(paper_rescore_results)")}
+        if "request_fingerprint" not in columns:
+            conn.execute("ALTER TABLE paper_rescore_results ADD COLUMN request_fingerprint TEXT")
 
     # ─── 跨来源论文实体 ─────────────────────────────────────────────────
 
@@ -1143,7 +959,7 @@ class DailyResearchStore:
         return str(target)
 
     def _refresh_paper_entity(
-        self, conn: sqlite3.Connection, entity_id: str
+        self, conn: sqlite3.Connection, entity_id: str, *, updated_fields: Collection[str] = ()
     ) -> None:
         """Rebuild derived, safely mergeable metadata from all source records."""
         rows = conn.execute(
@@ -1225,10 +1041,19 @@ class DailyResearchStore:
                 arxiv_version,
                 doi_values[0] if doi_values else existing["doi"],
                 titles[0] if titles else existing["title"],
-                json.dumps(merged_authors or existing_authors, ensure_ascii=False),
-                abstracts[0] if abstracts else existing["abstract"],
-                json.dumps(merged_categories or existing_categories, ensure_ascii=False),
-                json.dumps(merged_keywords or existing_keywords, ensure_ascii=False),
+                json.dumps(
+                    merged_authors or ([] if "authors" in updated_fields else existing_authors),
+                    ensure_ascii=False,
+                ),
+                abstracts[0] if abstracts else ("" if "abstract" in updated_fields else existing["abstract"]),
+                json.dumps(
+                    merged_categories or ([] if "categories" in updated_fields else existing_categories),
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    merged_keywords or ([] if "extracted_keywords" in updated_fields else existing_keywords),
+                    ensure_ascii=False,
+                ),
                 min(first_seen_values) if first_seen_values else existing["first_seen_at"],
                 max(last_seen_values) if last_seen_values else existing["last_seen_at"],
                 max(completed_values) if completed_values else existing["completed_at"],
@@ -1412,18 +1237,68 @@ class DailyResearchStore:
             "ON paper_entity_aliases(entity_id)"
         )
 
-        missing_rows = conn.execute(
-            """
-            SELECT source, paper_id
-            FROM daily_papers
-            WHERE entity_id IS NULL
-               OR NOT EXISTS (
-                   SELECT 1 FROM paper_entities entities
-                   WHERE entities.entity_id = daily_papers.entity_id
-               )
+        self._repair_paper_entity_links(conn, dangling=True)
+
+    @staticmethod
+    def _migrate_paper_entity_link_state(conn: sqlite3.Connection) -> None:
+        """Record possible dangling links, leaving new NULL links to the index."""
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS paper_entity_link_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                needs_repair INTEGER NOT NULL
+            )
+        """)
+        # An existing ledger could have acquired gaps before the triggers.
+        conn.execute("INSERT OR IGNORE INTO paper_entity_link_state VALUES (1, 1)")
+        for name, event in (("insert", "INSERT"), ("update", "UPDATE OF entity_id")):
+            conn.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS adr_link_paper_{name} AFTER {event} ON daily_papers
+                WHEN NEW.entity_id IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM paper_entities WHERE entity_id = NEW.entity_id
+                )
+                BEGIN
+                    UPDATE paper_entity_link_state SET needs_repair = 1 WHERE id = 1 AND needs_repair = 0;
+                END
+            """)
+        for name, event, check in (
+            ("delete", "AFTER DELETE", "entity_id = OLD.entity_id"),
+            ("update", "AFTER UPDATE OF entity_id", "entity_id = OLD.entity_id AND OLD.entity_id IS NOT NEW.entity_id"),
+            # SQLite REPLACE may delete a conflicting row without firing DELETE triggers.
+            ("replace", "BEFORE INSERT", """entity_id IN (
+                SELECT entity_id FROM paper_entities WHERE primary_key = NEW.primary_key AND entity_id IS NOT NEW.entity_id
+            )"""),
+            ("replace_update", "BEFORE UPDATE OF primary_key, entity_id", """entity_id IN (
+                SELECT entity_id FROM paper_entities
+                WHERE (primary_key = NEW.primary_key OR entity_id = NEW.entity_id)
+                  AND entity_id IS NOT OLD.entity_id
+            )"""),
+        ):
+            conn.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS adr_link_entity_{name} {event} ON paper_entities
+                WHEN EXISTS (SELECT 1 FROM daily_papers WHERE {check})
+                BEGIN
+                    UPDATE paper_entity_link_state SET needs_repair = 1 WHERE id = 1 AND needs_repair = 0;
+                END
+            """)
+
+    def _repair_paper_entity_links(self, conn: sqlite3.Connection, *, dangling: bool) -> None:
+        where = "entity_id IS NULL"
+        if dangling:
+            # Direct compatibility edits can delete an entity and leave its
+            # aliases pointing to a row that no longer exists.
+            conn.execute("DELETE FROM paper_entities WHERE entity_id IS NULL")
+            conn.execute("""
+                DELETE FROM paper_entity_aliases WHERE NOT EXISTS (
+                    SELECT 1 FROM paper_entities WHERE entity_id = paper_entity_aliases.entity_id
+                )
+            """)
+            where += """ OR NOT EXISTS (
+                SELECT 1 FROM paper_entities WHERE entity_id = daily_papers.entity_id
+            )"""
+        missing_rows = conn.execute(f"""
+            SELECT source, paper_id FROM daily_papers WHERE {where}
             ORDER BY first_seen_at, source, paper_id
-            """
-        ).fetchall()
+        """).fetchall()
         entity_ids: set[str] = set()
         for row in missing_rows:
             entity_id = self._sync_paper_entity_for_record(
@@ -1435,46 +1310,23 @@ class DailyResearchStore:
             self._refresh_paper_entity(conn, entity_id)
 
     def _ensure_paper_entity_coverage(self) -> None:
-        """Backfill rows inserted by older tools or direct compatibility callers."""
-        with self._lock:
-            conn = self._connect()
-            identity = self._file_identity()
-            if self._coverage_connection is None or identity != self._coverage_identity:
-                if self._coverage_connection is not None:
-                    self._coverage_connection.close()
-                self._coverage_connection = sqlite3.connect(
-                    self.db_path, timeout=30, check_same_thread=False
-                )
-                self._coverage_identity = identity
-                self._coverage_data_version = None
-                self._entity_coverage_valid = False
-            # This dedicated connection observes commits from every ordinary
-            # store connection and from other processes. Its data_version is
-            # comparable across calls because the connection itself persists.
-            version = int(self._coverage_connection.execute("PRAGMA data_version").fetchone()[0])
-            if self._entity_coverage_valid and version == self._coverage_data_version:
+        """Repair compatibility inserts using indexed probes on normal reads."""
+        with self._lock, self._connect() as conn:
+            probe = """
+                SELECT needs_repair, EXISTS (SELECT 1 FROM daily_papers WHERE entity_id IS NULL)
+                FROM paper_entity_link_state WHERE id = 1
+            """
+            dangling, unlinked = conn.execute(probe).fetchone()
+            if not (dangling or unlinked):
                 return
-            with conn:
-                missing = conn.execute(
-                    """
-                    SELECT 1 FROM daily_papers
-                    WHERE entity_id IS NULL
-                       OR NOT EXISTS (
-                           SELECT 1 FROM paper_entities entities
-                           WHERE entities.entity_id = daily_papers.entity_id
-                       )
-                    LIMIT 1
-                    """
-                ).fetchone()
-                if missing is not None:
-                    self._migrate_paper_entities(conn)
-            version_after = int(
-                self._coverage_connection.execute("PRAGMA data_version").fetchone()[0]
-            )
-            self._coverage_data_version = version_after
-            # A different connection may have inserted a legacy-shaped row
-            # after the gap query. Never cache that unobserved state as valid.
-            self._entity_coverage_valid = version_after == version
+            # Own the write transaction before repairing and clearing the
+            # flag so a concurrent compatibility writer cannot lose its update.
+            conn.execute("BEGIN IMMEDIATE")
+            dangling, unlinked = conn.execute(probe).fetchone()
+            if dangling or unlinked:
+                self._repair_paper_entity_links(conn, dangling=bool(dangling))
+                if dangling:
+                    conn.execute("UPDATE paper_entity_link_state SET needs_repair = 0 WHERE id = 1")
 
     @staticmethod
     def _migrate_delivery_identity(conn):
@@ -1546,6 +1398,11 @@ class DailyResearchStore:
         event an old DB already contains duplicates, retain its earliest
         delivery as the authoritative one before creating the index.
         """
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'index' AND name = 'idx_paper_deliveries_exact_version'"
+        ).fetchone() is not None:
+            return
         duplicates = conn.execute(
             """
             SELECT source, canonical_id, version, MIN(delivery_id) AS keep_delivery_id
@@ -1577,12 +1434,30 @@ class DailyResearchStore:
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO daily_runs(run_id, started_at, status, total_papers, run_kind)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO daily_runs(run_id, started_at, status, total_papers, run_kind, run_owner)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (run_id, now, "running", total_papers, normalized_kind),
+                (run_id, now, "running", total_papers, normalized_kind, current_run_owner()),
             )
         return run_id
+
+    def recover_interrupted_runs(self) -> int:
+        """Reconcile the run ledger while the caller excludes worker activity."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """UPDATE daily_runs
+                   SET completed_at = ?, status = 'interrupted', error = ?, run_owner = NULL
+                   WHERE status = 'running' AND completed_at IS NULL
+                     AND (run_kind != 'daily' OR retry_at IS NULL)
+                   RETURNING run_id""",
+                (datetime.now().isoformat(), "工作进程已退出，未完成的处理阶段已保留。"),
+            ).fetchall()
+            for row in rows:
+                self._clear_run_phase(conn, row["run_id"])
+            # A daily run that was already in a cooldown retry keeps its
+            # attempt number and deadline. claim_daily_retry can resume it.
+            return len(rows)
 
     @staticmethod
     def _parse_checkpoint_timestamp(value: Optional[str]) -> Optional[datetime]:
@@ -1609,6 +1484,8 @@ class DailyResearchStore:
         configured_days: int,
         sources: list[str],
         now: Optional[datetime] = None,
+        *,
+        window_options: Optional[dict[str, int]] = None,
     ) -> int:
         """Record a scan plan and return a recovery-safe lookback length.
 
@@ -1619,10 +1496,11 @@ class DailyResearchStore:
         SQLite delivery ledger filters already delivered exact versions, so
         this never turns an expanded recovery scan into duplicate reports.
 
-        A new source has no checkpoint by definition; its configured window is
-        used rather than silently attempting an unbounded historical import.
+        A new source starts with its configured window. Until its first success,
+        retain the oldest planned boundary so a restart cannot skip those dates.
         Call this immediately before fetching, rather than at process start,
-        so the checkpoint represents the actual source-query boundary.
+        so the checkpoint represents the actual source-query boundary. Save
+        source-specific date offsets so a deferred run can reuse that window.
         """
         base_days = max(1, int(configured_days))
         normalized_sources = sorted(
@@ -1645,7 +1523,7 @@ class DailyResearchStore:
                     f"只能为 running 运行准备扫描计划: {run_id} ({run['status']})"
                 )
 
-            recovery_days = base_days
+            source_days = {}
             if normalized_sources:
                 placeholders = ", ".join("?" for _ in normalized_sources)
                 rows = conn.execute(
@@ -1668,28 +1546,169 @@ class DailyResearchStore:
                 for source in normalized_sources:
                     checkpoint = checkpoints.get(source)
                     if checkpoint is None:
+                        boundary = (now_utc - timedelta(days=base_days)).isoformat()
+                        row = conn.execute("""
+                            INSERT INTO daily_initial_scan_windows(source, window_start) VALUES (?, ?)
+                            ON CONFLICT(source) DO UPDATE SET window_start =
+                                min(daily_initial_scan_windows.window_start, excluded.window_start)
+                            RETURNING window_start
+                        """, (source, boundary)).fetchone()
+                        initial = self._parse_checkpoint_timestamp(row["window_start"])
+                        if initial is None:
+                            raise RuntimeError(f"首次扫描窗口损坏，已停止本次运行以避免漏抓: {source}")
+                        source_days[source] = max(base_days, math.ceil((now_utc - initial).total_seconds() / 86400))
                         continue
                     elapsed_seconds = (now_utc - checkpoint).total_seconds()
                     elapsed_days = max(0, int(elapsed_seconds / 86400))
-                    recovery_days = max(
-                        recovery_days,
+                    source_days[source] = max(
+                        base_days,
                         elapsed_days + self.SCAN_RECOVERY_OVERLAP_DAYS,
                     )
 
+            recovery_days = max(source_days.values(), default=base_days)
             conn.execute(
                 """
                 UPDATE daily_runs
-                SET scan_started_at = ?, scan_days = ?, scanned_sources_json = ?
+                SET scan_started_at = ?, scan_days = ?, scanned_sources_json = ?,
+                    scan_window_options_json = ?, scan_source_days_json = ?
                 WHERE run_id = ?
                 """,
                 (
                     scan_started_at,
                     recovery_days,
                     json.dumps(normalized_sources, ensure_ascii=False),
+                    json.dumps(window_options) if window_options is not None else None,
+                    json.dumps(source_days),
                     run_id,
                 ),
             )
         return recovery_days
+
+    def scan_source_days(self, run_id: str) -> dict[str, int]:
+        """Read the saved plan. Older retries continue using their common lookback."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT scan_source_days_json FROM daily_runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"daily run does not exist: {run_id}")
+            if row[0] is None:
+                return {}
+            source_days = json.loads(row[0])
+            sources = self._scan_sources_from_run(conn, run_id)
+            if (not isinstance(source_days, dict) or set(source_days) != set(sources)
+                    or any(type(days) is not int or days < 1 for days in source_days.values())):
+                raise ValueError("日报扫描计划的来源窗口无效")
+            return source_days
+
+    def retry_scan_window_options(
+        self, run_id: str, configured_options: dict[str, int]
+    ) -> dict[str, int]:
+        """Use the original date offsets, recording them once for an upgraded retry."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT scan_window_options_json FROM daily_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"daily run does not exist: {run_id}")
+            if row[0] is None:
+                conn.execute(
+                    "UPDATE daily_runs SET scan_window_options_json = ? WHERE run_id = ?",
+                    (json.dumps(configured_options), run_id),
+                )
+                return configured_options
+        options = json.loads(row[0])
+        if (
+            not isinstance(options, dict)
+            or options.keys() != configured_options.keys()
+            or any(type(value) is not int or value < 0 for value in options.values())
+        ):
+            raise ValueError("日报扫描计划的日期偏移量无效")
+        return options
+
+    @staticmethod
+    def _next_daily_retry(conn) -> Optional[dict[str, Any]]:
+        row = conn.execute(
+            """SELECT run_id, started_at, scan_started_at, scan_days, scanned_sources_json,
+                      status, error, retry_at, retry_attempt, retry_submitted_conflicts
+               FROM daily_runs
+               WHERE run_kind = 'daily' AND retry_at IS NOT NULL
+                 AND status IN ('deferred', 'running')
+               ORDER BY retry_at, run_id LIMIT 1"""
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    @classmethod
+    def peek_daily_retry(cls, db_path: Path) -> Optional[dict[str, Any]]:
+        """Read the retry schedule without opening, migrating, or creating the store."""
+        path = Path(db_path).resolve()
+        if not path.is_file():
+            return None
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)
+        try:
+            conn.row_factory = sqlite3.Row
+            return cls._next_daily_retry(conn)
+        except sqlite3.OperationalError as exc:
+            # A worker starts the first migration only when it runs a task.
+            if str(exc).startswith(("no such table:", "no such column:")):
+                return None
+            raise
+        finally:
+            conn.close()
+
+    def claim_daily_retry(self, now: float) -> Optional[dict[str, Any]]:
+        """Resume under the daily workflow lock, including an interrupted retry."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            pending = self._next_daily_retry(conn)
+            if pending is None or pending["retry_at"] > now:
+                return None
+            run_id = pending["run_id"]
+            # The workflow lock excludes live attempts. Carry the same attempt
+            # number when a worker stopped before publishing an outcome.
+            attempt = pending["retry_attempt"] + int(pending["status"] == "deferred")
+            conn.execute(
+                """UPDATE daily_runs SET status = 'running', retry_attempt = ?, run_owner = ?
+                   WHERE run_id = ?""",
+                (attempt, current_run_owner(), run_id),
+            )
+            self._clear_run_phase(conn, run_id)
+            return {**pending, "status": "running", "retry_attempt": attempt}
+
+    def daily_run_outcomes(self, run_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Look up known daily runs without reading papers, raw errors or reports."""
+        if not run_ids:
+            return {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT run_id, completed_at, retry_at, retry_attempt, run_owner,
+                          CASE WHEN status = 'failed' AND error = '用户中断程序执行'
+                               THEN 'interrupted' ELSE status END AS status
+                   FROM daily_runs
+                   WHERE run_kind = 'daily'
+                     AND run_id IN (SELECT value FROM json_each(?))""",
+                (json.dumps(run_ids),),
+            ).fetchall()
+        return {row["run_id"]: dict(row) for row in rows}
+
+    def defer_daily_run(
+        self, run_id: str, retry_at: float, detail: str, *,
+        max_retries: int, submitted_pagination_conflict: bool = False,
+    ) -> bool:
+        """Persist a retry and leave scan receipts and delivery state untouched."""
+        deadline = float(retry_at)
+        if not math.isfinite(deadline):
+            raise ValueError("日报重试时间无效")
+        with self._lock, self._connect() as conn:
+            updated = conn.execute(
+                """UPDATE daily_runs
+                   SET status = 'deferred', retry_at = ?, error = ?,
+                       retry_submitted_conflicts = retry_submitted_conflicts + ?
+                   WHERE run_id = ? AND run_kind = 'daily' AND status = 'running'
+                     AND scan_started_at IS NOT NULL AND retry_attempt < ?""",
+                (deadline, str(detail)[:4000], bool(submitted_pagination_conflict), run_id, max_retries),
+            ).rowcount
+            if updated:
+                self._clear_run_phase(conn, run_id)
+            return bool(updated)
 
     @staticmethod
     def _scan_sources_from_run(conn, run_id: str) -> list[str]:
@@ -1784,6 +1803,7 @@ class DailyResearchStore:
                 """,
                 (source, scan_started_at, run_id, now),
             )
+        conn.executemany("DELETE FROM daily_initial_scan_windows WHERE source = ?", ((source,) for source in sources))
 
     def get_scan_watermark(self, source: str) -> Optional[sqlite3.Row]:
         """Return one source scan checkpoint for diagnostics and tests."""
@@ -2105,29 +2125,6 @@ class DailyResearchStore:
                     grouped.setdefault(str(row["run_id"]), []).append(receipt)
         return grouped
 
-    def get_app_state(self, key: str) -> Optional[str]:
-        """Return a persisted scratch value, or None when the key is unset."""
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT value FROM app_state WHERE key = ?", (key,)
-            ).fetchone()
-        return row["value"] if row else None
-
-    def set_app_state(self, key: str, value: str) -> None:
-        """Persist a scratch value; existing values are overwritten, never dropped."""
-        now = datetime.now().isoformat()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO app_state (key, value, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    value = excluded.value,
-                    updated_at = excluded.updated_at
-                """,
-                (key, value, now),
-            )
-
     def record_run_phase(
         self,
         run_id: str,
@@ -2205,23 +2202,24 @@ class DailyResearchStore:
             return
         conn.execute("DELETE FROM app_state WHERE key = ?", (_RUN_PHASE_STATE_KEY,))
 
-    def active_run_progress(self) -> Optional[Dict[str, Any]]:
+    def active_run_progress(
+        self, *, owner_is_active: Callable[[sqlite3.Row], bool] | None = None
+    ) -> Optional[Dict[str, Any]]:
         """汇总当前活跃 run 的阶段与论文处理进度（无活跃 run 时返回 None）。
 
-        阶段优先取 ``record_run_phase`` 写入的心跳；心跳缺失或属于别的
-        run 时（例如升级期间的旧进程），按论文阶段状态推断兜底。
+        调用方可用运行锁确认归属。阶段优先取心跳，缺失时按论文处理状态推断。
         """
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
-            run = conn.execute(
+            candidates = conn.execute(
                 """
-                SELECT run_id, started_at, scan_days, run_kind
+                SELECT run_id, started_at, scan_days, run_kind, run_owner
                 FROM daily_runs
-                WHERE completed_at IS NULL
+                WHERE completed_at IS NULL AND status = 'running'
                 ORDER BY started_at DESC
-                LIMIT 1
                 """
-            ).fetchone()
+            )
+            run = next((row for row in candidates if owner_is_active is None or owner_is_active(row)), None)
             if run is None:
                 return None
             counts = conn.execute(
@@ -2498,7 +2496,6 @@ class DailyResearchStore:
             ):
                 outcome = "skipped_existing_newer"
             else:
-                self._entity_coverage_valid = False
                 conn.execute(
                     """
                     INSERT INTO daily_papers (
@@ -2513,7 +2510,11 @@ class DailyResearchStore:
                         canonical_id = excluded.canonical_id,
                         version = excluded.version,
                         last_seen_at = excluded.last_seen_at,
-                        paper_json = excluded.paper_json,
+                        paper_json = CASE
+                            WHEN daily_papers.metadata_edits_json IS NULL THEN excluded.paper_json
+                            WHEN NOT json_valid(excluded.paper_json) THEN daily_papers.paper_json
+                            ELSE json_patch(excluded.paper_json, daily_papers.metadata_edits_json)
+                        END,
                         score_json = excluded.score_json,
                         abstract_cn = excluded.abstract_cn,
                         analysis_json = excluded.analysis_json,
@@ -2611,7 +2612,7 @@ class DailyResearchStore:
         return payload if isinstance(payload, dict) else {}
 
     @staticmethod
-    def _published_date_from_payload(payload: Dict[str, Any]) -> Optional[date]:
+    def _published_date_from_payload(payload: object) -> Optional[date]:
         """Read the source day, falling back to legacy publication metadata."""
         if not isinstance(payload, dict):
             return None
@@ -3009,7 +3010,9 @@ class DailyResearchStore:
             collect(report_paths)
         return list(dict.fromkeys(paths))
 
-    def relocate_report_paths(self, path_map: Dict[str, str]) -> Dict[str, int]:
+    def relocate_report_paths(
+        self, path_map: Dict[str, str], *, clear_app_state_key: Optional[str] = None
+    ) -> Dict[str, int]:
         """Synchronise report references after a safe archive-file relocation.
 
         ``path_map`` uses paths relative to ``data/reports``.  The method
@@ -3023,7 +3026,7 @@ class DailyResearchStore:
             if not old_key or not new_key:
                 raise ValueError("报告迁移路径不能为空")
             replacements[old_key.casefold()] = new_key
-        if not replacements:
+        if not replacements and clear_app_state_key is None:
             return {"runs": 0, "deliveries": 0}
 
         updated_runs = 0
@@ -3060,6 +3063,8 @@ class DailyResearchStore:
                     (relocated, row["delivery_id"]),
                 )
                 updated_deliveries += 1
+            if clear_app_state_key is not None:
+                conn.execute("DELETE FROM app_state WHERE key = ?", (clear_app_state_key,))
         return {"runs": updated_runs, "deliveries": updated_deliveries}
 
     def set_history_report_repair_status(
@@ -3097,42 +3102,47 @@ class DailyResearchStore:
                 canonical_id = str(entry["canonical_id"]).strip()
                 if not source or not canonical_id:
                     continue
+                version = int(entry.get("version") or 0)
                 existing = conn.execute(
                     "SELECT status FROM supplement_backlog "
                     "WHERE source = ? AND canonical_id = ? AND version = ?",
-                    (source, canonical_id, int(entry.get("version") or 0)),
+                    (source, canonical_id, version),
                 ).fetchone()
+                if existing is not None and existing["status"] == "delivered":
+                    continue
+                payload = entry.get("paper_json")
+                paper_json = json.dumps(payload, ensure_ascii=False) if payload is not None else None
+                day = self._published_date_from_payload(payload)
+                published_day = day.isoformat() if day else None
                 if existing is None:
                     conn.execute(
                         """
                         INSERT INTO supplement_backlog (
                             source, canonical_id, version, paper_id, reason,
-                            detail, paper_json, status, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                            detail, paper_json, published_day, status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                         """,
                         (
                             source,
                             canonical_id,
-                            int(entry.get("version") or 0),
+                            version,
                             entry.get("paper_id"),
                             entry["reason"],
                             entry.get("detail"),
-                            (
-                                json.dumps(entry["paper_json"], ensure_ascii=False)
-                                if entry.get("paper_json") is not None
-                                else None
-                            ),
+                            paper_json,
+                            published_day,
                             now,
                             now,
                         ),
                     )
                     inserted += 1
-                elif existing["status"] != "delivered":
+                else:
                     conn.execute(
                         """
                         UPDATE supplement_backlog
                         SET paper_id = COALESCE(?, paper_id),
                             detail = ?, updated_at = ?,
+                            published_day = CASE WHEN ? IS NULL THEN published_day ELSE ? END,
                             paper_json = COALESCE(?, paper_json)
                         WHERE source = ? AND canonical_id = ? AND version = ?
                         """,
@@ -3140,14 +3150,12 @@ class DailyResearchStore:
                             entry.get("paper_id"),
                             entry.get("detail"),
                             now,
-                            (
-                                json.dumps(entry["paper_json"], ensure_ascii=False)
-                                if entry.get("paper_json") is not None
-                                else None
-                            ),
+                            paper_json,
+                            published_day,
+                            paper_json,
                             source,
                             canonical_id,
-                            int(entry.get("version") or 0),
+                            version,
                         ),
                     )
         return inserted
@@ -3187,29 +3195,32 @@ class DailyResearchStore:
         raise ValueError(f"{field} must be YYYY-MM-DD")
 
     @classmethod
-    def _supplement_row_matches_date_filter(
+    def _supplement_backlog_filters(
         cls,
-        row: Dict[str, Any],
-        published_from: Optional[date],
-        published_to: Optional[date],
-    ) -> bool:
-        if published_from is None and published_to is None:
-            return True
-        payload = row.get("paper_json")
-        if isinstance(payload, str):
-            try:
-                payload = json.loads(payload)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                payload = None
-        paper_day = cls._published_date_from_payload(
-            payload if isinstance(payload, dict) else {}
-        )
-        if paper_day is None:
-            return False
-        return (
-            (published_from is None or paper_day >= published_from)
-            and (published_to is None or paper_day <= published_to)
-        )
+        reasons: Optional[set[str] | list[str] | tuple[str, ...]],
+        published_from: Optional[date | str],
+        published_to: Optional[date | str],
+    ) -> Tuple[list[str], list[str]]:
+        normalized_reasons = cls._normalize_supplement_reasons(reasons)
+        start_day = cls._normalize_history_date_filter(published_from, "published_from")
+        end_day = cls._normalize_history_date_filter(published_to, "published_to")
+        if start_day and end_day and start_day > end_day:
+            raise ValueError("published_from must not be after published_to")
+        filters = []
+        values = []
+        if normalized_reasons:
+            placeholders = ", ".join("?" for _ in normalized_reasons)
+            filters.append(f"reason IN ({placeholders})")
+            values.extend(normalized_reasons)
+        elif normalized_reasons == []:
+            filters.append("0")
+        if start_day:
+            filters.append("published_day >= ?")
+            values.append(start_day.isoformat())
+        if end_day:
+            filters.append("published_day <= ?")
+            values.append(end_day.isoformat())
+        return filters, values
 
     def supplement_backlog_summary(
         self,
@@ -3223,40 +3234,27 @@ class DailyResearchStore:
         Optional reason/date filters let a natural-week omission workflow
         count only its own queued papers without inspecting any report file.
         """
-        normalized_reasons = self._normalize_supplement_reasons(reasons)
-        start_day = self._normalize_history_date_filter(published_from, "published_from")
-        end_day = self._normalize_history_date_filter(published_to, "published_to")
-        if start_day and end_day and start_day > end_day:
-            raise ValueError("published_from must not be after published_to")
-        with self._connect() as conn:
-            query = "SELECT reason, status, created_at, paper_json FROM supplement_backlog"
-            params: list[Any] = []
-            if normalized_reasons is not None:
-                if not normalized_reasons:
-                    rows = []
-                else:
-                    placeholders = ", ".join("?" for _ in normalized_reasons)
-                    query += f" WHERE reason IN ({placeholders})"
-                    rows = conn.execute(query, normalized_reasons).fetchall()
-            else:
-                rows = conn.execute(query, params).fetchall()
-        filtered = [
-            dict(row)
-            for row in rows
-            if self._supplement_row_matches_date_filter(dict(row), start_day, end_day)
-        ]
+        filters, params = self._supplement_backlog_filters(reasons, published_from, published_to)
+        query = """
+            SELECT reason, status, COUNT(*) AS total, MIN(NULLIF(created_at, '')) AS oldest
+            FROM supplement_backlog
+        """
+        if filters:
+            query += " WHERE " + " AND ".join(filters)
+        query += " GROUP BY reason, status"
         breakdown: Dict[str, Dict[str, int]] = {}
+        pending = 0
         pending_created: list[str] = []
-        for row in filtered:
-            bucket = breakdown.setdefault(row["reason"], {})
-            bucket[row["status"]] = bucket.get(row["status"], 0) + 1
-            if row["status"] in {"pending", "failed"} and row.get("created_at"):
-                pending_created.append(str(row["created_at"]))
+        with self._connect() as conn:
+            for row in conn.execute(query, params):
+                breakdown.setdefault(row["reason"], {})[row["status"]] = row["total"]
+                if row["status"] in {"pending", "failed"}:
+                    pending += row["total"]
+                    if row["oldest"]:
+                        pending_created.append(row["oldest"])
         return {
             "breakdown": breakdown,
-            "pending": sum(
-                1 for row in filtered if row["status"] in {"pending", "failed"}
-            ),
+            "pending": pending,
             "oldest_pending_at": min(pending_created) if pending_created else None,
         }
 
@@ -3280,54 +3278,65 @@ class DailyResearchStore:
         already reconstructed it.  ``limit=0`` means all rows, matching
         ``daily_research.max_papers_per_run`` semantics.
         """
+        pages = self.supplement_backlog_pages(
+            limit, reasons=reasons, published_from=published_from, published_to=published_to
+        )
+        return [row for page in pages for row in page]
+
+    def supplement_backlog_pages(
+        self,
+        limit: int = 0,
+        *,
+        reasons: Optional[set[str] | list[str] | tuple[str, ...]] = None,
+        published_from: Optional[date | str] = None,
+        published_to: Optional[date | str] = None,
+    ) -> Iterator[list[Dict[str, Any]]]:
+        """Read ordered candidates in short queries so the caller can stop early."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
             raise ValueError("supplement backlog limit must be a non-negative integer")
-        normalized_reasons = self._normalize_supplement_reasons(reasons)
-        start_day = self._normalize_history_date_filter(published_from, "published_from")
-        end_day = self._normalize_history_date_filter(published_to, "published_to")
-        if start_day and end_day and start_day > end_day:
-            raise ValueError("published_from must not be after published_to")
-        if normalized_reasons == []:
-            return []
-        bounded = int(limit)
-        query = """
-                SELECT source, canonical_id, version, paper_id, reason,
-                       detail, paper_json
-                FROM supplement_backlog
-                WHERE status IN ('pending', 'failed')
-                """
-        params: list[Any] = []
-        if normalized_reasons is not None:
-            placeholders = ", ".join("?" for _ in normalized_reasons)
-            query += f" AND reason IN ({placeholders})"
-            params.extend(normalized_reasons)
-        query += """
-                ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END,
-                         CASE reason WHEN 'missed_scan' THEN 1 ELSE 0 END,
-                         created_at ASC,
-                         backlog_id ASC
-                """
-        if bounded:
-            # Date filtering happens after parsing stored metadata. Do not
-            # apply SQL LIMIT first, otherwise a few malformed old rows could
-            # starve later valid papers from a capped natural-week report.
-            pass
-        with self._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
-        result = []
-        for row in rows:
-            item = dict(row)
-            if item.get("paper_json"):
-                try:
-                    item["paper_json"] = json.loads(item["paper_json"])
-                except (TypeError, ValueError):
-                    item["paper_json"] = None
-            if not self._supplement_row_matches_date_filter(item, start_day, end_day):
-                continue
-            result.append(item)
-            if bounded and len(result) >= bounded:
+        filters, params = self._supplement_backlog_filters(reasons, published_from, published_to)
+        where = " AND ".join([_SUPPLEMENT_BACKLOG_READY, *filters])
+        query = f"""
+            SELECT source, canonical_id, version, paper_id, reason, detail, paper_json,
+                   {_SUPPLEMENT_BACKLOG_RETRY_ORDER} AS retry_order,
+                   {_SUPPLEMENT_BACKLOG_REASON_ORDER} AS reason_order,
+                   created_at, backlog_id
+            FROM supplement_backlog WHERE {where}
+        """
+        position_fields = ("retry_order", "reason_order", "created_at", "backlog_id")
+        position = ()
+        count = 0
+        while not limit or count < limit:
+            size = _SUPPLEMENT_BACKLOG_PAGE_SIZE
+            if limit:
+                size = min(limit - count, size)
+            # The caller can resolve a row before advancing to the next page.
+            # A position in the stable sort order survives those removals.
+            after = f" AND ({_SUPPLEMENT_BACKLOG_ORDER}) > (?, ?, ?, ?)" if position else ""
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"{query}{after} ORDER BY {_SUPPLEMENT_BACKLOG_ORDER} LIMIT ?",
+                    (*params, *position, size),
+                ).fetchall()
+            if not rows:
                 break
-        return result
+            position = tuple(rows[-1][key] for key in position_fields)
+            page = []
+            for row in rows:
+                item = dict(row)
+                for key in position_fields:
+                    item.pop(key)
+                raw = item["paper_json"]
+                if raw:
+                    try:
+                        item["paper_json"] = json.loads(raw)
+                    except (TypeError, ValueError):
+                        item["paper_json"] = None
+                page.append(item)
+            count += len(page)
+            yield page
+            if len(page) < size:
+                break
 
     def resolve_supplement_backlog(
         self,
@@ -3358,25 +3367,28 @@ class DailyResearchStore:
         return resolved
 
     def missed_scan_week_groups(self) -> Dict[date, int]:
-        """Return pending omission rows grouped by ISO calendar week (Mon-Sun).
+        """Return dated pending omission rows grouped by ISO calendar week."""
+        groups, _ = self.missed_scan_backlog_state()
+        return groups
 
-        The grouping is derived from the stored paper publication date, not a
-        report filename or a directory scan. Rows with malformed metadata are
-        deliberately omitted here; the caller can surface them as a retryable
-        issue instead of assigning them to an arbitrary week.
-        """
-        rows = self.claim_supplement_backlog(0, reasons={"missed_scan"})
+    def missed_scan_backlog_state(self) -> Tuple[Dict[date, int], int]:
+        """Return weekly queue counts and the rows still awaiting a date."""
         groups: Dict[date, int] = {}
-        for row in rows:
-            payload = row.get("paper_json")
-            published = self._published_date_from_payload(
-                payload if isinstance(payload, dict) else {}
+        undated = 0
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT published_day, COUNT(*) AS total FROM supplement_backlog "
+                f"WHERE reason = 'missed_scan' AND {_SUPPLEMENT_BACKLOG_READY} "
+                "GROUP BY published_day"
             )
-            if published is None:
-                continue
-            week_start = published - timedelta(days=published.weekday())
-            groups[week_start] = groups.get(week_start, 0) + 1
-        return dict(sorted(groups.items()))
+            for row in rows:
+                if row["published_day"] is None:
+                    undated = row["total"]
+                    continue
+                published = date.fromisoformat(row["published_day"])
+                week_start = published - timedelta(days=published.weekday())
+                groups[week_start] = groups.get(week_start, 0) + row["total"]
+        return dict(sorted(groups.items())), undated
 
     # ─── 过去日报日期队列 ────────────────────────────────────────────────
 
@@ -3401,29 +3413,57 @@ class DailyResearchStore:
         return parsed
 
     def enqueue_backfill_range(
-        self, date_from: date | str, date_to: date | str
+        self, date_from: date | str, date_to: date | str, *, request_id: Optional[str] = None
     ) -> Dict[str, Any]:
         """Persist every day in a user-requested historical-report range.
 
-        A new ``batch_id`` intentionally allows the same day to be requested
-        again later.  That is useful when the per-report paper cap left
-        undelivered candidates on a prior run; SQLite's delivery ledger still
-        prevents duplicate paper deliveries.
+        A replayed WebUI request keeps its original batch, including completed
+        dates. A fresh request or a direct CLI invocation can still ask for the
+        same dates again.
         """
         start = self._normalize_backfill_date(date_from)
         end = self._normalize_backfill_date(date_to)
         if start > end:
             raise ValueError("过去日报起始日期不能晚于结束日期")
 
-        now = datetime.now().isoformat()
-        batch_id = f"{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid.uuid4().hex[:8]}"
+        now = datetime.now()
+        if request_id is None:
+            batch_id = f"{now:%Y%m%d_%H%M%S_%f}_{uuid.uuid4().hex[:8]}"
+        else:
+            try:
+                batch_id = uuid.UUID(request_id).hex
+            except (AttributeError, ValueError):
+                raise ValueError("过去日报请求 ID 必须是 UUID") from None
+
+        requested_at = now.isoformat()
         dates: list[tuple[str, str, str]] = []
         cursor = start
         while cursor <= end:
-            dates.append((batch_id, cursor.isoformat(), now))
+            dates.append((batch_id, cursor.isoformat(), requested_at))
             cursor += timedelta(days=1)
+        request = {
+            "batch_id": batch_id,
+            "queued": len(dates),
+            "date_from": start.isoformat(),
+            "date_to": end.isoformat(),
+        }
 
         with self._lock, self._connect() as conn:
+            if request_id is not None:
+                # Keep the lookup and insertion atomic across worker processes.
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    """
+                    SELECT COUNT(*) AS queued, MIN(target_date) AS date_from,
+                           MAX(target_date) AS date_to
+                    FROM backfill_queue WHERE batch_id = ?
+                    """,
+                    (batch_id,),
+                ).fetchone()
+                if existing["queued"]:
+                    if any(existing[key] != request[key] for key in ("queued", "date_from", "date_to")):
+                        raise ValueError("过去日报请求 ID 已用于另一日期范围")
+                    return request
             conn.executemany(
                 """
                 INSERT INTO backfill_queue(
@@ -3432,12 +3472,7 @@ class DailyResearchStore:
                 """,
                 dates,
             )
-        return {
-            "batch_id": batch_id,
-            "queued": len(dates),
-            "date_from": start.isoformat(),
-            "date_to": end.isoformat(),
-        }
+        return request
 
     def recover_interrupted_backfill_jobs(self) -> int:
         """Return a stale in-progress day to the durable pending queue.
@@ -3466,7 +3501,7 @@ class DailyResearchStore:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """
-                SELECT backfill_id, batch_id, target_date, requested_at
+                SELECT backfill_id, batch_id, target_date, requested_at, retry_at
                 FROM backfill_queue
                 WHERE status = 'pending'
                 ORDER BY requested_at ASC, target_date ASC, backfill_id ASC
@@ -3475,11 +3510,15 @@ class DailyResearchStore:
             ).fetchone()
             if row is None:
                 return None
+            if row["retry_at"] and row["retry_at"] > datetime.now(timezone.utc).timestamp():
+                # The source-wide cooldown blocks the FIFO queue, including
+                # later dates and requests submitted while it is cooling down.
+                return None
             conn.execute(
                 """
                 UPDATE backfill_queue
                 SET status = 'running', started_at = ?, completed_at = NULL,
-                    error = NULL
+                    error = NULL, retry_at = NULL
                 WHERE backfill_id = ? AND status = 'pending'
                 """,
                 (now, row["backfill_id"]),
@@ -3525,12 +3564,68 @@ class DailyResearchStore:
                 """
                 UPDATE backfill_queue
                 SET status = 'pending', started_at = NULL, completed_at = NULL,
-                    error = NULLIF(?, '')
+                    error = NULLIF(?, ''), retry_at = NULL
                 WHERE backfill_id = ? AND status = 'running'
                 """,
                 (str(detail)[:4000], int(backfill_id)),
             )
         return bool(cursor.rowcount)
+
+    def defer_backfill_job(self, backfill_id: int, retry_at: float, detail: str) -> bool:
+        """Persist a source cooldown without failing any calendar day."""
+        deadline = float(retry_at)
+        if not math.isfinite(deadline):
+            raise ValueError("过去日报重试时间无效")
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE backfill_queue
+                SET status = 'pending', started_at = NULL, completed_at = NULL,
+                    retry_at = ?, error = ?
+                WHERE backfill_id = ? AND status = 'running'
+                """,
+                (deadline, str(detail)[:4000], int(backfill_id)),
+            )
+        return bool(cursor.rowcount)
+
+    def pending_backfill_requests(self) -> list[Dict[str, Any]]:
+        """Describe every unfinished batch in the order the queue will drain it."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT batch_id, MIN(target_date) AS date_from,
+                       MAX(target_date) AS date_to, COUNT(*) AS queued,
+                       MIN(requested_at) AS first_requested_at,
+                       MIN(backfill_id) AS first_backfill_id
+                FROM backfill_queue
+                WHERE batch_id IN (
+                    SELECT batch_id FROM backfill_queue
+                    WHERE status IN ('pending', 'running')
+                )
+                GROUP BY batch_id
+                ORDER BY first_requested_at, first_backfill_id
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def pending_backfill_request(self) -> Optional[Dict[str, Any]]:
+        """Describe the oldest unfinished batch without enqueuing it again."""
+        requests = self.pending_backfill_requests()
+        if not requests:
+            return None
+        return {
+            key: requests[0][key]
+            for key in ("batch_id", "date_from", "date_to", "queued")
+        }
+
+    @staticmethod
+    def _backfill_retry_timestamp(row) -> Optional[str]:
+        if not row or not row["retry_at"]:
+            return None
+        try:
+            return datetime.fromtimestamp(row["retry_at"], timezone.utc).isoformat()
+        except (ValueError, OverflowError, OSError):
+            return None
 
     def backfill_queue_summary(self) -> Dict[str, Any]:
         """Return compact queue state for the WebUI without exposing errors."""
@@ -3547,7 +3642,7 @@ class DailyResearchStore:
             ).fetchone()
             next_row = conn.execute(
                 """
-                SELECT target_date, batch_id
+                SELECT target_date, batch_id, retry_at
                 FROM backfill_queue WHERE status = 'pending'
                 ORDER BY requested_at ASC, target_date ASC, backfill_id ASC LIMIT 1
                 """
@@ -3560,6 +3655,7 @@ class DailyResearchStore:
             "failed": counts.get("failed", 0),
             "active_date": active["target_date"] if active else None,
             "next_date": next_row["target_date"] if next_row else None,
+            "next_retry_at": self._backfill_retry_timestamp(next_row),
         }
 
     def backfill_batch_summary(self, batch_id: str) -> Dict[str, Any]:
@@ -3593,6 +3689,11 @@ class DailyResearchStore:
                 """,
                 (batch,),
             ).fetchone()
+            next_row = conn.execute(
+                "SELECT retry_at FROM backfill_queue "
+                "WHERE batch_id = ? AND status = 'pending' "
+                "ORDER BY target_date, backfill_id LIMIT 1", (batch,),
+            ).fetchone()
         counts = {str(row["status"]): int(row["n"] or 0) for row in rows}
         return {
             "batch_id": batch,
@@ -3603,7 +3704,29 @@ class DailyResearchStore:
             "total": sum(counts.values()),
             "first_failed_date": first_failure["target_date"] if first_failure else None,
             "first_error": first_failure["error"] if first_failure else None,
+            "next_retry_at": self._backfill_retry_timestamp(next_row),
         }
+
+    def backfill_batch_outcomes(self, batch_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Read the safe status of known batches in one snapshot."""
+        if not batch_ids:
+            return {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT batch_id, COUNT(*) AS total,
+                          SUM(status = 'pending') AS pending,
+                          SUM(status = 'running') AS running,
+                          SUM(status = 'completed') AS completed,
+                          SUM(status = 'failed') AS failed,
+                          MAX(CASE WHEN status = 'running' THEN started_at END) AS started_at,
+                          MAX(completed_at) AS completed_at,
+                          MIN(CASE WHEN status = 'pending' THEN retry_at END) AS retry_at
+                   FROM backfill_queue
+                   WHERE batch_id IN (SELECT value FROM json_each(?))
+                   GROUP BY batch_id""",
+                (json.dumps(batch_ids),),
+            ).fetchall()
+        return {row["batch_id"]: dict(row) for row in rows}
 
     # ─── 小型键值状态（跨运行决策） ─────────────────────────────────────
 
@@ -3626,7 +3749,67 @@ class DailyResearchStore:
                 (str(key), str(value), now),
             )
 
-    def get_daily_token_totals(self, days: Optional[int] = None) -> list[Dict[str, Any]]:
+    def history_maintenance_progress(self, request_ids: list[str]) -> Dict[str, Dict[str, Any]]:
+        if not request_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in request_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT request_id, progress_json FROM history_maintenance_progress "
+                f"WHERE request_id IN ({placeholders}) AND json_valid(progress_json)",
+                request_ids,
+            ).fetchall()
+        return {row["request_id"]: json.loads(row["progress_json"]) for row in rows}
+
+    def recent_history_maintenance_progress(self, limit: int) -> Dict[str, Dict[str, Any]]:
+        """Read recent checkpoints while leaving their retention independent of receipts."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT request_id, progress_json FROM history_maintenance_progress "
+                f"WHERE ({_HISTORY_MAINTENANCE_ORDER}) IS NOT NULL "
+                f"ORDER BY ({_HISTORY_MAINTENANCE_ORDER}) DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return {row["request_id"]: json.loads(row["progress_json"]) for row in rows}
+
+    def history_maintenance_retry_progress(
+        self, request_id: str, receipt_parents: Dict[str, str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Read a request and its retry descendants, including links from older receipts."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                WITH RECURSIVE attempts(request_id) AS (
+                    VALUES (?)
+                    UNION
+                    SELECT progress.request_id FROM history_maintenance_progress AS progress
+                    JOIN attempts ON ({_HISTORY_MAINTENANCE_PARENT}) = attempts.request_id
+                    UNION
+                    SELECT receipt.key FROM json_each(?) AS receipt
+                    JOIN attempts ON receipt.value = attempts.request_id
+                )
+                SELECT progress.request_id, progress.progress_json
+                FROM attempts JOIN history_maintenance_progress AS progress USING (request_id)
+                WHERE json_valid(progress.progress_json)
+                """,
+                (request_id, json.dumps(receipt_parents)),
+            ).fetchall()
+        return {row["request_id"]: json.loads(row["progress_json"]) for row in rows}
+
+    def save_history_maintenance_progress(self, request_id: str, progress: Dict[str, Any]) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO history_maintenance_progress (request_id, progress_json)
+                VALUES (?, ?) ON CONFLICT(request_id) DO UPDATE
+                SET progress_json = excluded.progress_json
+                """,
+                (request_id, json.dumps(progress, ensure_ascii=False)),
+            )
+
+    def get_daily_token_totals(
+        self, days: Optional[int] = None, *, connection: Optional[sqlite3.Connection] = None,
+    ) -> list[Dict[str, Any]]:
         """Aggregate persisted token usage by calendar day (oldest first).
 
         ``days`` limits the window to the most recent N days; None returns
@@ -3651,7 +3834,7 @@ class DailyResearchStore:
             query += " WHERE recorded_at >= ?"
             params.append(cutoff)
         query += " GROUP BY day ORDER BY day"
-        with self._connect() as conn:
+        with (self._connect() if connection is None else nullcontext(connection)) as conn:
             rows = conn.execute(query, params).fetchall()
         return [
             {
@@ -3722,21 +3905,20 @@ class DailyResearchStore:
         start_at: Optional[datetime] = None,
         end_at: Optional[datetime] = None,
         bucket: str = "day",
+        connection: Optional[sqlite3.Connection] = None,
     ) -> list[Dict[str, Any]]:
-        """Aggregate token use for a precise local-time range.
+        """Aggregate token use by local calendar month, day or hour.
 
-        ``bucket`` is either ``day`` or ``hour``.  The caller supplies the
-        complete display window, which lets the modern WebUI accurately show
-        both "today" and a rolling 24-hour chart without approximating either
-        from calendar-day totals.
+        Without bounds, the series includes the entire persisted history.
+        Bucket labels are the matching prefixes of the stored ISO timestamps.
         """
 
-        if bucket not in {"day", "hour"}:
-            raise ValueError("token usage bucket must be 'day' or 'hour'")
-        label = "substr(recorded_at, 1, 10)" if bucket == "day" else "substr(recorded_at, 1, 13)"
+        bucket_length = {"month": 7, "day": 10, "hour": 13}.get(bucket)
+        if bucket_length is None:
+            raise ValueError("token usage bucket must be 'month', 'day' or 'hour'")
         where, params = self._token_usage_time_filter(start_at, end_at)
         query = (
-            f"SELECT {label} AS bucket, "
+            f"SELECT substr(recorded_at, 1, {bucket_length}) AS bucket, "
             "SUM(prompt_tokens) AS prompt, "
             "SUM(cached_prompt_tokens) AS cached_prompt, "
             "SUM(completion_tokens) AS completion, "
@@ -3745,7 +3927,7 @@ class DailyResearchStore:
             "FROM run_token_usage"
             f"{where} GROUP BY bucket ORDER BY bucket"
         )
-        with self._connect() as conn:
+        with (self._connect() if connection is None else nullcontext(connection)) as conn:
             rows = conn.execute(query, params).fetchall()
         return [
             {
@@ -3764,6 +3946,7 @@ class DailyResearchStore:
         *,
         start_at: Optional[datetime] = None,
         end_at: Optional[datetime] = None,
+        connection: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, int]:
         """Return compact totals for the same exact token-use window."""
 
@@ -3777,7 +3960,7 @@ class DailyResearchStore:
             "FROM run_token_usage"
             f"{where}"
         )
-        with self._connect() as conn:
+        with (self._connect() if connection is None else nullcontext(connection)) as conn:
             row = conn.execute(query, params).fetchone()
         return {
             "prompt": int(row["prompt"] or 0),
@@ -3792,6 +3975,7 @@ class DailyResearchStore:
         *,
         start_at: Optional[datetime] = None,
         end_at: Optional[datetime] = None,
+        connection: Optional[sqlite3.Connection] = None,
     ) -> list[Dict[str, Any]]:
         """Aggregate token use by model for a precise local-time range."""
 
@@ -3804,7 +3988,7 @@ class DailyResearchStore:
             "FROM run_token_usage"
             f"{where} GROUP BY model ORDER BY total DESC"
         )
-        with self._connect() as conn:
+        with (self._connect() if connection is None else nullcontext(connection)) as conn:
             rows = conn.execute(query, params).fetchall()
         return [
             {
@@ -3819,12 +4003,30 @@ class DailyResearchStore:
 
     # ==================== LLM health ====================
 
+    @staticmethod
+    def _migrate_llm_health_identity(conn: sqlite3.Connection) -> None:
+        """Keep earlier observations with unknown connection details."""
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(llm_health_events)")}
+        for name in ("auth_mode", "provider_id", "connection_fingerprint"):
+            if name not in columns:
+                try:
+                    conn.execute(f"ALTER TABLE llm_health_events ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError:
+                    # A second process may have opened and upgraded the same database.
+                    current = {row["name"] for row in conn.execute("PRAGMA table_info(llm_health_events)")}
+                    if name not in current:
+                        raise
+
     def record_llm_health_event(
         self,
         role: str,
         model: str,
         success: bool,
         error_summary: Optional[str] = None,
+        *,
+        auth_mode: str = "",
+        provider_id: str = "",
+        connection_fingerprint: str = "",
     ) -> None:
         """Persist the final outcome of one real LLM operation.
 
@@ -3835,21 +4037,28 @@ class DailyResearchStore:
         normalized_role = str(role or "").strip().lower()
         if normalized_role not in {"cheap", "smart"}:
             raise ValueError(f"invalid LLM role: {role!r}")
-        normalized_model = str(model or "").strip() or "unknown"
+        if auth_mode not in {"", "api_key", "subscription"}:
+            raise ValueError("invalid LLM authentication mode")
+        if provider_id:
+            provider_secret_key(provider_id)
+        if connection_fingerprint and not re.fullmatch(r"[a-f0-9]{64}", connection_fingerprint):
+            raise ValueError("invalid LLM connection fingerprint")
+        model_name = str(model or "")
+        if not model_name.strip():
+            model_name = "unknown"
         status = "succeeded" if success else "failed"
-        # Health events contain only a compact, pre-sanitized user-facing
-        # explanation.  Bound it again at this storage boundary so direct
-        # callers cannot accidentally turn the table into a log sink.
-        detail = str(error_summary or "").strip()[:360] or None
+        detail = redact_credentials(error_summary, limit=360, hide_urls=True) or None
         now = datetime.now().isoformat()
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO llm_health_events(
-                    role, model, status, error_summary, occurred_at
-                ) VALUES (?, ?, ?, ?, ?)
+                    role, model, status, error_summary, occurred_at,
+                    auth_mode, provider_id, connection_fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (normalized_role, normalized_model, status, detail, now),
+                (normalized_role, model_name, status, detail, now,
+                 auth_mode, provider_id, connection_fingerprint),
             )
 
     def get_llm_health(self, window: int = 20) -> Dict[str, Dict[str, Any]]:
@@ -3897,73 +4106,66 @@ class DailyResearchStore:
         return summaries
 
     def get_llm_health_by_model(self, days: Optional[int]) -> list[Dict[str, Any]]:
-        """Summarize all recorded LLM calls by concrete model and time range.
-
-        ``None`` selects the complete local history.  The rows remain
-        read-only observations from completed real calls; no provider probe is
-        sent when an operator opens the diagnostics page.
-        """
+        """Summarize real calls per model, role and observed provider connection."""
         if days is not None and (
             isinstance(days, bool) or not isinstance(days, int) or days < 1
         ):
             raise ValueError("LLM 健康查看天数必须是正整数或 None")
-        query = (
-            "SELECT role, model, status, error_summary, occurred_at "
-            "FROM llm_health_events"
-        )
-        params: list[Any] = []
+        params = {}
+        window_filter = ""
+        totals_index = ""
         if days is not None:
-            cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-            query += " WHERE occurred_at >= ?"
-            params.append(cutoff)
-        query += " ORDER BY occurred_at DESC, event_id DESC"
+            window_filter = "AND occurred_at >= :cutoff"
+            # GROUP BY can otherwise pick a full scan of the grouping index.
+            totals_index = "INDEXED BY idx_llm_health_events_time"
+            params["cutoff"] = (datetime.now() - timedelta(days=days)).isoformat()
+        group_match = """
+            event.role = totals.role AND event.model = totals.model
+            AND event.auth_mode = totals.auth_mode AND event.provider_id = totals.provider_id
+            AND event.connection_fingerprint = totals.connection_fingerprint
+        """
         with self._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
-
-        per_model: Dict[str, list[sqlite3.Row]] = {}
-        for row in rows:
-            model = str(row["model"] or "").strip()[:200] or "unknown"
-            per_model.setdefault(model, []).append(row)
-
-        summaries: list[Dict[str, Any]] = []
-        for model in sorted(per_model, key=lambda key: per_model[key][0]["occurred_at"], reverse=True):
-            entries = per_model[model]
-            succeeded = sum(1 for row in entries if row["status"] == "succeeded")
-            newest = entries[0]
-            newest_success = next(
-                (row for row in entries if row["status"] == "succeeded"), None
+            rows = conn.execute(
+                f"""
+                WITH totals AS (
+                    SELECT role, model, auth_mode, provider_id, connection_fingerprint,
+                           COUNT(*) AS events_in_window,
+                           COUNT(*) FILTER (WHERE status = 'succeeded') AS succeeded_in_window
+                    FROM llm_health_events {totals_index}
+                    WHERE status IN ('succeeded', 'failed') {window_filter}
+                    GROUP BY role, model, auth_mode, provider_id, connection_fingerprint
+                )
+                SELECT totals.*, latest.status AS last_status, latest.occurred_at AS last_event_at,
+                       success.occurred_at AS last_success_at,
+                       failure.error_summary AS last_error, failure.occurred_at AS last_error_at
+                FROM totals
+                LEFT JOIN llm_health_events AS success ON success.event_id = (
+                    SELECT event.event_id FROM llm_health_events AS event
+                    WHERE {group_match} AND status = 'succeeded' {window_filter}
+                    ORDER BY occurred_at DESC, event_id DESC LIMIT 1
+                )
+                LEFT JOIN llm_health_events AS failure ON failure.event_id = (
+                    SELECT event.event_id FROM llm_health_events AS event
+                    WHERE {group_match} AND status = 'failed' {window_filter}
+                    ORDER BY occurred_at DESC, event_id DESC LIMIT 1
+                )
+                JOIN llm_health_events AS latest ON latest.event_id = CASE
+                    WHEN failure.event_id IS NULL OR (success.occurred_at, success.event_id)
+                         > (failure.occurred_at, failure.event_id) THEN success.event_id
+                    ELSE failure.event_id END
+                ORDER BY latest.occurred_at DESC, latest.event_id DESC
+                """,
+                params,
             )
-            newest_failure = next(
-                (row for row in entries if row["status"] == "failed"), None
-            )
-            roles = []
-            for row in entries:
-                role = str(row["role"] or "").strip().lower()
-                if role and role not in roles:
-                    roles.append(role)
-            summaries.append(
+            return [
                 {
-                    "model": model,
-                    "roles": roles,
-                    "last_status": newest["status"],
-                    "last_event_at": newest["occurred_at"],
-                    "last_success_at": (
-                        newest_success["occurred_at"] if newest_success else None
-                    ),
-                    "events_in_window": len(entries),
-                    "succeeded_in_window": succeeded,
-                    "success_rate": succeeded / len(entries),
-                    "last_error": (
-                        self._sanitize_source_health_error(newest_failure["error_summary"])
-                        if newest_failure
-                        else None
-                    ),
-                    "last_error_at": (
-                        newest_failure["occurred_at"] if newest_failure else None
-                    ),
+                    **dict(row),
+                    "roles": [row["role"]],
+                    "success_rate": row["succeeded_in_window"] / row["events_in_window"],
+                    "last_error": self._sanitize_source_health_error(row["last_error"]),
                 }
-            )
-        return summaries
+                for row in rows
+            ]
 
     # ==================== Paper preferences ====================
 
@@ -4109,12 +4311,13 @@ class DailyResearchStore:
         version: Optional[int] = None,
         authors: Optional[list[str]] = None,
         categories: Optional[list[str]] = None,
+        _connection: sqlite3.Connection | None = None,
     ) -> None:
         """Upsert one reader preference; clearing writes 'none', never a delete."""
         if preference not in ("like", "dislike", "none"):
             raise ValueError(f"invalid preference: {preference!r}")
         now = datetime.now().isoformat()
-        with self._connect() as conn:
+        with (nullcontext(_connection) if _connection is not None else self._connect()) as conn:
             conn.execute(
                 """
                 INSERT INTO paper_preferences (
@@ -4264,7 +4467,7 @@ class DailyResearchStore:
         return result
 
     def list_preferences(
-        self, *, preference: Optional[str] = None, limit: int = 100
+        self, *, preference: Optional[str] = None, limit: int = 100, offset: int = 0
     ) -> list[Dict[str, Any]]:
         """List marked papers newest-first; 'none' rows are skipped by default."""
         query = "SELECT * FROM paper_preferences"
@@ -4274,8 +4477,9 @@ class DailyResearchStore:
             params.append(preference)
         elif preference != "all":
             query += " WHERE preference != 'none'"
-        query += " ORDER BY updated_at DESC LIMIT ?"
-        params.append(int(limit))
+        # OFFSET paging needs a deterministic order; many marks share one timestamp.
+        query += " ORDER BY updated_at DESC, source DESC, paper_id DESC LIMIT ? OFFSET ?"
+        params.extend((int(limit), max(0, int(offset))))
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
         return [self._preference_row_to_dict(row) for row in rows]
@@ -4349,10 +4553,12 @@ class DailyResearchStore:
     def get_learned_preference_terms(
         self, term_type: Optional[str] = None, limit: int = 200
     ) -> list[Dict[str, Any]]:
-        """Aggregate the learned keyword/author library with net weights.
+        """Aggregate reader-feedback and legacy learned signals only.
 
         Terms whose signals cancel out to (near) zero are skipped: they carry
-        no usable preference either way.
+        no usable preference either way. Zotero is intentionally kept out of
+        this pass-affecting library; its separate ranking API is consumed only
+        after qualification has been decided.
         """
         bounded_limit = max(1, min(int(limit), 1000))
         query = (
@@ -4379,6 +4585,528 @@ class DailyResearchStore:
             }
             for row in rows
         ]
+
+    @staticmethod
+    def _keyword_library_source(source: object) -> str:
+        value = str(source or "").strip().lower()
+        if value not in {"manual", "reference", "zotero"}:
+            raise ValueError("关键词库来源必须是 manual、reference 或 zotero。")
+        return value
+
+    _ZOTERO_EXTRACTION_CACHE_MAX_ITEMS = 10_000
+    _ZOTERO_EXTRACTION_CACHE_RETENTION_DAYS = 90
+
+    @staticmethod
+    def _zotero_extraction_scope(kind: str, library_id: str) -> tuple[str, str]:
+        kind = str(kind or "").strip().lower()
+        library_id = str(library_id or "").strip()
+        if (
+            kind not in {"user", "group"} or not library_id.isascii()
+            or not library_id.isdecimal() or not 1 <= len(library_id) <= 20
+            or int(library_id) == 0
+        ):
+            raise ValueError("Zotero 关键词缓存文库范围无效。")
+        return kind, library_id
+
+    @staticmethod
+    def _zotero_extraction_hash(value: str) -> str:
+        value = str(value or "").strip().lower()
+        if not re.fullmatch(r"[a-f0-9]{64}", value):
+            raise ValueError("Zotero 关键词缓存指纹无效。")
+        return value
+
+    @staticmethod
+    def _zotero_extraction_terms(terms: Any) -> list[Dict[str, Any]]:
+        if not isinstance(terms, list) or len(terms) > 50:
+            raise ValueError("每篇文献最多缓存 50 个提取关键词。")
+        normalized: list[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in terms:
+            if not isinstance(row, dict) or row.get("term_type", "keyword") != "keyword":
+                raise ValueError("Zotero 提取缓存只能包含关键词。")
+            term = row.get("term")
+            weight = row.get("weight")
+            if not isinstance(term, str) or not term.strip() or len(term.strip()) > 160:
+                raise ValueError("Zotero 缓存关键词格式无效。")
+            if (
+                isinstance(weight, bool) or not isinstance(weight, (int, float))
+                or not 0.1 <= weight <= 1.0
+            ):
+                raise ValueError("Zotero 缓存关键词权重无效。")
+            term = term.strip()
+            if term.casefold() in seen:
+                continue
+            seen.add(term.casefold())
+            normalized.append({
+                "term": term, "term_type": "keyword", "weight": float(weight),
+                "metadata": {"method": "llm", "evidence_fields": ["tags", "title", "abstract"]},
+            })
+        return normalized
+
+    def get_zotero_keyword_extractions(
+        self, library_kind: str, library_id: str, extractor_fingerprint: str,
+        items: Dict[str, str],
+    ) -> Dict[str, list[Dict[str, Any]]]:
+        """Read/touch matching per-item results in bounded SQL batches.
+
+        ``items`` maps identities to hashes of the exact LLM input records.
+        Empty term lists are valid cache hits. Malformed/expired cache rows
+        are misses so they cannot poison the active keyword snapshot.
+        """
+        kind, library_id = self._zotero_extraction_scope(library_kind, library_id)
+        extractor = self._zotero_extraction_hash(extractor_fingerprint)
+        if not isinstance(items, dict) or len(items) > 2000:
+            raise ValueError("Zotero 关键词缓存一次最多查询 2000 篇文献。")
+        descriptors = []
+        for item_key, fingerprint in items.items():
+            if not isinstance(item_key, str) or not item_key.strip() or len(item_key) > 500:
+                raise ValueError("Zotero 关键词缓存文献标识无效。")
+            descriptors.append((item_key, self._zotero_extraction_hash(fingerprint)))
+        if not descriptors:
+            return {}
+        now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(days=self._ZOTERO_EXTRACTION_CACHE_RETENTION_DAYS)).isoformat()
+        result: Dict[str, list[Dict[str, Any]]] = {}
+        with self._lock, self._connect() as conn:
+            for start in range(0, len(descriptors), 200):
+                batch = descriptors[start : start + 200]
+                placeholders = ",".join("(?, ?)" for _ in batch)
+                rows = conn.execute(
+                    "SELECT rowid AS cache_id, item_key, terms_json "
+                    "FROM zotero_keyword_extraction_cache WHERE library_kind = ? "
+                    "AND library_id = ? AND extractor_fingerprint = ? AND last_used_at >= ? "
+                    "AND length(terms_json) <= 65536 "
+                    f"AND (item_key, content_fingerprint) IN (VALUES {placeholders})",
+                    [kind, library_id, extractor, cutoff, *[value for row in batch for value in row]],
+                ).fetchall()
+                touched = []
+                for row in rows:
+                    try:
+                        terms = self._zotero_extraction_terms(json.loads(row["terms_json"]))
+                    except (TypeError, ValueError):
+                        continue
+                    result[row["item_key"]] = terms
+                    touched.append(row["cache_id"])
+                if touched:
+                    # One UPDATE per SQL batch, never one round-trip per hit.
+                    conn.execute(
+                        "UPDATE zotero_keyword_extraction_cache SET last_used_at = ? "
+                        f"WHERE rowid IN ({','.join('?' for _ in touched)})",
+                        [now.isoformat(), *touched],
+                    )
+        return result
+
+    def save_zotero_keyword_extractions(
+        self, library_kind: str, library_id: str, extractor_fingerprint: str,
+        items: Sequence[Dict[str, Any]],
+    ) -> int:
+        """Commit a validated completed batch without changing active terms."""
+        kind, library_id = self._zotero_extraction_scope(library_kind, library_id)
+        extractor = self._zotero_extraction_hash(extractor_fingerprint)
+        if not isinstance(items, Sequence) or isinstance(items, (str, bytes)) or len(items) > 2000:
+            raise ValueError("Zotero 关键词缓存一次最多保存 2000 篇文献。")
+        rows = []
+        seen = set()
+        now = datetime.now(timezone.utc)
+        timestamp = now.isoformat()
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("Zotero 关键词缓存条目必须是对象。")
+            item_key = item.get("item_key")
+            if not isinstance(item_key, str) or not item_key.strip() or len(item_key) > 500 or item_key in seen:
+                raise ValueError("Zotero 关键词缓存文献标识无效或重复。")
+            seen.add(item_key)
+            fingerprint = self._zotero_extraction_hash(item.get("content_fingerprint"))
+            terms = self._zotero_extraction_terms(item.get("terms"))
+            rows.append((kind, library_id, item_key, fingerprint, extractor,
+                         json.dumps(terms, ensure_ascii=False, allow_nan=False), timestamp, timestamp))
+        if not rows:
+            return 0
+        cutoff = (now - timedelta(days=self._ZOTERO_EXTRACTION_CACHE_RETENTION_DAYS)).isoformat()
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                "INSERT INTO zotero_keyword_extraction_cache "
+                "(library_kind, library_id, item_key, content_fingerprint, extractor_fingerprint, "
+                "terms_json, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(library_kind, library_id, item_key, content_fingerprint, extractor_fingerprint) "
+                "DO UPDATE SET terms_json = excluded.terms_json, last_used_at = excluded.last_used_at",
+                rows,
+            )
+            conn.execute("DELETE FROM zotero_keyword_extraction_cache WHERE last_used_at < ?", (cutoff,))
+            conn.execute(
+                "DELETE FROM zotero_keyword_extraction_cache WHERE rowid IN ("
+                "SELECT rowid FROM zotero_keyword_extraction_cache "
+                "ORDER BY last_used_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
+                (self._ZOTERO_EXTRACTION_CACHE_MAX_ITEMS,),
+            )
+        return len(rows)
+
+    def get_keyword_library_snapshot(
+        self, source: str, scope_key: str
+    ) -> list[Dict[str, Any]]:
+        """Read one bounded source snapshot, including per-item term metadata."""
+        source = self._keyword_library_source(source)
+        scope = str(scope_key or "").strip()[:300]
+        if not scope:
+            raise ValueError("关键词库范围不能为空。")
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT i.item_key, i.fingerprint, i.observed_at, i.metadata_json, "
+                "e.term, e.term_type, e.weight, e.metadata_json AS term_metadata_json "
+                "FROM keyword_library_items i LEFT JOIN keyword_library_entries e "
+                "ON e.source = i.source AND e.scope_key = i.scope_key "
+                "AND e.item_key = i.item_key WHERE i.source = ? AND i.scope_key = ? "
+                "ORDER BY i.item_key, e.term_type, e.term_key",
+                (source, scope),
+            ).fetchall()
+        result: dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            item_key = row["item_key"]
+            item = result.get(item_key)
+            if item is None:
+                try:
+                    metadata = json.loads(row["metadata_json"] or "{}")
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    metadata = {}
+                item = {
+                    "item_key": item_key,
+                    "fingerprint": row["fingerprint"],
+                    "observed_at": row["observed_at"],
+                    "metadata": metadata if isinstance(metadata, dict) else {},
+                    "terms": [],
+                }
+                result[item_key] = item
+            if row["term"] is not None:
+                try:
+                    term_metadata = json.loads(row["term_metadata_json"] or "{}")
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    term_metadata = {}
+                item["terms"].append({
+                    "term": row["term"],
+                    "term_type": row["term_type"],
+                    "weight": float(row["weight"]),
+                    "metadata": term_metadata if isinstance(term_metadata, dict) else {},
+                })
+        return list(result.values())
+
+    def replace_keyword_library_snapshot(
+        self, source: str, scope_key: str, items: Sequence[Dict[str, Any]],
+        *, preserve_missing: bool = False,
+    ) -> Dict[str, Any]:
+        """Atomically replace one source/scope while retaining per-term provenance.
+
+        Callers should finish external extraction before calling this method.
+        A malformed item raises before deletion, and SQLite rollback protects
+        the previous snapshot if a write fails midway. Bounded reads set
+        ``preserve_missing`` so only observed items are replaced; an unread
+        item is not evidence that it has been removed from the source.
+        """
+        source = self._keyword_library_source(source)
+        scope = str(scope_key or "").strip()[:300]
+        if not scope:
+            raise ValueError("关键词库范围不能为空。")
+        if not isinstance(preserve_missing, bool):
+            raise ValueError("关键词库保留未读取条目的设置必须是布尔值。")
+        if not isinstance(items, Sequence) or isinstance(items, (str, bytes)) or len(items) > 2000:
+            raise ValueError("关键词库快照最多包含 2000 个来源条目。")
+        from scoring_policy import normalized_term_key
+
+        now = datetime.now(timezone.utc).isoformat()
+        item_rows: list[tuple[str, str, str, str, str, str]] = []
+        entry_rows: list[tuple[str, str, str, str, str, str, float, str, str]] = []
+        seen_items: set[str] = set()
+        for raw_item in items:
+            if not isinstance(raw_item, dict):
+                raise ValueError("关键词库来源条目必须是对象。")
+            item_key = str(raw_item.get("item_key") or "").strip()[:500]
+            if not item_key or item_key in seen_items:
+                raise ValueError("关键词库条目标识不能为空且不能重复。")
+            seen_items.add(item_key)
+            fingerprint = str(raw_item.get("fingerprint") or "")[:200]
+            observed_at = raw_item.get("observed_at")
+            observed_at = str(observed_at).strip()[:64] if observed_at else None
+            metadata = raw_item.get("metadata") or {}
+            if not isinstance(metadata, dict):
+                raise ValueError("关键词库条目元数据必须是对象。")
+            metadata_json = json.dumps(metadata, ensure_ascii=False, allow_nan=False)
+            if len(metadata_json) > 20_000:
+                raise ValueError("关键词库条目元数据过大。")
+            item_rows.append((source, scope, item_key, fingerprint, observed_at, metadata_json))
+            terms = raw_item.get("terms") or []
+            if not isinstance(terms, Sequence) or isinstance(terms, (str, bytes)) or len(terms) > 100:
+                raise ValueError("每个来源条目最多包含 100 个关键词或作者。")
+            seen_terms: set[tuple[str, str]] = set()
+            for raw_term in terms:
+                if not isinstance(raw_term, dict):
+                    raise ValueError("关键词库词条必须是对象。")
+                term = str(raw_term.get("term") or "").strip()[:500]
+                term_type = str(raw_term.get("term_type") or "keyword").strip().lower()
+                term_key = normalized_term_key(term)
+                if term_type not in {"keyword", "author"}:
+                    raise ValueError("关键词库词条类型必须是 keyword 或 author。")
+                if not term or not term_key:
+                    continue
+                identity = (term_key, term_type)
+                if identity in seen_terms:
+                    continue
+                seen_terms.add(identity)
+                weight = raw_term.get("weight", 1.0)
+                if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(float(weight)):
+                    raise ValueError("关键词库权重必须是有限数字。")
+                term_metadata = raw_term.get("metadata") or {}
+                if not isinstance(term_metadata, dict):
+                    raise ValueError("关键词库词条元数据必须是对象。")
+                term_metadata_json = json.dumps(term_metadata, ensure_ascii=False, allow_nan=False)
+                if len(term_metadata_json) > 10_000:
+                    raise ValueError("关键词库词条元数据过大。")
+                entry_rows.append((source, scope, item_key, term, term_key, term_type,
+                                   float(weight), term_metadata_json, now))
+
+        with self._lock, self._connect() as conn:
+            if preserve_missing:
+                observed_keys = sorted(seen_items)
+                for start in range(0, len(observed_keys), 500):
+                    chunk = observed_keys[start:start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    params = [source, scope, *chunk]
+                    conn.execute(
+                        "DELETE FROM keyword_library_entries WHERE source = ? AND scope_key = ? "
+                        f"AND item_key IN ({placeholders})", params,
+                    )
+                    conn.execute(
+                        "DELETE FROM keyword_library_items WHERE source = ? AND scope_key = ? "
+                        f"AND item_key IN ({placeholders})", params,
+                    )
+            else:
+                conn.execute(
+                    "DELETE FROM keyword_library_entries WHERE source = ? AND scope_key = ?",
+                    (source, scope),
+                )
+                conn.execute(
+                    "DELETE FROM keyword_library_items WHERE source = ? AND scope_key = ?",
+                    (source, scope),
+                )
+            conn.executemany(
+                "INSERT INTO keyword_library_items "
+                "(source, scope_key, item_key, fingerprint, observed_at, metadata_json, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(*row, now) for row in item_rows],
+            )
+            conn.executemany(
+                "INSERT INTO keyword_library_entries "
+                "(source, scope_key, item_key, term, term_key, term_type, weight, metadata_json, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", entry_rows,
+            )
+            item_count, term_count = len(item_rows), len(entry_rows)
+            if preserve_missing:
+                item_count = conn.execute(
+                    "SELECT COUNT(*) FROM keyword_library_items WHERE source = ? AND scope_key = ?",
+                    (source, scope),
+                ).fetchone()[0]
+                term_count = conn.execute(
+                    "SELECT COUNT(*) FROM keyword_library_entries WHERE source = ? AND scope_key = ?",
+                    (source, scope),
+                ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO keyword_library_sync_state "
+                "(source, scope_key, items, terms, synced_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(source, scope_key) DO UPDATE SET "
+                "items = excluded.items, terms = excluded.terms, synced_at = excluded.synced_at",
+                (source, scope, item_count, term_count, now),
+            )
+        return {"source": source, "scope_key": scope, "items": item_count,
+                "terms": term_count, "updated_at": now}
+
+    def keyword_library_snapshot_status(
+        self, source: str, scope_key: str
+    ) -> Dict[str, Any] | None:
+        source = self._keyword_library_source(source)
+        scope = str(scope_key or "").strip()[:300]
+        if not scope:
+            raise ValueError("关键词库范围不能为空。")
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT source, scope_key, items, terms, synced_at "
+                "FROM keyword_library_sync_state WHERE source = ? AND scope_key = ?",
+                (source, scope),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "source": row["source"], "scope_key": row["scope_key"],
+            "items": int(row["items"]), "terms": int(row["terms"]),
+            "synced_at": row["synced_at"],
+        }
+
+    def keyword_library_source_status(self) -> Dict[str, Dict[str, Any]]:
+        """Return availability counters for source-specific settings controls."""
+        result = {
+            source: {"items": 0, "terms": 0, "latest_updated_at": None}
+            for source in ("manual", "reference", "zotero")
+        }
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT i.source, COUNT(DISTINCT i.scope_key || ':' || i.item_key) AS items, "
+                "COUNT(DISTINCT e.term_key || ':' || e.term_type) AS terms, "
+                "MAX(i.updated_at) AS latest_updated_at "
+                "FROM keyword_library_items i LEFT JOIN keyword_library_entries e "
+                "ON e.source = i.source AND e.scope_key = i.scope_key "
+                "AND e.item_key = i.item_key GROUP BY i.source"
+            ).fetchall()
+        for row in rows:
+            result[row["source"]] = {
+                "items": int(row["items"] or 0),
+                "terms": int(row["terms"] or 0),
+                "latest_updated_at": row["latest_updated_at"],
+            }
+        return result
+
+    def get_keyword_library_terms(
+        self, source: str, *, term_type: str | None = None, limit: int = 1000
+    ) -> list[Dict[str, Any]]:
+        """Aggregate one source's keyword library without losing date provenance."""
+        source = self._keyword_library_source(source)
+        bounded = max(1, min(int(limit), 5000))
+        query = (
+            "SELECT e.term, e.term_key, e.term_type, SUM(e.weight) AS weight, "
+            "COUNT(DISTINCT e.item_key) AS items, MAX(NULLIF(i.observed_at, '')) AS observed_at "
+            "FROM keyword_library_entries e JOIN keyword_library_items i "
+            "ON i.source = e.source AND i.scope_key = e.scope_key AND i.item_key = e.item_key "
+            "WHERE e.source = ? "
+        )
+        params: list[Any] = [source]
+        if term_type in {"keyword", "author"}:
+            query += "AND e.term_type = ? "
+            params.append(term_type)
+        query += "GROUP BY e.term_key, e.term_type ORDER BY ABS(SUM(e.weight)) DESC, e.term ASC LIMIT ?"
+        params.append(bounded)
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [{"term": row["term"], "term_type": row["term_type"],
+                 "term_key": row["term_key"], "weight": float(row["weight"] or 0.0),
+                 "items": int(row["items"] or 0), "observed_at": row["observed_at"],
+                 "source": source}
+                for row in rows]
+
+    def list_keyword_library_entries(
+        self,
+        *,
+        source: str | None = None,
+        scope_key: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[Dict[str, Any]]:
+        """Page through per-item source terms with only display-safe metadata.
+
+        The source snapshot may contain richer bibliographic fields. This
+        listing deliberately exposes only a short title/filename, date, and
+        selected scope plus extraction method markers; abstracts, tags, API
+        credentials, and arbitrary metadata are never returned.
+        """
+        bounded = max(1, min(int(limit), 1000))
+        start = max(0, min(int(offset), 100_000))
+        query = (
+            "SELECT e.source, e.scope_key, e.item_key, e.term, e.term_type, e.weight, "
+            "e.metadata_json AS term_metadata_json, i.observed_at, "
+            "i.metadata_json AS item_metadata_json FROM keyword_library_entries e "
+            "JOIN keyword_library_items i ON i.source = e.source "
+            "AND i.scope_key = e.scope_key AND i.item_key = e.item_key WHERE 1 = 1 "
+        )
+        params: list[Any] = []
+        if source is not None:
+            query += "AND e.source = ? "
+            params.append(self._keyword_library_source(source))
+        if scope_key is not None:
+            scope = str(scope_key).strip()[:300]
+            if not scope:
+                raise ValueError("关键词库范围不能为空。")
+            query += "AND e.scope_key = ? "
+            params.append(scope)
+        query += "ORDER BY i.updated_at DESC, e.source, e.scope_key, e.item_key, e.term_key LIMIT ? OFFSET ?"
+        params.extend((bounded, start))
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        result = []
+        for row in rows:
+            try:
+                item_metadata = json.loads(row["item_metadata_json"] or "{}")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                item_metadata = {}
+            try:
+                term_metadata = json.loads(row["term_metadata_json"] or "{}")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                term_metadata = {}
+            if not isinstance(item_metadata, dict):
+                item_metadata = {}
+            if not isinstance(term_metadata, dict):
+                term_metadata = {}
+            title = str(
+                item_metadata.get("title")
+                or item_metadata.get("filename")
+                or row["item_key"]
+            )[:500]
+            safe_metadata: Dict[str, Any] = {
+                "title": title,
+                "date": str(
+                    item_metadata.get("publication_date") or row["observed_at"] or ""
+                )[:80] or None,
+                "scope_key": row["scope_key"],
+            }
+            method = term_metadata.get("method")
+            if isinstance(method, str) and method.strip():
+                safe_metadata["method"] = method.strip()[:64]
+            evidence = term_metadata.get("evidence_fields")
+            if isinstance(evidence, list):
+                safe_metadata["evidence_fields"] = [
+                    value[:40] for value in evidence[:8]
+                    if isinstance(value, str) and value.strip()
+                ]
+            result.append({
+                "source": row["source"],
+                "scope_key": row["scope_key"],
+                "item_key": row["item_key"],
+                "term": row["term"],
+                "term_type": row["term_type"],
+                "weight": float(row["weight"]),
+                "observed_at": safe_metadata["date"],
+                "metadata": safe_metadata,
+            })
+        return result
+
+    def get_zotero_ranking_terms(
+        self, *, scope_key: str | None = None, limit: int = 120000
+    ) -> list[Dict[str, Any]]:
+        """Return current keyword-library evidence for ranking only."""
+        bounded = max(1, min(int(limit), 120000))
+        scope = str(scope_key or "").strip()[:300]
+        if not scope:
+            # Ranking requires an explicit current selection. Retired Zotero
+            # preference snapshots do not supply or infer a scope.
+            return []
+        with self._connect() as conn:
+            # Keep one row per source paper. The scoring policy then applies
+            # age decay before aggregating a term, rather than treating its
+            # newest occurrence as the age of every historical occurrence.
+            library_rows = conn.execute(
+                "SELECT e.term, e.term_key, e.term_type, e.weight, i.observed_at, "
+                "e.item_key FROM keyword_library_entries e "
+                "JOIN keyword_library_items i ON i.source = e.source "
+                "AND i.scope_key = e.scope_key AND i.item_key = e.item_key "
+                "WHERE e.source = 'zotero' AND e.scope_key = ? "
+                "ORDER BY e.term_key, e.term_type, e.item_key LIMIT ?",
+                (scope, bounded),
+            ).fetchall()
+
+        result: list[Dict[str, Any]] = [
+            {
+                "term": row["term"], "term_type": row["term_type"],
+                "term_key": row["term_key"], "weight": float(row["weight"] or 0.0),
+                "items": 1, "observed_at": row["observed_at"],
+                "source": "zotero_library", "source_ref": row["item_key"],
+            }
+            for row in library_rows
+        ]
+        return sorted(result, key=lambda item: (-abs(float(item["weight"])), item["term"]))[:bounded]
 
     def aggregate_liked_preferences(self) -> Dict[str, list[Dict[str, Any]]]:
         """Deterministic top authors/categories among liked papers.
@@ -4418,15 +5146,34 @@ class DailyResearchStore:
             "categories": ranked(counts_for("categories_json")),
         }
 
-    def liked_paper_urls(self) -> Dict[Tuple[str, str], str]:
-        """URL lookup for liked papers, taken from their stored metadata."""
+    def liked_paper_urls(
+        self, keys: Optional[Iterable[Tuple[str, str]]] = None
+    ) -> Dict[Tuple[str, str], str]:
+        """URL lookup for liked papers, taken from their stored metadata.
+
+        ``keys`` restricts the lookup to one favourites page.  Every row carries
+        its full paper payload, so an unfiltered read would reload the whole
+        collection on every page change.
+        """
+        query = (
+            "SELECT p.source, p.paper_id, d.paper_json FROM paper_preferences p "
+            "LEFT JOIN daily_papers d "
+            "ON d.source = p.source AND d.paper_id = p.paper_id "
+        )
+        rows = []
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT p.source, p.paper_id, d.paper_json FROM paper_preferences p "
-                "LEFT JOIN daily_papers d "
-                "ON d.source = p.source AND d.paper_id = p.paper_id "
-                "WHERE p.preference = 'like'"
-            ).fetchall()
+            if keys is None:
+                rows = conn.execute(query + "WHERE p.preference = 'like'").fetchall()
+            else:
+                pairs = list(dict.fromkeys((str(source), str(paper_id)) for source, paper_id in keys))
+                for start in range(0, len(pairs), 500):
+                    chunk = pairs[start:start + 500]
+                    # The clause is built from placeholders only; values stay bound.
+                    matches = " OR ".join("(p.source = ? AND p.paper_id = ?)" for _ in chunk)
+                    params = [value for pair in chunk for value in pair]
+                    rows.extend(conn.execute(
+                        query + "WHERE p.preference = 'like' AND (" + matches + ")", params
+                    ).fetchall())
         urls: Dict[Tuple[str, str], str] = {}
         for row in rows:
             try:
@@ -4535,36 +5282,80 @@ class DailyResearchStore:
         self, conn: sqlite3.Connection, entity_id: str
     ) -> list[Dict[str, Any]]:
         """Return every source-level view of one entity, including non-mergeable output."""
+        return self._entities_variants_with_conn(conn, [entity_id]).get(entity_id, [])
+
+    def _entities_variants_with_conn(
+        self,
+        conn: sqlite3.Connection,
+        entity_ids: Sequence[str],
+        *,
+        include_details: bool = True,
+    ) -> Dict[str, list[Dict[str, Any]]]:
+        """Load the current archive page's source variants in one query."""
+        if not entity_ids:
+            return {}
+        # Archive pages are bounded to 200 entities. Keep all source output
+        # for those papers, without a separate query for each displayed row.
+        placeholders = ",".join("?" for _ in entity_ids)
+        columns = """
+            dp.paper_json, dp.score_json, dp.abstract_cn, dp.analysis_json,
+            dp.score_status, dp.translation_status, dp.analysis_status, dp.last_error,
+            deliveries.report_path, deliveries.report_at, deliveries.delivered_at
+        """ if include_details else """
+            CASE WHEN json_valid(dp.paper_json)
+                 THEN json_extract(dp.paper_json, '$.title') END AS title,
+            CASE WHEN json_valid(dp.paper_json)
+                 THEN json_extract(dp.paper_json, '$.published_date') END AS published_date,
+            CASE WHEN json_valid(dp.score_json)
+                 THEN json_extract(dp.score_json, '$.total_score') END AS total_score,
+            CASE WHEN json_valid(dp.score_json)
+                 THEN json_extract(dp.score_json, '$.strategy_id') END AS strategy_id,
+            CASE WHEN json_valid(dp.score_json)
+                 THEN json_type(dp.score_json, '$.is_qualified') END AS qualification_type
+        """
+        delivery_join = """
+            LEFT JOIN paper_deliveries deliveries
+              ON deliveries.source = dp.source AND deliveries.paper_id = dp.paper_id
+        """ if include_details else ""
         rows = conn.execute(
-            """
-            SELECT dp.source, dp.paper_id, dp.canonical_id, dp.version,
-                   dp.completed_at, dp.paper_json, dp.score_json, dp.abstract_cn,
-                   dp.analysis_json, dp.score_status, dp.translation_status,
-                   dp.analysis_status, dp.last_error,
-                   deliveries.report_path, deliveries.report_at, deliveries.delivered_at,
+            f"""
+            SELECT dp.entity_id, dp.source, dp.paper_id, dp.canonical_id, dp.version,
+                   dp.completed_at, {columns},
                    (SELECT pp.preference FROM paper_preferences pp
                     WHERE pp.source = dp.source AND pp.paper_id = dp.paper_id) AS preference
             FROM daily_papers dp
-            LEFT JOIN paper_deliveries deliveries
-              ON deliveries.source = dp.source AND deliveries.paper_id = dp.paper_id
-            WHERE dp.entity_id = ?
-            ORDER BY COALESCE(dp.completed_at, '') DESC, dp.last_seen_at DESC,
+            {delivery_join}
+            WHERE dp.entity_id IN ({placeholders})
+            ORDER BY dp.entity_id, COALESCE(dp.completed_at, '') DESC, dp.last_seen_at DESC,
                      dp.source, dp.paper_id
             """,
-            (entity_id,),
+            list(entity_ids),
         ).fetchall()
-        variants: list[Dict[str, Any]] = []
+        variants: Dict[str, list[Dict[str, Any]]] = {entity_id: [] for entity_id in entity_ids}
         for row in rows:
+            variant = {
+                "source": row["source"],
+                "paper_id": row["paper_id"],
+                "canonical_id": row["canonical_id"],
+                "version": int(row["version"] or 0),
+                "completed_at": row["completed_at"],
+                "preference": row["preference"],
+            }
+            variants[row["entity_id"]].append(variant)
+            if not include_details:
+                variant.update({
+                    "title": str(row["title"] or row["paper_id"]),
+                    "published_date": row["published_date"],
+                    "total_score": _finite_paper_score(row["total_score"]),
+                    "strategy_id": row["strategy_id"],
+                    "is_qualified": {"true": True, "false": False}.get(row["qualification_type"]),
+                })
+                continue
             metadata = self._decode_json_object(row["paper_json"])
             score = self._decode_json_object(row["score_json"])
             analysis = self._decode_json_object(row["analysis_json"])
-            variants.append(
+            variant.update(
                 {
-                    "source": row["source"],
-                    "paper_id": row["paper_id"],
-                    "canonical_id": row["canonical_id"],
-                    "version": int(row["version"] or 0),
-                    "completed_at": row["completed_at"],
                     "title": str(metadata.get("title") or row["paper_id"]),
                     "authors": self._dedupe_display_strings(metadata.get("authors") or []),
                     "abstract": str(metadata.get("abstract") or ""),
@@ -4578,7 +5369,7 @@ class DailyResearchStore:
                         metadata.get("categories") or []
                     ),
                     "published_date": metadata.get("published_date"),
-                    "total_score": score.get("total_score"),
+                    "total_score": _finite_paper_score(score.get("total_score")),
                     "is_qualified": score.get("is_qualified"),
                     "strategy_id": score.get("strategy_id"),
                     "tldr": score.get("tldr"),
@@ -4593,7 +5384,6 @@ class DailyResearchStore:
                     "report_path": row["report_path"],
                     "report_at": row["report_at"],
                     "delivered_at": row["delivered_at"],
-                    "preference": row["preference"],
                 }
             )
         return variants
@@ -4605,10 +5395,11 @@ class DailyResearchStore:
             return self._entity_variants_with_conn(conn, str(entity_id))
 
     def get_paper_entity(
-        self, source: str, paper_id: str
+        self, source: str, paper_id: str, *, expected_entity_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
-        """Return the logical paper that owns a source-level record, if present."""
+        """Find a source record's entity, preserving that variant for a search result."""
         self._ensure_paper_entity_coverage()
+        source = str(source).strip().casefold()
         with self._connect() as conn:
             row = conn.execute(
                 """
@@ -4616,12 +5407,20 @@ class DailyResearchStore:
                 JOIN paper_entities entities ON entities.entity_id = papers.entity_id
                 WHERE papers.source = ? AND papers.paper_id = ?
                 """,
-                (str(source).strip().casefold(), paper_id),
+                (source, paper_id),
             ).fetchone()
-            if row is None:
+            if row is None or (expected_entity_id is not None and row["entity_id"] != expected_entity_id):
                 return None
             variants = self._entity_variants_with_conn(conn, row["entity_id"])
-        return self._entity_search_item(row, variants)
+        if expected_entity_id is None:
+            return self._entity_search_item(row, variants)
+        preferred = next(
+            (variant for variant in variants if variant["source"] == source and variant["paper_id"] == paper_id),
+            None,
+        )
+        if preferred is None:
+            return None
+        return self._entity_search_item(row, variants, preferred_variant=preferred)
 
     def _entity_search_item(
         self,
@@ -4629,17 +5428,18 @@ class DailyResearchStore:
         variants: list[Dict[str, Any]],
         *,
         preferred_variant: Optional[Dict[str, Any]] = None,
+        include_details: bool = True,
     ) -> Dict[str, Any]:
-        """Shape one entity and all of its source variants for archive consumers."""
+        """Shape an archive card, with its full contents when requested."""
         representative = preferred_variant or (variants[0] if variants else {})
         sources = list(dict.fromkeys(item["source"] for item in variants))
         preferences = {item.get("preference") for item in variants}
         preference = "like" if "like" in preferences else (
             "dislike" if "dislike" in preferences else None
         )
-        return {
+        item = {
             "entity_id": row["entity_id"],
-            # Compatibility fields point to the newest source variant. New
+            # Compatibility fields point to the matching source variant. New
             # callers should use ``sources``/``variants`` instead of treating
             # this representative as a destructive merge.
             "source": representative.get("source"),
@@ -4650,26 +5450,30 @@ class DailyResearchStore:
             "version": representative.get("version"),
             "completed_at": row["completed_at"] or representative.get("completed_at"),
             "title": str(row["title"] or representative.get("title") or "—"),
+            "published_date": representative.get("published_date"),
+            "total_score": representative.get("total_score"),
+            "is_qualified": representative.get("is_qualified"),
+            "strategy_id": representative.get("strategy_id"),
+            "preference": preference,
+        }
+        if not include_details:
+            return item
+        keywords = self._decode_json_strings(row["merged_keywords_json"])
+        item.update({
             "authors": self._decode_json_strings(row["authors_json"]),
             "abstract": str(row["abstract"] or representative.get("abstract") or ""),
             "doi": row["doi"],
             "arxiv_canonical_id": row["arxiv_canonical_id"],
             "arxiv_version": row["arxiv_version"],
             "categories": self._decode_json_strings(row["categories_json"]),
-            "merged_keywords": self._decode_json_strings(row["merged_keywords_json"]),
+            "merged_keywords": keywords,
             "url": representative.get("url"),
             "pdf_url": representative.get("pdf_url"),
-            "published_date": representative.get("published_date"),
-            "total_score": representative.get("total_score"),
-            "is_qualified": representative.get("is_qualified"),
-            "strategy_id": representative.get("strategy_id"),
             "tldr": representative.get("tldr"),
-            "extracted_keywords": self._decode_json_strings(
-                row["merged_keywords_json"]
-            ),
-            "preference": preference,
+            "extracted_keywords": list(keywords),
             "variants": variants,
-        }
+        })
+        return item
 
     @staticmethod
     def _variant_matches_search_filters(
@@ -4690,11 +5494,8 @@ class DailyResearchStore:
         if completed_to and completed_day > completed_to:
             return False
         if min_score is not None:
-            try:
-                score = float(variant.get("total_score"))
-            except (TypeError, ValueError):
-                return False
-            if not math.isfinite(score) or score < min_score:
+            score = _finite_paper_score(variant.get("total_score"))
+            if score is None or score < min_score:
                 return False
         return True
 
@@ -4709,6 +5510,7 @@ class DailyResearchStore:
         completed_to: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
+        include_details: bool = True,
     ) -> Dict[str, Any]:
         """Search logical papers while keeping each source's output inspectable.
 
@@ -4717,6 +5519,7 @@ class DailyResearchStore:
         one completed source record; text search spans all variants.  This
         prevents a DOI/arXiv mirror pair from occupying two archive rows while
         retaining both independent TL;DRs, translations and analyses.
+        The compact projection keeps those details out of the search result.
         """
         self._ensure_paper_entity_coverage()
         conditions: list[str] = []
@@ -4727,7 +5530,12 @@ class DailyResearchStore:
             variant_conditions.append("dp.source = ?")
             variant_params.append(normalized_source)
         if min_score is not None:
-            variant_conditions.append("json_extract(dp.score_json, '$.total_score') >= ?")
+            variant_conditions.append("""
+                CASE WHEN json_valid(dp.score_json) THEN
+                    CASE WHEN json_type(dp.score_json, '$.total_score') IN ('integer', 'real', 'text')
+                         THEN finite_paper_score(json_extract(dp.score_json, '$.total_score')) END
+                END >= ?
+            """)
             variant_params.append(float(min_score))
         if completed_from:
             variant_conditions.append("substr(dp.completed_at, 1, 10) >= ?")
@@ -4743,17 +5551,6 @@ class DailyResearchStore:
         params: list[Any] = [*variant_params]
 
         stripped = (query or "").strip()
-        if stripped:
-            pattern = self._like_pattern(stripped)
-            conditions.append(
-                """EXISTS (
-                    SELECT 1 FROM daily_papers dp
-                    WHERE dp.entity_id = pe.entity_id
-                      AND (dp.paper_json LIKE ? ESCAPE '\\'
-                           OR dp.score_json LIKE ? ESCAPE '\\')
-                )"""
-            )
-            params.extend([pattern, pattern])
         if liked_only:
             conditions.append(
                 """EXISTS (
@@ -4764,7 +5561,6 @@ class DailyResearchStore:
                 )"""
             )
 
-        where_clause = " AND ".join(conditions)
         bounded_limit = max(1, min(int(limit), 200))
         bounded_offset = max(0, int(offset))
         # The common initial archive view has no source/date/text/preference
@@ -4784,14 +5580,37 @@ class DailyResearchStore:
                 liked_only,
             )
         )
+        columns = "pe.*" if include_details else "pe.entity_id, pe.title, pe.completed_at"
         with self._connect() as conn:
+            if min_score is not None:
+                conn.create_function("finite_paper_score", 1, _finite_paper_score, deterministic=True)
+            if stripped:
+                pattern = self._like_pattern(stripped)
+                exact_match = """(dp.paper_json LIKE ? ESCAPE '\\' OR dp.score_json LIKE ? ESCAPE '\\')"""
+                expression = candidate_expression(stripped)
+                use_candidates = False
+                if expression is not None and self._paper_search_index.prepare(conn):
+                    # Use one snapshot for the migration marker, pending
+                    # keys, index, count and page.
+                    conn.execute("BEGIN")
+                    use_candidates = self._paper_search_index.can_narrow(conn, expression)
+                if use_candidates:
+                    conditions.append(f"pe.entity_id IN ({CANDIDATE_ENTITIES_SQL} WHERE {exact_match})")
+                    params.append(expression)
+                else:
+                    conditions.append(f"""EXISTS (
+                        SELECT 1 FROM daily_papers dp
+                        WHERE dp.entity_id = pe.entity_id AND {exact_match}
+                    )""")
+                params.extend([pattern, pattern])
             if unfiltered_completed_view:
                 total_row = conn.execute(
                     "SELECT COUNT(*) FROM paper_entities WHERE completed_at IS NOT NULL"
                 ).fetchone()
+                total = int(total_row[0])
                 rows = conn.execute(
-                    """
-                    SELECT pe.* FROM paper_entities pe
+                    f"""
+                    SELECT {columns} FROM paper_entities pe
                     WHERE pe.completed_at IS NOT NULL
                     ORDER BY pe.completed_at DESC, pe.last_seen_at DESC, pe.entity_id DESC
                     LIMIT ? OFFSET ?
@@ -4799,21 +5618,37 @@ class DailyResearchStore:
                     (bounded_limit, bounded_offset),
                 ).fetchall()
             else:
-                total_row = conn.execute(
-                    f"SELECT COUNT(*) FROM paper_entities pe WHERE {where_clause}", params
-                ).fetchone()
-                rows = conn.execute(
+                # The count and page reuse the same filtered IDs. Keep the
+                # count available even when the requested offset exceeds it.
+                where_clause = " AND ".join(conditions)
+                matches = conn.execute(
                     f"""
-                    SELECT pe.* FROM paper_entities pe
-                    WHERE {where_clause}
-                    ORDER BY COALESCE(pe.completed_at, pe.last_seen_at) DESC, pe.entity_id DESC
-                    LIMIT ? OFFSET ?
+                    WITH matches AS MATERIALIZED (
+                        SELECT pe.entity_id, COALESCE(pe.completed_at, pe.last_seen_at) AS sort_time
+                        FROM paper_entities pe
+                        WHERE {where_clause}
+                    ),
+                    page AS (
+                        SELECT entity_id, sort_time FROM matches
+                        ORDER BY sort_time DESC, entity_id DESC
+                        LIMIT ? OFFSET ?
+                    )
+                    SELECT counts.total AS matched_total, {columns}
+                    FROM (SELECT COUNT(*) AS total FROM matches) counts
+                    LEFT JOIN page ON 1
+                    LEFT JOIN paper_entities pe ON pe.entity_id = page.entity_id
+                    ORDER BY page.sort_time DESC, page.entity_id DESC
                     """,
                     [*params, bounded_limit, bounded_offset],
                 ).fetchall()
+                total = int(matches[0]["matched_total"])
+                rows = matches if matches[0]["entity_id"] is not None else []
             items = []
+            page_variants = self._entities_variants_with_conn(
+                conn, [row["entity_id"] for row in rows], include_details=include_details
+            )
             for row in rows:
-                variants = self._entity_variants_with_conn(conn, row["entity_id"])
+                variants = page_variants[row["entity_id"]]
                 preferred = next(
                     (
                         variant for variant in variants
@@ -4827,29 +5662,29 @@ class DailyResearchStore:
                     ),
                     None,
                 )
-                items.append(self._entity_search_item(row, variants, preferred_variant=preferred))
-        return {"total": int(total_row[0]), "items": items}
+                items.append(self._entity_search_item(
+                    row, variants, preferred_variant=preferred, include_details=include_details
+                ))
+        return {"total": total, "items": items}
 
-    def _source_health_entries(
-        self, *, days: Optional[int] = None
-    ) -> list[Dict[str, Any]]:
-        """Read durable logical source requests for an optional calendar window."""
-        if days is not None and (
-            isinstance(days, bool) or not isinstance(days, int) or days < 1
-        ):
-            raise ValueError("数据源健康查看天数必须是正整数或 None")
-        query = (
-            "SELECT source, status, candidate_count, error_summary, occurred_at, task_kind "
-            "FROM source_health_events"
-        )
-        params: list[Any] = []
-        if days is not None:
-            cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-            query += " WHERE occurred_at >= ?"
-            params.append(cutoff)
-        query += " ORDER BY occurred_at DESC, event_id DESC"
+    def _source_health_entries(self, window: int) -> list[Dict[str, Any]]:
+        """Read at most the newest window for each stored spelling of a source."""
         with self._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
+            rows = conn.execute(
+                """
+                SELECT source, status, candidate_count, error_summary, occurred_at, task_kind
+                FROM (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY source ORDER BY occurred_at DESC, event_id DESC
+                    ) AS position
+                    FROM source_health_events
+                    WHERE status IN ('succeeded', 'failed')
+                )
+                WHERE position <= ?
+                ORDER BY occurred_at DESC, event_id DESC
+                """,
+                (window,),
+            ).fetchall()
         return [
             {
                 "source": self._normalized_source_health_value(row["source"]),
@@ -4864,12 +5699,11 @@ class DailyResearchStore:
                 "task_kind": self._normalized_task_kind_value(row["task_kind"]),
             }
             for row in rows
-            if row["status"] in {"succeeded", "failed"}
         ]
 
     @staticmethod
     def _summarize_source_health_entries(
-        entries: list[Dict[str, Any]], *, per_source_limit: Optional[int] = None
+        entries: list[Dict[str, Any]], *, per_source_limit: int
     ) -> Dict[str, Dict[str, Any]]:
         """Aggregate chronological event rows into one health row per source."""
         per_source: Dict[str, list[Dict[str, Any]]] = {}
@@ -4878,13 +5712,7 @@ class DailyResearchStore:
 
         summaries: Dict[str, Dict[str, Any]] = {}
         for source, source_entries in per_source.items():
-            window_entries = (
-                source_entries[:per_source_limit]
-                if per_source_limit is not None
-                else source_entries
-            )
-            if not window_entries:
-                continue
+            window_entries = source_entries[:per_source_limit]
             newest = window_entries[0]
             succeeded = sum(
                 1 for entry in window_entries if entry["status"] == "succeeded"
@@ -4923,7 +5751,7 @@ class DailyResearchStore:
         """Compatibility view using the newest ``window`` events per source."""
         bounded_window = max(1, min(int(window), 100))
         return self._summarize_source_health_entries(
-            self._source_health_entries(), per_source_limit=bounded_window
+            self._source_health_entries(bounded_window), per_source_limit=bounded_window
         )
 
     def get_source_health_for_days(
@@ -4935,9 +5763,81 @@ class DailyResearchStore:
         is separate from ``get_source_health(window=...)`` so old integrations
         retain their request-count semantics.
         """
-        return self._summarize_source_health_entries(
-            self._source_health_entries(days=days)
-        )
+        if days is not None and (
+            isinstance(days, bool) or not isinstance(days, int) or days < 1
+        ):
+            raise ValueError("数据源健康查看天数必须是正整数或 None")
+        params = {}
+        cutoff_filter = ""
+        totals_index = ""
+        if days is not None:
+            cutoff_filter = "AND occurred_at >= :cutoff"
+            totals_index = "INDEXED BY idx_source_health_events_time"
+            params["cutoff"] = (datetime.now() - timedelta(days=days)).isoformat()
+
+        # Aggregate by stored key so SQLite can use its source/time indexes.
+        # Merge older spellings after aggregation using the same normalization as writes.
+        sources: dict[str, list[sqlite3.Row]] = {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                WITH totals AS (
+                    SELECT source, COUNT(*) AS scans_in_window,
+                           COUNT(*) FILTER (WHERE status = 'succeeded') AS succeeded_in_window
+                    FROM source_health_events {totals_index}
+                    WHERE status IN ('succeeded', 'failed') {cutoff_filter}
+                    GROUP BY source
+                )
+                SELECT totals.*, latest.status AS last_status, latest.occurred_at AS last_scan_at,
+                       latest.task_kind AS last_task_kind, success.candidate_count AS last_new_candidates,
+                       success.occurred_at AS last_success_at, success.event_id AS last_success_id,
+                       failure.error_summary AS last_error, failure.occurred_at AS last_error_at,
+                       failure.task_kind AS last_error_task_kind, failure.event_id AS last_error_id
+                FROM totals
+                LEFT JOIN source_health_events AS success ON success.event_id = (
+                    SELECT event_id FROM source_health_events AS event
+                    WHERE event.source = totals.source AND status = 'succeeded' {cutoff_filter}
+                    ORDER BY occurred_at DESC, event_id DESC LIMIT 1
+                )
+                LEFT JOIN source_health_events AS failure ON failure.event_id = (
+                    SELECT event_id FROM source_health_events AS event
+                    WHERE event.source = totals.source AND status = 'failed' {cutoff_filter}
+                    ORDER BY occurred_at DESC, event_id DESC LIMIT 1
+                )
+                JOIN source_health_events AS latest ON latest.event_id = CASE
+                    WHEN failure.event_id IS NULL OR (success.occurred_at, success.event_id)
+                         > (failure.occurred_at, failure.event_id) THEN success.event_id
+                    ELSE failure.event_id END
+                ORDER BY latest.occurred_at DESC, latest.event_id DESC
+                """,
+                params,
+            )
+            for row in rows:
+                sources.setdefault(self._normalized_source_health_value(row["source"]), []).append(row)
+
+        summaries = {}
+        for source, rows in sources.items():
+            newest = rows[0]
+            success = max(rows, key=lambda row: (row["last_success_at"] or "", row["last_success_id"] or 0))
+            failure = max(rows, key=lambda row: (row["last_error_at"] or "", row["last_error_id"] or 0))
+            scans = sum(row["scans_in_window"] for row in rows)
+            succeeded = sum(row["succeeded_in_window"] for row in rows)
+            summaries[source] = {
+                "last_status": newest["last_status"],
+                "last_scan_at": newest["last_scan_at"],
+                "last_task_kind": self._normalized_task_kind_value(newest["last_task_kind"]),
+                "scans_in_window": scans,
+                "succeeded_in_window": succeeded,
+                "success_rate": succeeded / scans,
+                "last_new_candidates": self._normalized_source_health_count(success["last_new_candidates"]),
+                "last_error": self._sanitize_source_health_error(failure["last_error"]),
+                "last_error_at": failure["last_error_at"],
+                "last_error_task_kind": (
+                    self._normalized_task_kind_value(failure["last_error_task_kind"])
+                    if failure["last_error_id"] is not None else None
+                ),
+            }
+        return summaries
 
     @staticmethod
     def _extract_receipt_error(receipt: Dict[str, Any]) -> Optional[str]:
@@ -4962,40 +5862,50 @@ class DailyResearchStore:
         progress in History Maintenance.  Keeping them out here makes the
         System diagnostics view answer one concise question: whether the
         normal daily schedule and explicitly queued past-date reports worked.
-        ``days=None`` covers all local history; ``limit=None`` intentionally
-        leaves result paging to the WebUI rather than discarding older rows.
+        ``days=None`` covers all local history. ``limit=None`` returns all matching rows.
         """
+        where, params = self._operational_runs_filter(days)
+        bounded_limit = max(1, min(int(limit), 1_000)) if limit is not None else None
+        with self._connect() as conn:
+            return self._read_operational_runs(conn, where, params, bounded_limit)
+
+    def get_operational_run_page(self, *, days: Optional[int], offset: int, limit: int) -> dict[str, Any]:
+        """Return an ordered page and its total from the same SQLite snapshot."""
+        where, params = self._operational_runs_filter(days)
+        with self.read_snapshot() as conn:
+            total = conn.execute(f"SELECT COUNT(*) FROM daily_runs WHERE {where}", params).fetchone()[0]
+            last_page = ((max(total, 1) - 1) // limit) * limit
+            offset = min(offset, last_page)
+            items = self._read_operational_runs(conn, where, params, limit, offset)
+        return {"items": items, "total": total, "offset": offset, "limit": limit}
+
+    @staticmethod
+    def _operational_runs_filter(days: Optional[int]) -> tuple[str, list[str]]:
         if days is not None and (
             isinstance(days, bool) or not isinstance(days, int) or days < 1
         ):
             raise ValueError("运行诊断查看天数必须是正整数或 None")
-        bounded_limit = (
-            max(1, min(int(limit), 1_000)) if limit is not None else None
-        )
-        visible_kinds = ("daily", "daily_research", "backfill", "backfill_run")
-        placeholders = ", ".join("?" for _ in visible_kinds)
-        conditions = [f"run_kind IN ({placeholders})"]
-        params: list[Any] = list(visible_kinds)
-        if days is not None:
-            cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-            conditions.append("started_at >= ?")
-            params.append(cutoff)
-        limit_clause = ""
-        if bounded_limit is not None:
-            limit_clause = " LIMIT ?"
-            params.append(bounded_limit)
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT run_id, run_kind, started_at, completed_at, status,
-                       total_papers, error
-                FROM daily_runs
-                WHERE {' AND '.join(conditions)}
-                ORDER BY started_at DESC, run_id DESC
-                {limit_clause}
-                """,
-                params,
-            ).fetchall()
+        if days is None:
+            return _OPERATIONAL_RUN_KINDS, []
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+        return f"{_OPERATIONAL_RUN_KINDS} AND started_at >= ?", [cutoff]
+
+    def _read_operational_runs(
+        self, conn: sqlite3.Connection, where: str, params: list[str],
+        limit: Optional[int], offset: int = 0,
+    ) -> list[Dict[str, Any]]:
+        limit_clause = "LIMIT ? OFFSET ?" if limit is not None else ""
+        rows = conn.execute(
+            f"""
+            SELECT run_id, run_kind, started_at, completed_at, status,
+                   total_papers, error
+            FROM daily_runs
+            WHERE {where}
+            ORDER BY started_at DESC, run_id DESC
+            {limit_clause}
+            """,
+            params if limit is None else [*params, limit, offset],
+        ).fetchall()
         return [
             {
                 "run_id": str(row["run_id"]),
@@ -5057,7 +5967,13 @@ class DailyResearchStore:
                 (total_papers, run_id),
             )
 
-    def complete_run(self, run_id: str, report_paths: Optional[Dict[str, Any]] = None):
+    def complete_run(
+        self,
+        run_id: str,
+        report_paths: Optional[Dict[str, Any]] = None,
+        *,
+        notification_entries: Optional[list[Dict[str, Any]]] = None,
+    ):
         now = datetime.now().isoformat()
         with self._lock, self._connect() as conn:
             run = conn.execute(
@@ -5074,7 +5990,7 @@ class DailyResearchStore:
             conn.execute(
                 """
                 UPDATE daily_runs
-                SET completed_at = ?, status = ?, report_paths_json = ?
+                SET completed_at = ?, status = ?, error = NULL, report_paths_json = ?
                 WHERE run_id = ?
                 """,
                 (
@@ -5085,6 +6001,7 @@ class DailyResearchStore:
                 ),
             )
             self._advance_scan_watermarks(conn, run_id, now)
+            self._insert_notification_entries(conn, run_id, notification_entries or (), now)
             self._clear_run_phase(conn, run_id)
 
     def finalize_report_delivery(
@@ -5220,31 +6137,7 @@ class DailyResearchStore:
                     )
                     self._sync_paper_entity_for_record(conn, source, paper_id)
 
-            for entry in entries:
-                try:
-                    event_type = entry["event_type"]
-                    channel = entry["channel"]
-                    payload = entry["payload"]
-                except KeyError as exc:
-                    raise ValueError(f"无效通知 outbox 条目: {entry!r}") from exc
-                conn.execute(
-                    """
-                    INSERT INTO notification_outbox(
-                        run_id, event_type, channel, payload_json, status,
-                        attempt_count, next_attempt_at, created_at
-                    )
-                    VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
-                    ON CONFLICT(run_id, event_type, channel) DO NOTHING
-                    """,
-                    (
-                        run_id,
-                        event_type,
-                        channel,
-                        json.dumps(payload, ensure_ascii=False),
-                        now,
-                        now,
-                    ),
-                )
+            self._insert_notification_entries(conn, run_id, entries, now)
 
             for entry in maintenance:
                 try:
@@ -5277,36 +6170,75 @@ class DailyResearchStore:
             self._advance_scan_watermarks(conn, run_id, now)
             self._clear_run_phase(conn, run_id)
 
-    def fail_run(self, run_id: str, error: str):
+    def fail_run(
+        self,
+        run_id: str,
+        error: str,
+        *,
+        notification_entries: Optional[list[Dict[str, Any]]] = None,
+    ) -> None:
+        """Commit a failed run and its notification requests together."""
         now = datetime.now().isoformat()
         with self._lock, self._connect() as conn:
-            run = conn.execute(
-                "SELECT status FROM daily_runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
-            if run is None:
-                raise KeyError(f"daily run does not exist: {run_id}")
-            # A completed report is authoritative.  A late provider or cleanup
-            # exception must not reopen it as a failed/retryable run.  Repeated
-            # failure calls are also idempotent and preserve the first error.
-            if run["status"] in {"completed", "failed"}:
-                return
-            if run["status"] != "running":
+            cursor = conn.execute(
+                """
+                UPDATE daily_runs
+                SET completed_at = ?, status = 'failed', error = ?
+                WHERE run_id = ? AND status = 'running'
+                """,
+                (now, error[:4000], run_id),
+            )
+            if not cursor.rowcount:
+                run = conn.execute(
+                    "SELECT status FROM daily_runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if run is None:
+                    raise KeyError(f"daily run does not exist: {run_id}")
+                if run["status"] in {"completed", "failed"}:
+                    return
                 raise RuntimeError(
                     f"只能失败 running 运行: {run_id} ({run['status']})"
                 )
-            conn.execute(
-                """
-                UPDATE daily_runs
-                SET completed_at = ?, status = ?, error = ?
-                WHERE run_id = ?
-                """,
-                (now, "failed", error[:4000], run_id),
-            )
             self._clear_run_phase(conn, run_id)
+            self._insert_notification_entries(conn, run_id, notification_entries or (), now)
 
     # ------------------------------------------------------------------
     # Notification outbox
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _insert_notification_entries(
+        conn: sqlite3.Connection,
+        run_id: str,
+        entries: Iterable[Dict[str, Any]],
+        now: str,
+    ) -> int:
+        try:
+            values = [
+                (
+                    run_id,
+                    entry["event_type"],
+                    entry["channel"],
+                    json.dumps(entry["payload"], ensure_ascii=False),
+                    now,
+                    now,
+                )
+                for entry in entries
+            ]
+        except KeyError as exc:
+            raise ValueError(f"通知 outbox 条目缺少字段: {exc.args[0]}") from exc
+        cursor = conn.executemany(
+            """
+            INSERT INTO notification_outbox(
+                run_id, event_type, channel, payload_json, status,
+                attempt_count, next_attempt_at, created_at
+            )
+            VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+            ON CONFLICT(run_id, event_type, channel) DO NOTHING
+            """,
+            values,
+        )
+        return cursor.rowcount
 
     def enqueue_notification(
         self,
@@ -5315,66 +6247,47 @@ class DailyResearchStore:
         channel: str,
         payload: Dict[str, Any],
     ) -> bool:
-        """Persist one channel delivery request without overwriting an existing one.
-
-        The unique key provides idempotence when the process restarts between
-        report completion and notification dispatch.
-        """
+        """Persist one channel delivery request without overwriting an existing one."""
+        entry = {"event_type": event_type, "channel": channel, "payload": payload}
         now = datetime.now().isoformat()
         with self._lock, self._connect() as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO notification_outbox(
-                    run_id, event_type, channel, payload_json, status,
-                    attempt_count, next_attempt_at, created_at
-                )
-                VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
-                ON CONFLICT(run_id, event_type, channel) DO NOTHING
-                """,
-                (
-                    run_id,
-                    event_type,
-                    channel,
-                    json.dumps(payload, ensure_ascii=False),
-                    now,
-                    now,
-                ),
-            )
-            return cursor.rowcount == 1
+            return self._insert_notification_entries(conn, run_id, (entry,), now) == 1
 
     def claim_due_notifications(
         self,
         event_type: Optional[str] = None,
         limit: int = 100,
-        stale_claim_seconds: int = 900,
+        stale_claim_seconds: int = _NOTIFICATION_LEASE_SECONDS,
+        *,
+        run_id: Optional[str] = None,
+        after: tuple[str, int] | None = None,
     ) -> list[sqlite3.Row]:
         """Claim due outbox rows for one sender process.
 
-        Claims protect against duplicate concurrent delivery.  A process crash can
-        leave a row in ``sending``; the next run safely recovers an old claim.
-        External notification protocols cannot guarantee exactly-once delivery
-        across a crash after the remote side accepted a request, so this gives
-        durable at-least-once delivery with a visible attempt history.
+        Claims protect against concurrent delivery until the lease expires.
+        Reclaiming an expired row invalidates every write by its former sender.
+        A crash after the transport accepts a message can lead to redelivery.
         """
-        now_dt = datetime.now()
-        now = now_dt.isoformat()
-        stale_before = (now_dt - timedelta(seconds=max(1, stale_claim_seconds))).isoformat()
         max_rows = max(1, int(limit))
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE notification_outbox
-                SET status = 'pending', claimed_at = NULL, next_attempt_at = ?
-                WHERE status = 'sending' AND claimed_at IS NOT NULL AND claimed_at <= ?
-                """,
-                (now, stale_before),
-            )
-
-            clauses = ["status = 'pending'", "next_attempt_at <= ?"]
-            params: list[Any] = [now]
+            conn.execute("BEGIN IMMEDIATE")
+            now_dt = datetime.now()
+            now = now_dt.isoformat()
+            stale_before = (now_dt - timedelta(seconds=max(1, stale_claim_seconds))).isoformat()
+            clauses = [
+                "((status = 'pending' AND next_attempt_at <= ?) "
+                "OR (status = 'sending' AND claimed_at <= ?))"
+            ]
+            params: list[Any] = [now, stale_before]
             if event_type is not None:
                 clauses.append("event_type = ?")
                 params.append(event_type)
+            if run_id is not None:
+                clauses.append("run_id = ?")
+                params.append(run_id)
+            if after is not None:
+                clauses.append("(created_at, outbox_id) > (?, ?)")
+                params.extend(after)
             query = (
                 "SELECT outbox_id FROM notification_outbox WHERE "
                 + " AND ".join(clauses)
@@ -5384,70 +6297,100 @@ class DailyResearchStore:
             outbox_ids = [row["outbox_id"] for row in conn.execute(query, params).fetchall()]
             claimed = []
             for outbox_id in outbox_ids:
-                cursor = conn.execute(
+                row = conn.execute(
                     """
                     UPDATE notification_outbox
-                    SET status = 'sending', claimed_at = ?, attempt_count = attempt_count + 1
-                    WHERE outbox_id = ? AND status = 'pending'
+                    SET status = 'sending', claimed_at = ?, claim_token = ?, attempt_count = attempt_count + 1
+                    WHERE outbox_id = ?
+                    RETURNING *
                     """,
-                    (now, outbox_id),
-                )
-                if cursor.rowcount:
-                    claimed.append(
-                        conn.execute(
-                            "SELECT * FROM notification_outbox WHERE outbox_id = ?", (outbox_id,)
-                        ).fetchone()
-                    )
+                    (now, uuid.uuid4().hex, outbox_id),
+                ).fetchone()
+                if row is not None:
+                    claimed.append(row)
             return claimed
 
-    def increment_notification_attempt(self, outbox_id: int) -> int:
-        """Record an additional immediate delivery attempt for a claimed row."""
-        now = datetime.now().isoformat()
+    def iter_claimed_notifications(
+        self, event_type: str, limit: int = 100, *, run_id: Optional[str] = None,
+    ) -> Iterable[sqlite3.Row]:
+        """Claim each due notification just before handing it to a sender."""
+        after = None
+        for _ in range(max(1, int(limit))):
+            rows = self.claim_due_notifications(event_type, 1, run_id=run_id, after=after)
+            if not rows:
+                return
+            row = rows[0]
+            # Advance past any row already handled by this dispatch, even if
+            # its backoff elapsed while this process was sending later rows.
+            after = (row["created_at"], row["outbox_id"])
+            yield row
+
+    def renew_notification_claim(
+        self, outbox_id: int, claim_token: str, *, retry: bool = False,
+        stale_claim_seconds: int = _NOTIFICATION_LEASE_SECONDS,
+    ) -> int | None:
+        """Refresh a live lease immediately before sending and count any retry."""
         with self._lock, self._connect() as conn:
-            conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            now_dt = datetime.now()
+            stale_before = (now_dt - timedelta(seconds=max(1, stale_claim_seconds))).isoformat()
+            row = conn.execute(
                 """
                 UPDATE notification_outbox
-                SET attempt_count = attempt_count + 1, claimed_at = ?
-                WHERE outbox_id = ? AND status = 'sending'
+                SET attempt_count = attempt_count + ?, claimed_at = ?
+                WHERE outbox_id = ? AND status = 'sending' AND claim_token = ? AND claimed_at > ?
+                RETURNING attempt_count
                 """,
-                (now, outbox_id),
-            )
-            row = conn.execute(
-                "SELECT attempt_count FROM notification_outbox WHERE outbox_id = ?", (outbox_id,)
+                (int(retry), now_dt.isoformat(), outbox_id, claim_token, stale_before),
             ).fetchone()
-            if row is None:
-                raise KeyError(f"notification outbox row does not exist: {outbox_id}")
-            return row["attempt_count"]
+            return row["attempt_count"] if row is not None else None
 
-    def mark_notification_sent(self, outbox_id: int) -> None:
+    def mark_notification_sent(self, outbox_id: int, claim_token: str) -> bool:
         """Finalize a successful external notification delivery."""
         now = datetime.now().isoformat()
         with self._lock, self._connect() as conn:
-            conn.execute(
+            result = conn.execute(
                 """
                 UPDATE notification_outbox
-                SET status = 'sent', sent_at = ?, claimed_at = NULL,
+                SET status = 'sent', sent_at = ?, claimed_at = NULL, claim_token = NULL,
                     last_error = NULL
-                WHERE outbox_id = ?
+                WHERE outbox_id = ? AND status = 'sending' AND claim_token = ?
                 """,
-                (now, outbox_id),
+                (now, outbox_id, claim_token),
             )
+            return result.rowcount == 1
+
+    def fail_notification_permanently(self, outbox_id: int, claim_token: str, error: str) -> bool:
+        """Move an irrecoverable payload to a terminal auditable dead letter."""
+        with self._lock, self._connect() as conn:
+            result = conn.execute(
+                """
+                UPDATE notification_outbox
+                SET status = 'failed', claimed_at = NULL, claim_token = NULL,
+                    last_error = ?, sent_at = NULL
+                WHERE outbox_id = ? AND status = 'sending' AND claim_token = ?
+                """,
+                (str(error)[:4000], int(outbox_id), claim_token),
+            )
+            return result.rowcount == 1
 
     def reschedule_notification(
-        self, outbox_id: int, error: str, retry_after_seconds: int
-    ) -> None:
+        self, outbox_id: int, claim_token: str, error: str, retry_after_seconds: int
+    ) -> bool:
         """Release a failed claim for a later retry while retaining its payload."""
         now_dt = datetime.now()
         next_attempt = (now_dt + timedelta(seconds=max(1, retry_after_seconds))).isoformat()
         with self._lock, self._connect() as conn:
-            conn.execute(
+            result = conn.execute(
                 """
                 UPDATE notification_outbox
-                SET status = 'pending', claimed_at = NULL, next_attempt_at = ?, last_error = ?
-                WHERE outbox_id = ?
+                SET status = 'pending', claimed_at = NULL, claim_token = NULL,
+                    next_attempt_at = ?, last_error = ?
+                WHERE outbox_id = ? AND status = 'sending' AND claim_token = ?
                 """,
-                (next_attempt, error[:4000], outbox_id),
+                (next_attempt, error[:4000], outbox_id, claim_token),
             )
+            return result.rowcount == 1
 
     def get_notification_outbox(self, outbox_id: int) -> Optional[sqlite3.Row]:
         """Return an outbox row for diagnostics and tests."""
@@ -5461,13 +6404,13 @@ class DailyResearchStore:
         with self._connect() as conn:
             if event_type is None:
                 row = conn.execute(
-                    "SELECT count(*) AS count FROM notification_outbox WHERE status != 'sent'"
+                    "SELECT count(*) AS count FROM notification_outbox WHERE status IN ('pending', 'sending')"
                 ).fetchone()
             else:
                 row = conn.execute(
                     """
                     SELECT count(*) AS count FROM notification_outbox
-                    WHERE status != 'sent' AND event_type = ?
+                    WHERE status IN ('pending', 'sending') AND event_type = ?
                     """,
                     (event_type,),
                 ).fetchone()
@@ -5514,8 +6457,9 @@ class DailyResearchStore:
             clauses = ["status = 'pending'", "next_attempt_at <= ?"]
             params: list[Any] = [now]
             if prefix is not None:
-                clauses.append("task_key LIKE ?")
-                params.append(f"{prefix}%")
+                escaped_prefix = str(prefix).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                clauses.append("task_key LIKE ? ESCAPE '\\'")
+                params.append(f"{escaped_prefix}%")
             params.append(max_rows)
             query = (
                 "SELECT task_key FROM maintenance_outbox WHERE "
@@ -5543,16 +6487,33 @@ class DailyResearchStore:
 
     def mark_maintenance_task_completed(self, task_key: str) -> None:
         """Mark a claimed maintenance task complete."""
+        self.complete_maintenance_tasks([task_key])
+
+    def complete_maintenance_tasks(
+        self, task_keys: list[str], *, covered_pending: tuple[str, str] | None = None,
+    ) -> int:
+        """Complete a delivery and any older pending tasks it also covers."""
         now = datetime.now().isoformat()
         with self._lock, self._connect() as conn:
-            conn.execute(
+            completed = conn.executemany(
                 """
                 UPDATE maintenance_outbox
                 SET status = 'completed', completed_at = ?, claimed_at = NULL, last_error = NULL
                 WHERE task_key = ?
                 """,
-                (now, task_key),
-            )
+                ((now, key) for key in task_keys),
+            ).rowcount
+            if covered_pending is not None:
+                prefix, started_at = covered_pending
+                completed += conn.execute(
+                    """
+                    UPDATE maintenance_outbox
+                    SET status = 'completed', completed_at = ?, claimed_at = NULL, last_error = NULL
+                    WHERE status = 'pending' AND task_key GLOB ? AND created_at <= ?
+                    """,
+                    (now, prefix + "*", started_at),
+                ).rowcount
+            return completed
 
     def reschedule_maintenance_task(
         self, task_key: str, error: str, retry_after_seconds: int
@@ -5584,6 +6545,276 @@ class DailyResearchStore:
                 "SELECT * FROM daily_papers WHERE source = ? AND paper_id = ?",
                 (source, paper_id),
             ).fetchone()
+
+    @staticmethod
+    def paper_preference_projection(conn: sqlite3.Connection) -> tuple[str, str]:
+        """Select preference fields from current and pre-preference ledgers."""
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(paper_preferences)")}
+        if not {"source", "paper_id", "preference", "updated_at"} <= columns:
+            return "NULL AS preference, NULL AS preference_updated_at", ""
+        return (
+            "pp.preference, pp.updated_at AS preference_updated_at",
+            "LEFT JOIN paper_preferences pp ON pp.source = dp.source AND pp.paper_id = dp.paper_id",
+        )
+
+    @classmethod
+    def select_exact_paper(cls, conn: sqlite3.Connection, source: str, paper_id: str):
+        preferences, join = cls.paper_preference_projection(conn)
+        return conn.execute(
+            f"SELECT dp.*, {preferences} FROM daily_papers dp {join} "
+            "WHERE dp.source = ? AND dp.paper_id = ?",
+            (source, paper_id),
+        ).fetchone()
+
+    @staticmethod
+    def paper_revision(row: sqlite3.Row | Dict[str, Any], *, include_preference: bool = True) -> str:
+        values = dict(row)
+        fields = (
+            "source", "paper_id", "paper_json", "metadata_updated_at", "score_json",
+            "scored_at",
+        )
+        if include_preference:
+            fields += ("preference", "preference_updated_at")
+        snapshot = json.dumps([values.get(field) for field in fields], ensure_ascii=True)
+        return hashlib.sha256(snapshot.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def paper_rescore_revision(cls, row: sqlite3.Row) -> str:
+        return "score-" + cls.paper_revision(row, include_preference=False)
+
+    @classmethod
+    def check_paper_rescore_revision(cls, row: sqlite3.Row, expected: str) -> None:
+        """New tasks track only scoring inputs. Older queued tasks keep their revision contract."""
+        current = cls.paper_revision(row)
+        matched = cls.paper_rescore_revision(row) if expected.startswith("score-") else current
+        if matched != expected:
+            raise PaperRevisionConflict(current)
+
+    def update_exact_paper(
+        self,
+        source: str,
+        paper_id: str,
+        changes: Dict[str, Any],
+        *,
+        expected_revision: str,
+        authorize: Callable[[], Any] | None = None,
+    ) -> Dict[str, Any]:
+        """Apply an exact-row edit; keep its identity and archived output linked."""
+        if not changes or set(changes) - (EDITABLE_PAPER_METADATA | {"preference"}):
+            raise ValueError("Expected editable paper metadata or preference")
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = self.select_exact_paper(conn, source, paper_id)
+            if row is None:
+                raise LookupError("Exact paper was not found")
+            current_revision = self.paper_revision(row)
+            if current_revision != expected_revision:
+                raise PaperRevisionConflict(current_revision)
+            if authorize is not None:
+                authorize()
+
+            payload = json.loads(row["paper_json"])
+            if not isinstance(payload, dict):
+                raise ValueError("The stored paper metadata is invalid")
+            previous = {**payload, "preference": row["preference"]}
+            differences = {
+                field: {"before": previous.get(field), "after": value}
+                for field, value in changes.items()
+                if previous.get(field) != value
+            }
+            metadata = {field: changes[field] for field in differences if field in EDITABLE_PAPER_METADATA}
+            if metadata:
+                payload.update(metadata)
+                edits = {**self._decode_json_object(row["metadata_edits_json"]), **metadata}
+                conn.execute(
+                    "UPDATE daily_papers SET paper_json = ?, metadata_edits_json = ?, metadata_updated_at = ? "
+                    "WHERE source = ? AND paper_id = ?",
+                    (json.dumps(payload, ensure_ascii=False, allow_nan=False),
+                     json.dumps(edits, ensure_ascii=False, allow_nan=False), datetime.now().isoformat(), source, paper_id),
+                )
+                if row["entity_id"]:
+                    self._refresh_paper_entity(conn, row["entity_id"], updated_fields=metadata.keys())
+
+            copied_fields = {"title", "authors", "categories"}
+            if "preference" in differences or (row["preference"] and copied_fields.intersection(metadata)):
+                # Rebuild explicit signals from the current stored terms when an
+                # edit replaces an author or the reader changes their preference.
+                if "preference" in differences or "authors" in metadata:
+                    conn.execute(
+                        "DELETE FROM preference_learning_signals "
+                        "WHERE source = ? AND paper_id = ? AND signal_kind = 'preference'",
+                        (source, paper_id),
+                    )
+                self.set_paper_preference(
+                    source,
+                    paper_id,
+                    preference=changes.get("preference", row["preference"]),
+                    title=str(payload.get("title") or paper_id),
+                    canonical_id=row["canonical_id"] or paper_id,
+                    version=row["version"],
+                    authors=self._dedupe_display_strings(payload.get("authors") or []),
+                    categories=self._dedupe_display_strings(payload.get("categories") or []),
+                    _connection=conn,
+                )
+
+            updated = self.select_exact_paper(conn, source, paper_id) if differences else row
+            return {
+                "source": source,
+                "paper_id": paper_id,
+                "entity_id": updated["entity_id"],
+                "version": updated["version"],
+                "revision": self.paper_revision(updated),
+                "changes": differences,
+            }
+
+    @staticmethod
+    def select_rescore_result(
+        conn: sqlite3.Connection, request_id: str, *, include_request_fingerprint: bool = False,
+    ) -> Dict[str, Any] | None:
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'paper_rescore_results'"
+        ).fetchone() is None:
+            return None
+        row = conn.execute(
+            "SELECT * FROM paper_rescore_results WHERE request_id = ?", (request_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["is_qualified"] = bool(result["is_qualified"])
+        if not include_request_fingerprint:
+            result.pop("request_fingerprint", None)
+        return result
+
+    def commit_paper_rescore(
+        self,
+        request: Dict[str, Any],
+        score_json: str,
+        score_fingerprint: str,
+        score_audit: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Commit fresh scoring and its idempotency receipt together."""
+        request_id = request["request_id"]
+        source = request["args"]["source"]
+        paper_id = request["args"]["paper_id"]
+        expected_revision = request["args"]["expected_revision"]
+        score = json.loads(score_json)
+        total_score = score["total_score"]
+        if not math.isfinite(total_score) or type(score["is_qualified"]) is not bool:
+            raise ValueError("The new score is invalid")
+        now = datetime.now().isoformat()
+
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous_result = self.select_rescore_result(conn, request_id)
+            if previous_result is not None:
+                return previous_result
+            row = self.select_exact_paper(conn, source, paper_id)
+            if row is None:
+                raise LookupError("Exact paper was not found")
+            self.check_paper_rescore_revision(row, expected_revision)
+            row_count = conn.execute(
+                """
+                UPDATE daily_papers
+                SET score_json = ?, score_audit_json = ?, scored_at = ?,
+                    score_status = 'succeeded', tldr_status = 'succeeded',
+                    score_input_fingerprint = ?,
+                    last_error = CASE WHEN score_status = 'failed'
+                        AND translation_status != 'failed' AND analysis_status != 'failed'
+                        THEN NULL ELSE last_error END
+                WHERE source = ? AND paper_id = ?
+                """,
+                (score_json, json.dumps(score_audit, ensure_ascii=False, allow_nan=False), now, score_fingerprint, source, paper_id),
+            ).rowcount
+            if row_count != 1:
+                raise LookupError("Exact paper was not found")
+            if row["entity_id"]:
+                self._refresh_paper_entity(conn, row["entity_id"], updated_fields=("extracted_keywords",))
+            updated = self.select_exact_paper(conn, source, paper_id)
+            if updated["score_json"] != score_json or updated["scored_at"] != now:
+                raise sqlite3.DatabaseError("The new score could not be verified")
+            conn.execute(
+                "INSERT INTO paper_rescore_results (request_id, source, paper_id, created_at, "
+                "scored_at, revision, total_score, is_qualified, strategy_id, retry_of, request_fingerprint) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (request_id, source, paper_id, request["created_at"], now, self.paper_revision(updated),
+                 total_score, score["is_qualified"], score["strategy_id"], request.get("retry_of"),
+                 request.get("request_fingerprint")),
+            )
+            return self.select_rescore_result(conn, request_id)
+
+    def use_existing_openalex_identities(self, source: str, papers: list["PaperMetadata"]) -> None:
+        """Keep the ledger's exact ID when an OpenAlex work gains or loses a DOI."""
+        candidates = [(paper.openalex_work_id, paper) for paper in papers if paper.openalex_work_id]
+        if not candidates:
+            return
+        with self._lock, self._connect() as conn:
+            for start in range(0, len(candidates), 400):
+                batch = candidates[start:start + 400]
+                placeholders = ",".join("(?, ?)" for _ in batch)
+                parameters = [part for work, paper in batch for part in (work, paper.paper_id)]
+                matched = conn.execute(f"""
+                    WITH candidates(work_id, paper_id) AS (VALUES {placeholders})
+                    SELECT c.work_id, coalesce(
+                        CASE WHEN fallback.completed_at IS NOT NULL THEN fallback.paper_id END,
+                        CASE WHEN exact.completed_at IS NOT NULL THEN exact.paper_id END,
+                        previous.paper_id, fallback.paper_id, exact.paper_id
+                    ) AS paper_id
+                    FROM candidates c
+                    LEFT JOIN openalex_work_aliases a ON a.source = ? AND a.work_id = c.work_id
+                    LEFT JOIN daily_papers previous ON previous.source = a.source AND previous.paper_id = a.paper_id
+                    LEFT JOIN daily_papers fallback ON fallback.source = ? AND fallback.paper_id = 'openalex:' || c.work_id
+                    LEFT JOIN daily_papers exact ON exact.source = ? AND exact.paper_id = c.paper_id
+                """, (*parameters, source, source, source))
+                resolved = {row["work_id"]: row["paper_id"] for row in matched if row["paper_id"] is not None}
+                if resolved:
+                    conn.executemany("""
+                        INSERT INTO openalex_work_aliases(source, work_id, paper_id) VALUES (?, ?, ?)
+                        ON CONFLICT(source, work_id) DO UPDATE SET paper_id = excluded.paper_id
+                        WHERE paper_id != excluded.paper_id
+                    """, ((source, work, paper_id) for work, paper_id in resolved.items()))
+                    for work, paper in batch:
+                        if work in resolved:
+                            paper.paper_id = paper.canonical_id = resolved[work]
+
+    def delivered_paper_keys(self, source: str, paper_ids: Iterable[str]) -> set[tuple[str, int]]:
+        """Return canonical/version keys already delivered for one source.
+
+        Queries are bounded to SQLite-sized chunks instead of issuing one query
+        per candidate. The legacy ``daily_papers`` fallback is retained for
+        databases created before the delivery ledger.
+        """
+        from sources.base_source import paper_identity
+
+        raw_to_key: dict[str, tuple[str, int]] = {}
+        for raw_id in paper_ids:
+            canonical_id, version = paper_identity(source, raw_id)
+            raw_to_key[raw_id] = (canonical_id, version if version is not None else 0)
+        if not raw_to_key:
+            return set()
+        canonical_ids = list(dict.fromkeys(key[0] for key in raw_to_key.values()))
+        raw_ids = list(raw_to_key)
+        delivered: set[tuple[str, int]] = set()
+        with self._connect() as conn:
+            for start in range(0, len(canonical_ids), 500):
+                chunk = canonical_ids[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT canonical_id, version FROM paper_deliveries "
+                    f"WHERE source = ? AND canonical_id IN ({placeholders})",
+                    (source, *chunk),
+                ).fetchall()
+                delivered.update((row["canonical_id"], int(row["version"] or 0)) for row in rows)
+            for start in range(0, len(raw_ids), 500):
+                chunk = raw_ids[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT paper_id FROM daily_papers WHERE source = ? "
+                    f"AND paper_id IN ({placeholders}) AND completed_at IS NOT NULL",
+                    (source, *chunk),
+                ).fetchall()
+                delivered.update(raw_to_key[row["paper_id"]] for row in rows)
+        return delivered
 
     def is_paper_delivered(self, source: str, paper_id: str) -> bool:
         """Return whether this exact paper version has entered a completed daily report."""
@@ -5760,7 +6991,7 @@ class DailyResearchStore:
     def restore_optional_enrichment_from_record(
         cls, paper: "PaperMetadata", record: Optional[sqlite3.Row]
     ) -> None:
-        """Hydrate best-effort fields from an already loaded paper record.
+        """Hydrate optional enrichment and saved corrections from a paper record.
 
         The daily worker needs these fields before it computes the stage input
         fingerprints.  Keeping this as a read-only helper avoids a preliminary
@@ -5775,6 +7006,10 @@ class DailyResearchStore:
         except (IndexError, KeyError, TypeError):
             return
         cls._restore_optional_enrichment(paper, persisted_paper_json)
+        if "metadata_edits_json" in record.keys():
+            for field, value in cls._decode_json_object(record["metadata_edits_json"]).items():
+                if field in EDITABLE_PAPER_METADATA:
+                    setattr(paper, field, datetime.fromisoformat(value) if field == "published_date" else value)
 
     def register_paper_candidates(
         self,
@@ -5783,6 +7018,8 @@ class DailyResearchStore:
         *,
         queue_scope: str = "daily",
         backfill_target_date: Optional[date | str] = None,
+        backfill_scanned_sources: Collection[str] = (),
+        replace_backfill_coverage: bool = False,
     ) -> int:
         """Durably register every newly discovered candidate before limiting work.
 
@@ -5803,8 +7040,8 @@ class DailyResearchStore:
             target_date_text = self._normalize_backfill_date(
                 backfill_target_date
             ).isoformat()
-        elif backfill_target_date is not None:
-            raise ValueError("daily candidates cannot have a backfill target date")
+        elif backfill_target_date is not None or backfill_scanned_sources or replace_backfill_coverage:
+            raise ValueError("daily candidates cannot have backfill scan coverage")
         registered = 0
         seen_identities = set()
         candidates = []
@@ -5840,12 +7077,10 @@ class DailyResearchStore:
             for normalized_source, paper in candidates:
                 candidate_seen_at = datetime.now().isoformat()
                 existing = conn.execute(
-                    "SELECT paper_json FROM daily_papers WHERE source = ? AND paper_id = ?",
+                    "SELECT paper_json, metadata_edits_json FROM daily_papers WHERE source = ? AND paper_id = ?",
                     (normalized_source, paper.paper_id),
                 ).fetchone()
-                if existing is not None:
-                    self._restore_optional_enrichment(paper, existing["paper_json"])
-                self._entity_coverage_valid = False
+                self.restore_optional_enrichment_from_record(paper, existing)
                 conn.execute(
                     """
                     INSERT INTO daily_papers(
@@ -5888,11 +7123,33 @@ class DailyResearchStore:
                 self._sync_paper_entity_for_record(
                     conn, normalized_source, paper.paper_id
                 )
+                if paper.openalex_work_id:
+                    conn.execute("""
+                        INSERT OR IGNORE INTO openalex_work_aliases(source, work_id, paper_id) VALUES (?, ?, ?)
+                    """, (normalized_source, paper.openalex_work_id, paper.paper_id))
                 registered += 1
+            if replace_backfill_coverage:
+                conn.execute("DELETE FROM daily_backfill_scanned_sources WHERE target_date = ?", (target_date_text,))
+            if backfill_scanned_sources:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO daily_backfill_scanned_sources(target_date, source) VALUES (?, ?)",
+                    ((target_date_text, source) for source in backfill_scanned_sources),
+                )
         return registered
+
+    def backfill_scanned_sources(self, target_date: date) -> set[str]:
+        """Include legacy sources whose past-date candidates are already queued."""
+        day = target_date.isoformat()
+        with self._connect() as conn:
+            return {row[0] for row in conn.execute("""
+                SELECT source FROM daily_backfill_scanned_sources WHERE target_date = ?
+                UNION SELECT DISTINCT source FROM daily_papers
+                WHERE queue_scope = 'backfill' AND backfill_target_date = ? AND completed_at IS NULL
+            """, (day, day))}
 
     @staticmethod
     def _pending_row_sort_key(row: sqlite3.Row, paper: "PaperMetadata") -> tuple:
+        retry_round = max(1, int(row["retry_count"] or 0))
         failed_or_retried = bool(row["retry_count"]) or any(
             row[field] == "failed"
             for field in ("score_status", "translation_status", "analysis_status")
@@ -5904,6 +7161,7 @@ class DailyResearchStore:
             published = published.astimezone()
         published_key = published.timestamp()
         return (
+            retry_round,
             0 if failed_or_retried else 1,
             first_seen_key,
             published_key,
@@ -5912,6 +7170,19 @@ class DailyResearchStore:
             int(row["version"] or 0),
             row["paper_id"],
         )
+
+    @staticmethod
+    def _pending_timestamp(value: object) -> float:
+        """Preserve local/UTC and microsecond ordering inside SQLite."""
+        parsed = DailyResearchStore._parse_checkpoint_timestamp(value)
+        return parsed.timestamp() if parsed is not None else float("inf")
+
+    @staticmethod
+    def _pending_publication_timestamp(value: object) -> float:
+        # Match PaperMetadata.from_dict's timestamp normalization. SQLite
+        # passes only this scalar field, never the full metadata document.
+        value = value.strip().replace("Z", "+00:00") if isinstance(value, str) else None
+        return DailyResearchStore._pending_timestamp(value)
 
     def select_pending_papers(
         self,
@@ -5923,8 +7194,9 @@ class DailyResearchStore:
     ) -> tuple[Dict[str, list["PaperMetadata"]], int]:
         """Return the deterministic pending queue and its total size.
 
-        ``limit == 0`` means all pending papers.  Failed/retried records are
-        attempted first, followed by older queued records and publication time.
+        ``limit == 0`` means all pending papers. First failures receive one
+        priority retry; repeated failures yield to fresh papers and rotate by
+        retry count. Queue age and publication time break ties within a round.
         Only currently enabled report sources are selected; disabling a source
         preserves its backlog without processing it unexpectedly. The default
         is the ordinary daily queue; historical backfill candidates are only
@@ -5950,7 +7222,6 @@ class DailyResearchStore:
         placeholders = ", ".join("?" for _ in sources)
         query = (
             """
-                SELECT daily_papers.*
                 FROM daily_papers
                 WHERE daily_papers.source IN ("""
                 + placeholders
@@ -5970,9 +7241,46 @@ class DailyResearchStore:
             query += " AND daily_papers.backfill_target_date = ?"
             params.append(target_date_text)
         with self._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
+            conn.create_function("pending_queue_timestamp", 1, self._pending_timestamp)
+            conn.create_function("pending_queue_publication", 1, self._pending_publication_timestamp)
+            # Count, duplicate detection and selection share one read snapshot
+            # even if another process appends candidates while we select.
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            total_pending = int(conn.execute("SELECT COUNT(*) " + query, params).fetchone()[0])
+            if not total_pending:
+                return {}, 0
+            duplicate = conn.execute(
+                "SELECT daily_papers.source, daily_papers.canonical_id, daily_papers.version "
+                + query
+                + " GROUP BY daily_papers.source, daily_papers.canonical_id, daily_papers.version "
+                "HAVING COUNT(*) > 1 LIMIT 1",
+                params,
+            ).fetchone()
+            if duplicate is not None:
+                raise RuntimeError(
+                    "SQLite 待处理队列包含重复论文版本: "
+                    f"{duplicate['source']}:{duplicate['canonical_id']}v{duplicate['version']}"
+                )
+            selection = "SELECT daily_papers.* " + query + """
+                ORDER BY MAX(1, COALESCE(daily_papers.retry_count, 0)),
+                    CASE WHEN COALESCE(daily_papers.retry_count, 0) <> 0
+                        OR daily_papers.score_status = 'failed'
+                        OR daily_papers.translation_status = 'failed'
+                        OR daily_papers.analysis_status = 'failed' THEN 0 ELSE 1 END,
+                    pending_queue_timestamp(daily_papers.first_seen_at),
+                    pending_queue_publication(CASE WHEN json_valid(daily_papers.paper_json)
+                        THEN json_extract(daily_papers.paper_json, '$.published_date') ELSE NULL END),
+                    daily_papers.source, daily_papers.canonical_id,
+                    COALESCE(daily_papers.version, 0), daily_papers.paper_id
+            """
+            selection_params = list(params)
+            if limit:
+                selection += " LIMIT ?"
+                selection_params.append(limit)
+            rows = conn.execute(selection, selection_params).fetchall()
 
-        pending = []
+        selected: Dict[str, list["PaperMetadata"]] = {}
         identities = set()
         for row in rows:
             try:
@@ -6006,15 +7314,6 @@ class DailyResearchStore:
                     f"{row['source']}:{row['canonical_id']}v{row['version']}"
                 )
             identities.add(expected_identity)
-            pending.append((row, paper))
-
-        pending.sort(key=lambda item: self._pending_row_sort_key(*item))
-        total_pending = len(pending)
-        if limit:
-            pending = pending[:limit]
-
-        selected: Dict[str, list["PaperMetadata"]] = {}
-        for row, paper in pending:
             selected.setdefault(row["source"], []).append(paper)
         return selected, total_pending
 
@@ -6029,7 +7328,7 @@ class DailyResearchStore:
 
         Delivered rows are immutable ledger entries and are filtered before
         this method in normal runs.  For incomplete rows, a changed score
-        input invalidates score/translation/analysis; a changed translation
+        input invalidates only score; a changed translation
         input invalidates only translation; and a changed analysis input
         invalidates only deep analysis.  This lets restarts reuse work only
         when it was produced for the same paper/configuration/model inputs.
@@ -6044,8 +7343,7 @@ class DailyResearchStore:
                 "SELECT * FROM daily_papers WHERE source = ? AND paper_id = ?",
                 (source, paper.paper_id),
             ).fetchone()
-            if existing is not None:
-                self._restore_optional_enrichment(paper, existing["paper_json"])
+            self.restore_optional_enrichment_from_record(paper, existing)
 
             paper_json = json.dumps(paper.to_dict(), ensure_ascii=False)
             if existing is not None and existing["completed_at"] is None:
@@ -6066,42 +7364,37 @@ class DailyResearchStore:
                         """
                         UPDATE daily_papers
                         SET score_json = NULL, score_audit_json = NULL,
-                            abstract_cn = NULL, analysis_json = NULL,
-                            scored_at = NULL, translated_at = NULL, analyzed_at = NULL,
+                            scored_at = NULL,
                             score_status = 'pending', tldr_status = 'pending',
-                            translation_status = 'pending',
+                            last_error = NULL
+                        WHERE source = ? AND paper_id = ?
+                        """,
+                        (source, paper.paper_id),
+                    )
+                if translation_changed:
+                    conn.execute(
+                        """
+                        UPDATE daily_papers
+                        SET abstract_cn = NULL, translated_at = NULL,
+                            translation_status = 'pending', last_error = NULL
+                        WHERE source = ? AND paper_id = ?
+                        """,
+                        (source, paper.paper_id),
+                    )
+                # Analysis consumes the source abstract/PDF and its template,
+                # not the score or translated abstract. Its own input hash
+                # already captures all of those dependencies.
+                if analysis_changed:
+                    conn.execute(
+                        """
+                        UPDATE daily_papers
+                        SET analysis_json = NULL, analyzed_at = NULL,
                             analysis_status = 'pending', last_error = NULL
                         WHERE source = ? AND paper_id = ?
                         """,
                         (source, paper.paper_id),
                     )
-                else:
-                    if translation_changed:
-                        conn.execute(
-                            """
-                            UPDATE daily_papers
-                            SET abstract_cn = NULL, translated_at = NULL,
-                                translation_status = 'pending', last_error = NULL
-                            WHERE source = ? AND paper_id = ?
-                            """,
-                            (source, paper.paper_id),
-                        )
-                    # Deep analysis consumes the translated/abstract content
-                    # indirectly through the reporting configuration.  A
-                    # changed translation stage must therefore not leave a
-                    # stale deep-analysis cache attached to a new report.
-                    if translation_changed or analysis_changed:
-                        conn.execute(
-                            """
-                            UPDATE daily_papers
-                            SET analysis_json = NULL, analyzed_at = NULL,
-                                analysis_status = 'pending', last_error = NULL
-                            WHERE source = ? AND paper_id = ?
-                            """,
-                            (source, paper.paper_id),
-                        )
 
-            self._entity_coverage_valid = False
             conn.execute(
                 """
                 INSERT INTO daily_papers(
@@ -6116,7 +7409,8 @@ class DailyResearchStore:
                     version = excluded.version,
                     last_seen_at = excluded.last_seen_at,
                     run_id = excluded.run_id,
-                    paper_json = excluded.paper_json,
+                    paper_json = CASE WHEN daily_papers.metadata_edits_json IS NULL THEN excluded.paper_json
+                        ELSE json_patch(excluded.paper_json, daily_papers.metadata_edits_json) END,
                     score_input_fingerprint = COALESCE(
                         excluded.score_input_fingerprint, daily_papers.score_input_fingerprint
                     ),
@@ -6159,7 +7453,6 @@ class DailyResearchStore:
         translation_done = bool(str(scored.get("abstract_cn", "")).strip())
         translation_status = "succeeded" if translation_done else "pending"
         with self._lock, self._connect() as conn:
-            self._entity_coverage_valid = False
             conn.execute(
                 """
                 INSERT INTO daily_papers(
@@ -6177,7 +7470,8 @@ class DailyResearchStore:
                     version = excluded.version,
                     last_seen_at = excluded.last_seen_at,
                     run_id = excluded.run_id,
-                    paper_json = excluded.paper_json,
+                    paper_json = CASE WHEN daily_papers.metadata_edits_json IS NULL THEN excluded.paper_json
+                        ELSE json_patch(excluded.paper_json, daily_papers.metadata_edits_json) END,
                     score_json = excluded.score_json,
                     score_audit_json = COALESCE(
                         excluded.score_audit_json, daily_papers.score_audit_json
@@ -6237,11 +7531,14 @@ class DailyResearchStore:
         now = datetime.now().isoformat()
         paper = scored["paper_metadata"]
         score_response = scored["score_response"]
+        paper_json = json.dumps(paper.to_dict(), ensure_ascii=False)
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 UPDATE daily_papers
-                SET run_id = ?, paper_json = ?, score_json = ?, score_audit_json = ?, scored_at = ?,
+                SET run_id = ?, paper_json = CASE WHEN metadata_edits_json IS NULL THEN ?
+                        ELSE json_patch(?, metadata_edits_json) END,
+                    score_json = ?, score_audit_json = ?, scored_at = ?,
                     score_status = 'succeeded', tldr_status = 'succeeded',
                     score_input_fingerprint = COALESCE(?, score_input_fingerprint),
                     last_error = NULL
@@ -6249,7 +7546,8 @@ class DailyResearchStore:
                 """,
                 (
                     run_id,
-                    json.dumps(paper.to_dict(), ensure_ascii=False),
+                    paper_json,
+                    paper_json,
                     score_response.model_dump_json(),
                     json.dumps(score_audit_metadata, ensure_ascii=False)
                     if score_audit_metadata is not None

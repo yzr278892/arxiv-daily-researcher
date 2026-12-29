@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit, urlunsplit
 
-from config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +31,8 @@ _CACHE_FILENAME = "llm_endpoint_capabilities.json"
 _ENDPOINTS = frozenset({"chat_completions", "responses"})
 _CACHE_LOCK = threading.Lock()
 _CACHE: Optional[dict[str, dict[str, dict[str, str]]]] = None
+_NEGATIVE_TTL_SECONDS = 900
+_RECORD_VERSION = "2"
 
 
 def normalize_base_url(base_url: str) -> str:
@@ -64,20 +65,16 @@ def normalize_base_url(base_url: str) -> str:
 
 
 def _cache_path() -> Path:
+    from config import settings
+
     return Path(settings.DATA_DIR) / _CACHE_FILENAME
 
 
 def _sanitize_reason(value: Any) -> str:
     """Keep a compact provider diagnostic without persisting credentials."""
-    text = str(value or "").strip()
-    text = re.sub(
-        r"(?i)(api[_-]?key|authorization|token|password)\\s*([:=])\\s*[^,;\\s]+",
-        r"\\1\\2***",
-        text,
-    )
-    text = re.sub(r"(?i)sk-[A-Za-z0-9_-]+", "sk-***", text)
-    text = re.sub(r"(https?://)[^/@\\s]+@", r"\\1***@", text)
-    return text[:320]
+    from utils.secret_redaction import redact_credentials
+
+    return redact_credentials(value, limit=320)
 
 
 def _load_cache_locked() -> dict[str, dict[str, dict[str, str]]]:
@@ -106,7 +103,12 @@ def _load_cache_locked() -> dict[str, dict[str, dict[str, str]]]:
                 state = record.get("state")
                 if state not in {"supported", "unsupported"}:
                     continue
+                # Version 1 treated every 404 as a missing route, including
+                # model_not_found. Reprobe those untrustworthy observations.
+                if record.get("version") != _RECORD_VERSION:
+                    continue
                 normalized[endpoint] = {
+                    "version": _RECORD_VERSION,
                     "state": state,
                     "observed_at": str(record.get("observed_at") or ""),
                     "reason": _sanitize_reason(record.get("reason")),
@@ -185,7 +187,25 @@ def get_endpoint_capability(base_url: str, endpoint: str) -> Optional[dict[str, 
         return None
     with _CACHE_LOCK:
         record = _load_cache_locked().get(key, {}).get(endpoint)
+        if record and record.get("state") == "unsupported":
+            try:
+                observed = datetime.fromisoformat(record["observed_at"])
+                age = (datetime.now(timezone.utc) - observed).total_seconds()
+            except (ValueError, TypeError, KeyError):
+                age = _NEGATIVE_TTL_SECONDS
+            if not 0 <= age < _NEGATIVE_TTL_SECONDS:
+                _CACHE[key].pop(endpoint, None)
+                _write_cache_locked()
+                return None
         return dict(record) if record else None
+
+
+def reset_endpoint_capabilities(base_url: str) -> None:
+    """Allow an explicit connection check to reprobe a reconfigured gateway."""
+    key = normalize_base_url(base_url)
+    with _CACHE_LOCK:
+        _load_cache_locked().pop(key, None)
+        _write_cache_locked()
 
 
 def endpoint_is_known_unsupported(base_url: str, endpoint: str) -> bool:
@@ -211,6 +231,7 @@ def record_endpoint_capability(
         return
     sanitized_reason = _sanitize_reason(reason)
     record = {
+        "version": _RECORD_VERSION,
         "state": state,
         "observed_at": datetime.now(timezone.utc).isoformat(),
         "reason": sanitized_reason,
@@ -248,16 +269,24 @@ def is_unsupported_endpoint_error(exc: BaseException) -> bool:
     status = getattr(exc, "status_code", None)
     if not isinstance(status, int):
         status = getattr(exc, "status", None)
-    if status in {404, 405, 501}:
+    text = " ".join(str(value or "") for value in (
+        exc, getattr(exc, "body", None), getattr(exc, "code", None),
+        getattr(exc, "param", None),
+    )).casefold()
+    # A missing model, denied model access, or invalid parameter is never an
+    # observation about the gateway's routes, even when it uses HTTP 404.
+    if re.search(r"\bmodel\b|model[_ -](?:not|unavailable|unknown)|unsupported_parameter", text):
+        return False
+    if status in {405, 501}:
         return True
-    text = str(exc).casefold()
-    return bool(
-        re.search(
-            r"(?:http\s*)?(?:404|405|501).*?(?:not found|method not allowed|unsupported endpoint)"
-            r"|(?:not found|method not allowed|unsupported endpoint).*?(?:endpoint|method|api)",
-            text,
-        )
-    )
+    if status not in {None, 404}:
+        return False
+    return bool(re.search(
+        r"(?:unsupported|unknown|unrecognized|missing|invalid)[ _-]+(?:endpoint|route|url)"
+        r"|(?:endpoint|route|/responses|/chat/completions).*?(?:not found|not supported|does not exist)"
+        r"|(?:not found|not supported).*?(?:endpoint|route|/responses|/chat/completions)"
+        r"|method not allowed|cannot (?:post|get) /", text,
+    ))
 
 
 def clear_endpoint_capability_cache_for_tests() -> None:

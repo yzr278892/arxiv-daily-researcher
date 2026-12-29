@@ -8,12 +8,6 @@ echo "  ArXiv Daily Researcher - Docker Container"
 echo "  $(date '+%Y-%m-%d %H:%M:%S')"
 echo "================================================"
 
-# Configuration with defaults.
-# The daily run time is configured from the WebUI (runtime/config.json,
-# "daily_research.run_time" as HH:MM) and installed at container start;
-# there is deliberately no environment-variable override anymore.
-CRON_SCHEDULE=""
-
 adr_configure_runtime_user
 
 # Create and verify all host-mounted application paths as the mapped NAS user.
@@ -47,47 +41,23 @@ adr_require_writable_file_if_present /app/.env
 adr_run_as_user bash -c \
     'cd /app && PYTHONPATH=/app/src exec /usr/local/bin/python -c "from utils.config_io import ensure_runtime_config_path; ensure_runtime_config_path()"'
 
-if [ -f /app/runtime/config.json ]; then
-    CRON_SCHEDULE=$(python - <<'PYEOF'
-import json, re
-
-try:
-    raw = open("/app/runtime/config.json", encoding="utf-8").read()
-    raw = re.sub(r"^\s*//.*$", "", raw, flags=re.M)
-    value = json.loads(raw).get("daily_research", {}).get("run_time")
-    if isinstance(value, str) and re.fullmatch(r"\d{1,2}:\d{2}", value.strip()):
-        hh, mm = value.strip().split(":")
-        if 0 <= int(hh) <= 23 and 0 <= int(mm) <= 59:
-            print(f"{int(mm)} {int(hh)}")
-except Exception:
-    pass
-PYEOF
-)
-fi
-if [ -n "$CRON_SCHEDULE" ]; then
-    CRON_SCHEDULE="$CRON_SCHEDULE * * *"
-else
-    # 配置缺失或不可读时的兜底：中午 12 点。
-    CRON_SCHEDULE="0 12 * * *"
-fi
 RUN_ON_STARTUP="${RUN_ON_STARTUP:-false}"
 MODE="${MODE:-cron}"
 
 echo "Mode: $MODE"
 echo "Timezone: $TZ"
-echo "Cron Schedule: $CRON_SCHEDULE"
 echo "Run on Startup: $RUN_ON_STARTUP"
 
-# Clean up stale log files
+# Apply retention now and daily, using the mapped user for the log volume.
 LOG_KEEP_DAYS="${LOG_KEEP_DAYS:-30}"
-for LOG_PATTERN in \
-    'cron_*.log' 'startup_*.log' 'daily_*.log' 'trend_*.log' \
-    'webdav_*.log' 'keyword_*.log' 'legacy_import_*.log' \
-    'history_data_repair_*.log' 'history_omission_scan_*.log' \
-    'supplement_*.log' 'backfill_*.log' 'update_*.log'; do
-    adr_run_as_user find /app/logs -name "$LOG_PATTERN" -type f \
-        -mtime +"$LOG_KEEP_DAYS" -delete 2>/dev/null || true
-done
+LOG_RETENTION_CRON_LINE=""
+if [[ "$LOG_KEEP_DAYS" =~ ^[0-9]+$ ]]; then
+    LOG_RETENTION_CMD=(/usr/local/bin/python /app/src/utils/task_log_retention.py /app/logs "$LOG_KEEP_DAYS")
+    adr_run_as_user "${LOG_RETENTION_CMD[@]}" || echo "WARNING: Task log retention will retry at the next scheduled check."
+    LOG_RETENTION_CRON_LINE="23 3 * * * ${LOG_RETENTION_CMD[*]} >> /app/logs/system.log 2>&1"
+else
+    echo "WARNING: LOG_KEEP_DAYS must be a nonnegative integer. Task log retention is paused."
+fi
 
 # ==================== Interactive Setup Wizard ====================
 # Run setup wizard on first deployment (no .env file) or when SETUP_WIZARD=true
@@ -106,6 +76,12 @@ elif [ "$SETUP_WIZARD" = "auto" ] && [ ! -f /app/.env ]; then
     echo "Setup wizard complete."
     echo ""
 fi
+
+# Recover before any startup run, cron task or watcher can claim work.
+webui_trigger() {
+    adr_run_as_user env PYTHONPATH=/app/src /usr/local/bin/python -m utils.webui_trigger "$@"
+}
+webui_trigger --recover-worker-state --wait-for-activity --data-dir /app/data
 
 # ==================== Release Update Availability ====================
 # A container must not replace its own image.  Check GitHub Releases after a
@@ -132,31 +108,90 @@ if [ "$MODE" = "run-once" ]; then
     exit "$RESULT"
 fi
 
+# Long-running containers use an independent WebDAV tick.
+export ADR_WEBDAV_SCHEDULER=1
+
+# cron does not inherit the container's environment by default. The worker
+# loads application settings from the mounted /app/.env, so never copy the
+# whole process environment here: that would persist credentials on disk.
+{
+    printf 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n'
+    printf 'PYTHONUNBUFFERED=1\n'
+    printf 'PYTHONDONTWRITEBYTECODE=1\n'
+    if [ -n "${TZ:-}" ]; then
+        printf 'TZ=%s\n' "$TZ"
+    fi
+} > /etc/environment
+chmod 0644 /etc/environment
+
+ZOTERO_CRON_LOG="/app/logs/zotero_\$(date +\%Y\%m\%d).log"
+ZOTERO_CRON_CMD="cd /app && PYTHONPATH=/app/src /usr/local/bin/python -m modes.zotero_keyword_sync --scheduled >> $ZOTERO_CRON_LOG 2>&1"
+
+DAILY_RETRY_LOG="/app/logs/daily_retry_\$(date +\%Y\%m\%d).log"
+DAILY_RETRY_CMD="cd /app && ADR_WEBDAV_SCHEDULER=1 PYTHONPATH=/app/src /usr/local/bin/python -m utils.daily_retry >> $DAILY_RETRY_LOG 2>&1"
+
+WEBDAV_CRON_LOG="/app/logs/webdav_\$(date +\%Y\%m\%d).log"
+WEBDAV_CRON_CMD="cd /app && PYTHONPATH=/app/src /usr/local/bin/python -m utils.webdav_scheduler"
+
+NOTIFICATION_CRON_LOG="/app/logs/notifications_\$(date +\%Y\%m\%d).log"
+NOTIFICATION_CRON_CMD="cd /app && PYTHONPATH=/app/src /usr/local/bin/python -m utils.notification_dispatcher >> $NOTIFICATION_CRON_LOG 2>&1"
+
+rm -f /etc/cron.d/arxiv-daily
+
+install_user_crontab() {
+    local cron_tmp
+    cron_tmp="$(mktemp /tmp/arxiv-daily-cron.XXXXXX)"
+    cat > "$cron_tmp"
+    chmod 0644 "$cron_tmp"
+    crontab -u "$ADR_APP_USER" "$cron_tmp"
+    rm -f "$cron_tmp"
+}
+
 if [ "$MODE" = "manual" ]; then
-    echo "Manual mode: cron scheduling is disabled; only WebUI-triggered tasks will run."
+    # Manual workers still retry tasks, deliver WebDAV uploads, and dispatch notifications.
+    # Weekly Zotero sync checks the saved opt-in before queuing any work.
+    {
+        echo "* * * * * $DAILY_RETRY_CMD"
+        echo "* * * * * $NOTIFICATION_CRON_CMD"
+        echo "* * * * * $WEBDAV_CRON_CMD --after-report-only >> $WEBDAV_CRON_LOG 2>&1"
+        printf '%s\n' "$LOG_RETENTION_CRON_LINE"
+        echo "0 1 * * 1 $ZOTERO_CRON_CMD"
+    } | install_user_crontab
+    echo "Manual mode: daily scheduling disabled; optional weekly Zotero sync available."
 else
     # ==================== Cron Mode ====================
 
-    # cron does not inherit the container's environment by default.  The worker
-    # loads application settings from the mounted /app/.env, so never copy the
-    # whole process environment here: that would persist API keys, webhook URLs,
-    # and SMTP/WebDAV passwords in the container filesystem.  Keep only the
-    # non-sensitive runtime values needed by cron-launched Python processes.
-    {
-        printf 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n'
-        printf 'PYTHONUNBUFFERED=1\n'
-        printf 'PYTHONDONTWRITEBYTECODE=1\n'
-        if [ -n "${TZ:-}" ]; then
-            printf 'TZ=%s\n' "$TZ"
-        fi
-    } > /etc/environment
-    chmod 0644 /etc/environment
+    # Read the same JSON5 configuration as the WebUI, as the mapped user.
+    # Use the default only if the daily run time has not been set.
+    CRON_SCHEDULE=$(adr_run_as_user env PYTHONPATH=/app/src /usr/local/bin/python - <<'PYEOF'
+from contextlib import redirect_stdout
+import re
+import sys
+
+# Configuration imports may emit diagnostics on a fresh installation. Keep
+# stdout reserved for the cron expression captured by the entrypoint.
+with redirect_stdout(sys.stderr):
+    from utils.config_io import ConfigMigrationError, read_config_json
+
+    try:
+        config = read_config_json()
+    except (ConfigMigrationError, OSError, ValueError):
+        raise SystemExit("ERROR: Cannot read runtime/config.json. Check the file and restart the Worker.") from None
+
+daily = config.get("daily_research") or {}
+value = daily.get("run_time", "12:00")
+if not isinstance(value, str) or not re.fullmatch(r"\d{1,2}:\d{2}", value.strip()):
+    raise SystemExit("ERROR: daily_research.run_time must use HH:MM.")
+hour, minute = (int(part) for part in value.strip().split(":"))
+if not (0 <= hour <= 23 and 0 <= minute <= 59):
+    raise SystemExit("ERROR: daily_research.run_time must be between 00:00 and 23:59.")
+print(f"{minute} {hour} * * *")
+PYEOF
+    )
 
     # Create the cron job
     CRON_LOG="/app/logs/cron_\$(date +\%Y\%m\%d_\%H\%M\%S).log"
-    CRON_CMD="cd /app && /usr/local/bin/python main.py >> $CRON_LOG 2>&1"
-    WEBDAV_CRON_LOG="/app/logs/webdav_\$(date +\%Y\%m\%d).log"
-    WEBDAV_CRON_CMD="cd /app && PYTHONPATH=/app/src /usr/local/bin/python -m utils.webdav_scheduler >> $WEBDAV_CRON_LOG 2>&1"
+    CRON_CMD="cd /app && ADR_WEBDAV_SCHEDULER=1 /usr/local/bin/python main.py >> $CRON_LOG 2>&1"
     # 关键词标准化/趋势报告：每天 0 点静默执行，与日报主流程解耦。
     KEYWORD_CRON_LOG="/app/logs/keyword_\$(date +\%Y\%m\%d).log"
     KEYWORD_CRON_CMD="cd /app && PYTHONPATH=/app/src /usr/local/bin/python -m modes.keyword_maintenance >> $KEYWORD_CRON_LOG 2>&1"
@@ -164,33 +199,35 @@ else
     UPDATE_CRON_CMD="cd /app && PYTHONPATH=/app/src /usr/local/bin/python -m utils.updater >> $UPDATE_CRON_LOG 2>&1"
     {
         echo "$CRON_SCHEDULE $CRON_CMD"
-        # This lightweight tick only performs a transfer when config.json selects
-        # WebDAV's scheduled mode and its own cron expression matches. It keeps
-        # the established cron/watcher/tail container lifecycle unchanged.
-        echo "* * * * * $WEBDAV_CRON_CMD"
+        echo "* * * * * $DAILY_RETRY_CMD"
+        # Deliver scheduled uploads and the after-report queue independently of daily research.
+        echo "* * * * * $WEBDAV_CRON_CMD >> $WEBDAV_CRON_LOG 2>&1"
+        echo "* * * * * $NOTIFICATION_CRON_CMD"
+        printf '%s\n' "$LOG_RETENTION_CRON_LINE"
         echo "0 0 * * * $KEYWORD_CRON_CMD"
+        echo "0 1 * * 1 $ZOTERO_CRON_CMD"
         # Independent from daily research: update availability remains observable
         # when the research task is disabled, queued, or otherwise not run.
         echo "17 9 * * * $UPDATE_CRON_CMD"
-    } > /etc/cron.d/arxiv-daily
-    chmod 0644 /etc/cron.d/arxiv-daily
-    crontab -u "$ADR_APP_USER" /etc/cron.d/arxiv-daily
+    } | install_user_crontab
 
     echo "Cron job installed:"
     crontab -u "$ADR_APP_USER" -l
 fi
 
-# Run immediately on startup if configured
-if [ "$RUN_ON_STARTUP" = "true" ]; then
-    echo ""
+run_startup_research() {
+    local result=0
+    local startup_log="/app/logs/startup_$(date +%Y%m%d_%H%M%S).log"
     echo "Running initial execution..."
-    STARTUP_LOG="/app/logs/startup_$(date +%Y%m%d_%H%M%S).log"
     adr_run_as_user bash -c \
         'set -o pipefail; cd /app && python main.py 2>&1 | tee "$1"' \
-        _ "$STARTUP_LOG"
-    echo "Initial execution complete."
-    echo ""
-fi
+        _ "$startup_log" || result=$?
+    case "$result" in
+        0) echo "Initial execution complete." ;;
+        69) echo "Initial execution deferred. The Worker will check for a scheduled retry." ;;
+        *) echo "Initial execution failed (exit=$result). The Worker remains available." ;;
+    esac
+}
 
 # ==================== WebUI Trigger File Watcher ====================
 # The WebUI (in a separate, thin container) puts validated
@@ -200,14 +237,8 @@ TRIGGER_DIR="/app/data/run/webui_triggers"
 PID_FILE="/app/data/run/webui_triggered.pid"
 adr_run_as_user mkdir -p "$TRIGGER_DIR/status"
 WATCHER_HEARTBEAT="$TRIGGER_DIR/.watcher-heartbeat"
-adr_run_as_user touch "$WATCHER_HEARTBEAT"
-
-# This module imports siblings from /app/src. Execute it as a module with an
-# explicit path instead of relying on Python's script-directory behaviour.
-# Keeping the environment scoped to this helper avoids leaking it into cron.
-webui_trigger() {
-    adr_run_as_user env PYTHONPATH=/app/src /usr/local/bin/python -m utils.webui_trigger "$@"
-}
+WORKER_RESTART_GATE="/app/data/run/.worker-restart.gate"
+adr_run_as_user touch "$WATCHER_HEARTBEAT" "$WORKER_RESTART_GATE"
 
 has_queued_trigger() {
     local request_path
@@ -226,47 +257,62 @@ webui_trigger \
     --maintain-trigger-files --data-dir /app/data \
     || echo "[trigger-watcher] Trigger-file maintenance failed; will retry on the next startup/request"
 
-# A container restart kills the child process with it.  Return an atomically
-# claimed request to the queue so a SIGKILL/redeploy cannot silently lose a
-# manual user action.  A normal completed request removes its .running file.
-for CLAIMED_FILE in "$TRIGGER_DIR"/*.running; do
-    [ -e "$CLAIMED_FILE" ] || continue
-    REQUEST_FILE="${CLAIMED_FILE%.running}.json"
-    if [ ! -e "$REQUEST_FILE" ]; then
-        adr_run_as_user mv "$CLAIMED_FILE" "$REQUEST_FILE" \
-            || echo "[trigger-watcher] Failed to recover $CLAIMED_FILE"
-    fi
-done
+# The matching shared flock is held throughout each active task and database
+# restore. Keep the exclusive descriptor open until PID 1 exits, so new work
+# cannot start between checking the gate and shutting down the container.
+restart_worker_if_idle() (
+    local marker="$1" archive suffix
+    [ -f "$WORKER_RESTART_GATE" ] || return 1
+    exec 9<>"$WORKER_RESTART_GATE" || return 1
+    flock --exclusive --nonblock --conflict-exit-code 75 9 || return "$?"
+
+    archive="$marker.done-$(date +%Y%m%dT%H%M%S%N)"
+    suffix=2
+    while [ -e "$archive" ]; do
+        archive="$marker.done-$(date +%Y%m%dT%H%M%S%N)-$suffix"
+        suffix=$((suffix + 1))
+    done
+    adr_run_as_user mv "$marker" "$archive" 2>/dev/null || return 1
+    webui_trigger --maintain-trigger-files --data-dir /app/data \
+        || echo "[trigger-watcher] Trigger-file maintenance failed after restart request"
+    echo "[trigger-watcher] WebUI restart request: restarting container..."
+    kill -TERM 1 || return 1
+    while true; do sleep 1; done
+)
 
 trigger_watcher() {
     echo "[trigger-watcher] Started. Polling $TRIGGER_DIR every 5s..."
-    # The WebUI restart button drops this marker into the shared volume; a
-    # worker restart re-runs this entrypoint, reinstalling cron from config.
-    # The marker is archived before restarting so the request remains
-    # auditable. A bounded maintenance pass prevents repeated restarts from
-    # growing the shared volume forever.
-    RESTART_MARKER="$TRIGGER_DIR/restart_worker.request"
+    local restart_marker="$TRIGGER_DIR/restart_worker.request"
+    local restart_status restart_waiting=false
+    local heartbeat_failed=false
     while true; do
-        adr_run_as_user touch "$WATCHER_HEARTBEAT"
-        if [ -e "$RESTART_MARKER" ]; then
-            RESTART_ARCHIVE="$RESTART_MARKER.done-$(date +%Y%m%dT%H%M%S%N)"
-            RESTART_ARCHIVE_SUFFIX=2
-            while [ -e "$RESTART_ARCHIVE" ]; do
-                RESTART_ARCHIVE="$RESTART_MARKER.done-$(date +%Y%m%dT%H%M%S%N)-$RESTART_ARCHIVE_SUFFIX"
-                RESTART_ARCHIVE_SUFFIX=$((RESTART_ARCHIVE_SUFFIX + 1))
-            done
-            if adr_run_as_user mv "$RESTART_MARKER" "$RESTART_ARCHIVE" 2>/dev/null; then
-                webui_trigger \
-                    --maintain-trigger-files --data-dir /app/data \
-                    || echo "[trigger-watcher] Trigger-file maintenance failed after restart request"
-                echo "[trigger-watcher] WebUI restart request: restarting container..."
-                # PID 1 在独立 PID namespace 内默认丢弃一切信号（含 KILL）；
-                # 只有注册了 handler 的信号才会送达，见文件末尾的 trap。
-                kill -TERM 1
-            else
-                echo "[trigger-watcher] Failed to archive WebUI restart request; leaving it queued"
+        if ! adr_run_as_user touch "$WATCHER_HEARTBEAT" 2>/dev/null; then
+            if [ "$heartbeat_failed" = false ]; then
+                echo "[trigger-watcher] Could not write the queue heartbeat. Retrying in 5s."
+                heartbeat_failed=true
             fi
+            sleep 5
+            continue
         fi
+        if [ "$heartbeat_failed" = true ]; then
+            echo "[trigger-watcher] Queue heartbeat restored. Resuming task dispatch."
+            heartbeat_failed=false
+        fi
+        if [ -e "$restart_marker" ]; then
+            restart_status=0
+            restart_worker_if_idle "$restart_marker" || restart_status=$?
+            if [ "$restart_status" -eq 75 ]; then
+                if [ "$restart_waiting" = false ]; then
+                    echo "[trigger-watcher] Worker restart queued until active tasks finish."
+                    restart_waiting=true
+                fi
+            else
+                echo "[trigger-watcher] Worker restart could not start; will retry the queued request."
+            fi
+            sleep 5
+            continue
+        fi
+        restart_waiting=false
         # Starting the Python selector has a meaningful import cost. A shell
         # glob avoids it while the queue is empty, preserving the existing
         # five-second maximum dispatch latency without changing selection or
@@ -293,8 +339,11 @@ trigger_watcher() {
                     # failed manual request from terminating the watcher loop (and
                     # therefore the otherwise healthy cron container).
                     RESULT=0
-                    webui_trigger "$CLAIMED_FILE" --pid-file "$PID_FILE" \
-                        >> "$LOG_FILE" 2>&1 || RESULT=$?
+                    # Open the log after dropping privileges, otherwise the
+                    # outer root shell creates a root-owned file on the mount.
+                    adr_run_as_user bash -c \
+                        'PYTHONPATH=/app/src exec /usr/local/bin/python -m utils.webui_trigger "$1" --pid-file "$2" >> "$3" 2>&1' \
+                        _ "$CLAIMED_FILE" "$PID_FILE" "$LOG_FILE" || RESULT=$?
                     echo "[trigger-watcher] Request finished with exit=$RESULT"
                 fi
             fi
@@ -303,11 +352,9 @@ trigger_watcher() {
     done
 }
 
-trigger_watcher &
-
-# Start cron only for user deployments. Development containers stay available
-# for WebUI-triggered tests without silently executing the daily schedule.
-if [ "$MODE" = "cron" ]; then
+# Both worker modes process pending uploads. Cron mode also installs the daily,
+# maintenance, scheduled WebDAV, and update jobs.
+if [ "$MODE" = "cron" ] || [ "$MODE" = "manual" ]; then
     echo "Starting cron daemon..."
     cron
 fi
@@ -329,4 +376,10 @@ adr_run_as_user touch /app/logs/system.log
 tail -f /app/logs/system.log &
 TAIL_PID=$!
 trap 'kill -TERM "$TAIL_PID" 2>/dev/null' TERM INT
+# A queued marker may be handled immediately, so install the signal handler
+# before starting the watcher.
+if [ "$RUN_ON_STARTUP" = "true" ]; then
+    run_startup_research &
+fi
+trigger_watcher &
 wait "$TAIL_PID" || true

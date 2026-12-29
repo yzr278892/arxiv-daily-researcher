@@ -18,7 +18,10 @@ from typing import Any, Callable, Dict, Optional
 from config import settings
 from notifications import NotifierAgent, WorkflowResult
 from utils.daily_research_store import DailyResearchStore
-from utils.history_maintenance import resolve_history_maintenance_paper_limit
+from utils.history_maintenance import (
+    HISTORY_MAINTENANCE_PARTIAL_EXIT_CODE,
+    resolve_history_maintenance_paper_limit,
+)
 from utils.legacy_range_scan import scan_source_range
 from utils.token_counter import token_counter
 
@@ -63,6 +66,7 @@ def _notify_result(
         run_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         success=exit_code == 0,
         interrupted=exit_code == 130,
+        partial=exit_code == HISTORY_MAINTENANCE_PARTIAL_EXIT_CODE,
         summary={
             "扫描范围": (
                 f"{scan.get('range_start') or '—'} 至 {scan.get('range_end') or '—'}"
@@ -73,6 +77,7 @@ def _notify_result(
             "完成自然周": completed_weeks,
             "补充报告批次": batches,
             "仍待处理": int(summary.get("pending_after", 0) or 0),
+            "日期待补": int(summary.get("unresolved_dates", 0) or 0),
         },
         issues=issues,
         error_message=str(summary.get("error") or "") or None,
@@ -287,6 +292,7 @@ def run_history_omission_scan(
     full legacy import, which sends one consolidated notification for its
     nested import, repair and omission phases.
     """
+    owns_store = store is None
     store = store or DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)
     effective_limit = resolve_history_maintenance_paper_limit(paper_limit)
     run_id = store.start_run(0, run_kind="history_omission_scan")
@@ -297,6 +303,7 @@ def run_history_omission_scan(
         "scan": {},
         "weeks": [],
         "pending_after": 0,
+        "unresolved_dates": 0,
         "issues": [],
         "paper_limit": effective_limit,
         "processed": 0,
@@ -328,32 +335,18 @@ def run_history_omission_scan(
         if scan.get("skipped_reason"):
             logger.warning("[HistoryOmission] 扫描说明：%s", scan["skipped_reason"])
 
-        groups = store.missed_scan_week_groups()
+        groups, unresolved_dates = store.missed_scan_backlog_state()
+        summary["unresolved_dates"] = unresolved_dates
+        if unresolved_dates:
+            issue = f"{unresolved_dates} 篇遗漏论文日期待补，获取有效日期后会继续生成补充报告"
+            summary["issues"].append(issue)
+            logger.warning("[HistoryOmission] %s", issue)
         total_pending = sum(groups.values())
+        summary["pending_after"] = total_pending + unresolved_dates
         store.set_run_total(
             run_id,
             min(total_pending, effective_limit) if effective_limit else total_pending,
         )
-        if not groups:
-            summary["pending_after"] = store.supplement_backlog_summary(
-                reasons={"missed_scan"}
-            )["pending"]
-            summary["finished_at"] = datetime.now().isoformat()
-            exit_code = 0 if not scan.get("failed_chunks") else 1
-            if exit_code == 0:
-                store.complete_run(run_id, {})
-            else:
-                summary.setdefault(
-                    "error",
-                    "历史遗漏扫描有分块未完成；已保留后续可重试的扫描与补充任务",
-                )
-                store.fail_run(run_id, summary["error"])
-            _save_summary(store, summary)
-            if notify:
-                _notify_result(store, run_id, summary, exit_code)
-            logger.info("[HistoryOmission] 没有可生成补充报告的历史遗漏论文")
-            return exit_code, run_id, summary
-
         logger.info(
             "[HistoryOmission] 待补充遗漏论文 %s 篇，分布在 %s 个自然周",
             total_pending,
@@ -433,14 +426,24 @@ def run_history_omission_scan(
                 # The report's date follows the real calendar week, while
                 # its clock is the actual execution time as requested.
                 report_stamp = datetime.combine(week_end, datetime.now().time())
-                result = pipeline_factory().run(
-                    run_kind="supplement",
-                    supplement_reasons={"missed_scan"},
-                    supplement_week_start=week_start,
-                    supplement_week_end=week_end,
-                    report_timestamp=report_stamp,
-                    paper_limit=batch_limit,
-                )
+                try:
+                    result = pipeline_factory().run(
+                        run_kind="supplement",
+                        supplement_reasons={"missed_scan"},
+                        supplement_week_start=week_start,
+                        supplement_week_end=week_end,
+                        report_timestamp=report_stamp,
+                        paper_limit=batch_limit,
+                    )
+                except Exception as exc:
+                    had_batch_failure = True
+                    week_summary["state"] = "failed"
+                    detail = str(exc or "补充报告执行异常")[:1000]
+                    summary["issues"].append(
+                        f"自然周 {week_start} 至 {week_end} 第 {batch_index} 批异常：{detail}"
+                    )
+                    logger.exception("[HistoryOmission] %s", summary["issues"][-1])
+                    break
                 batch_processed = int(
                     getattr(result, "total_papers_fetched", 0) or 0
                 )
@@ -520,15 +523,16 @@ def run_history_omission_scan(
             store.supplement_backlog_summary(reasons={"missed_scan"})["pending"] or 0
         )
         summary["finished_at"] = datetime.now().isoformat()
-        exit_code = 0 if not (had_batch_failure or scan.get("failed_chunks")) else 1
-        if exit_code == 0:
-            store.complete_run(run_id, {})
-        else:
+        if had_batch_failure or scan.get("failed_chunks"):
+            exit_code = 1
             summary.setdefault(
                 "error",
                 "历史遗漏扫描或补充报告有步骤未完成；已保留遗漏论文供下次重试",
             )
             store.fail_run(run_id, summary["error"])
+        else:
+            exit_code = HISTORY_MAINTENANCE_PARTIAL_EXIT_CODE if unresolved_dates else 0
+            store.complete_run(run_id, {})
         _save_summary(store, summary)
         if notify:
             _notify_result(store, run_id, summary, exit_code)
@@ -570,3 +574,5 @@ def run_history_omission_scan(
                 store.record_token_usage(run_id, usage, mode="history_omission_scan")
         except Exception:
             logger.debug("历史遗漏扫描 Token 用量记录失败", exc_info=True)
+        if owns_store:
+            store.close()

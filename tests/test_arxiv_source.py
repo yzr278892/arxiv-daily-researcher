@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import arxiv
 
@@ -43,6 +43,29 @@ class _FakeClient:
         return iter(self.updated)
 
 
+class _DailyPartitionClient:
+    """Apply documented submittedDate filtering to synthetic arXiv entries."""
+
+    page_size = 2
+
+    def __init__(self, papers):
+        self.papers = papers
+        self.searches = []
+
+    def results(self, search):
+        self.searches.append(search)
+        papers = self.papers
+        window = search.query.partition("submittedDate:[")[2]
+        if window:
+            start, end = (
+                datetime.strptime(value, "%Y%m%d%H%M").replace(tzinfo=timezone.utc)
+                for value in window.removesuffix("]").split(" TO ")
+            )
+            papers = [paper for paper in papers if start <= paper.published <= end]
+        field = "published" if search.sort_by is arxiv.SortCriterion.SubmittedDate else "updated"
+        return iter(sorted(papers, key=lambda paper: getattr(paper, field), reverse=True))
+
+
 class _FailingSource:
     display_name = "fake"
 
@@ -61,6 +84,30 @@ class _StaticSource:
 
 
 class ArxivFetchTests(unittest.TestCase):
+    def test_id_lookup_preserves_exact_versions_and_unversioned_latest(self):
+        now = datetime.now(timezone.utc)
+        results = [
+            _FakeResult(paper_id, now, now)
+            for paper_id in ("2612.00001v2", "2612.00001v1", "2612.00002v3")
+        ]
+        requested = ["2612.00001", "2612.00001v1", "2612.00001v2", "2612.00002v1"]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = ArxivSource(Path(temp_dir))
+            source.client = Mock()
+            source.client.results.return_value = iter(results)
+            found = source.fetch_papers_by_ids(requested)
+
+        self.assertEqual(source.client.results.call_args.args[0].id_list, requested)
+        self.assertEqual(
+            {key: paper.paper_id for key, paper in found.items()},
+            {
+                "2612.00001": "2612.00001v2",
+                "2612.00001v1": "2612.00001v1",
+                "2612.00001v2": "2612.00001v2",
+            },
+        )
+
     def test_empty_or_malformed_arxiv_domains_fail_closed(self):
         with self.assertRaisesRegex(ValueError, "未配置目标领域"):
             normalize_arxiv_domains([])
@@ -142,6 +189,51 @@ class ArxivFetchTests(unittest.TestCase):
         )
         self.assertIn("submittedDate:[", fake_client.searches[0].query)
 
+    def test_retry_anchors_both_queries_and_deduplicates_inclusive_split_boundary(self):
+        anchor = datetime(2026, 11, 19, 10, tzinfo=timezone.utc)
+        midpoint = datetime(2026, 11, 17, tzinfo=timezone.utc)
+        future = anchor + timedelta(hours=1)
+        cutoff = anchor - timedelta(days=5)
+        shared = _FakeResult("shared-v1", midpoint, midpoint)
+        receipts = []
+        with tempfile.TemporaryDirectory() as directory:
+            source = ArxivSource(
+                Path(directory), announcement_lookback_grace_days=0, load_legacy_history=False
+            )
+            source.client = Mock(page_size=100)
+            source.client.results.side_effect = [
+                iter([_FakeResult("future-submission", future, future), shared]),
+                iter([shared, _FakeResult("at-cutoff-v1", cutoff, cutoff)]),
+                iter([
+                    _FakeResult("future-update", cutoff, future),
+                    _FakeResult("at-anchor-v2", cutoff, anchor),
+                    shared,
+                ]),
+            ]
+            papers = source.fetch_papers(
+                days=3, domains=["cs.AI"], scan_started_at=anchor,
+                split_submitted=True, announcement_lookback_grace_days=2,
+                scan_receipt_callback=receipts.append,
+            )
+
+        searches = [call.args[0].query for call in source.client.results.call_args_list]
+        self.assertEqual(searches, [
+            "cat:cs.AI AND submittedDate:[202611170000 TO 202611200000]",
+            "cat:cs.AI AND submittedDate:[202611140000 TO 202611170000]",
+            "cat:cs.AI",
+        ])
+        self.assertEqual(
+            {paper.paper_id for paper in papers}, {"shared-v1", "at-cutoff-v1", "at-anchor-v2"},
+        )
+        self.assertEqual(receipts[0]["window_start"], cutoff.isoformat())
+        self.assertEqual(receipts[0]["window_end"], anchor.isoformat())
+        self.assertEqual(receipts[0]["announcement_lookback_grace_days"], 2)
+        domain = receipts[0]["domain_receipts"][0]
+        self.assertEqual(domain["deduplicated_within_domain"], 2)
+        self.assertEqual(domain["queries"]["submitted"]["attempts"], 2)
+        self.assertEqual(domain["queries"]["submitted"]["pages_observed"], 2)
+        self.assertEqual(domain["queries"]["updated"]["attempts"], 1)
+
     def test_scan_receipt_records_query_scope_paging_and_deduplication(self):
         now = datetime.now(timezone.utc)
         recent = now - timedelta(hours=6)
@@ -217,7 +309,7 @@ class ArxivFetchTests(unittest.TestCase):
         self.assertEqual("failed", receipts[0]["status"])
         self.assertEqual("failed", domain["status"])
         self.assertIn("upstream unavailable", domain["error"])
-        self.assertEqual(4, domain["queries"]["submitted"]["attempts"])
+        self.assertEqual(1, domain["queries"]["submitted"]["attempts"])
 
     def test_scan_receipt_persistence_callback_failure_fails_closed(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -380,17 +472,14 @@ class ArxivFetchTests(unittest.TestCase):
 
     def test_updated_query_stops_at_the_page_budget(self):
         """An updated query has no lower bound and must not page forever."""
-        from sources import arxiv_source
-
         class _Client:
             page_size = 2
 
             def results(self, _search):
-                # Every result is inside the window, so without a budget this
-                # iterator would keep paging through the whole domain.
-                for index in range(20):
+                for index in range(4):
                     moment = datetime(2026, 9, 1, tzinfo=timezone.utc)
                     yield _FakeResult(f"2501.{index:05d}v1", moment, moment)
+                raise AssertionError("requested an offset past the page budget")
 
         source = ArxivSource.__new__(ArxivSource)
         source.client = _Client()
@@ -409,7 +498,7 @@ class ArxivFetchTests(unittest.TestCase):
         self.assertTrue(receipt["truncated"])
         self.assertTrue(any("页数上限" in line for line in logs.output))
 
-    def test_page_budget_does_not_truncate_when_next_result_is_before_cutoff(self):
+    def test_page_budget_does_not_truncate_when_last_observed_result_is_before_cutoff(self):
         moment = datetime(2026, 9, 1, tzinfo=timezone.utc)
         old = datetime(2026, 6, 1, tzinfo=timezone.utc)
 
@@ -418,7 +507,7 @@ class ArxivFetchTests(unittest.TestCase):
 
             def results(self, _search):
                 return iter(
-                    [_FakeResult(f"2501.{index:05d}v1", moment, moment) for index in range(4)]
+                    [_FakeResult(f"2501.{index:05d}v1", moment, moment) for index in range(3)]
                     + [_FakeResult("2501.99999v1", old, old)]
                 )
 
@@ -428,48 +517,91 @@ class ArxivFetchTests(unittest.TestCase):
             object(), datetime(2026, 7, 1, tzinfo=timezone.utc),
             "updated", 0, max_pages=2,
         )
-        self.assertEqual(len(results), 4)
+        self.assertEqual(len(results), 3)
         self.assertFalse(receipt["truncated"])
 
-    def test_truncated_updated_scan_records_failure_and_cannot_advance_checkpoint(self):
+    def test_long_gap_scan_subdivides_dense_queries_and_keeps_old_revisions(self):
         from sources import arxiv_source
 
-        moment = datetime.now(timezone.utc)
+        anchor = datetime(2026, 11, 19, 10, tzinfo=timezone.utc)
+        cutoff = anchor - timedelta(days=60)
+        publication = datetime(2026, 11, 16, 12, tzinfo=timezone.utc)
+        recent = []
+        for index in range(1, 6):
+            moment = publication + timedelta(minutes=index * 10)
+            recent.append(_FakeResult(f"2611.{index:05d}v1", moment, moment))
+        # The midpoint of September 20 through November 20 belongs to both
+        # children. The exact-version result should appear only once.
+        midpoint = datetime(2026, 10, 20, 12, tzinfo=timezone.utc)
+        shared = _FakeResult("2610.00001v1", midpoint, midpoint)
+        old = datetime(1991, 8, 15, tzinfo=timezone.utc)
+        revision = _FakeResult("hep-th/9108001v2", old, anchor)
+        future = _FakeResult("hep-th/9108002v2", old, anchor + timedelta(seconds=1))
+        stale = _FakeResult("hep-th/9108003v2", old, cutoff - timedelta(seconds=1))
+        at_cutoff = _FakeResult("hep-th/9108004v2", old, cutoff)
+        client = _DailyPartitionClient([*recent, shared, revision, future, stale, at_cutoff])
+        receipts = []
         with tempfile.TemporaryDirectory() as directory, patch.object(
-            arxiv_source, "_ARXIV_MAX_UPDATED_QUERY_PAGES", 2
+            arxiv_source, "_ARXIV_MAX_DAILY_QUERY_PAGES", 2
         ):
-            source = ArxivSource(Path(directory), load_legacy_history=False)
-            source.client = _FakeClient(
-                [], [_FakeResult(f"2501.{index:05d}v1", moment, moment) for index in range(5)]
+            source = ArxivSource(
+                Path(directory), load_legacy_history=False, announcement_lookback_grace_days=0
             )
-            source.client.page_size = 2
-            receipts = []
-            with self.assertRaisesRegex(arxiv_source.ArxivFetchError, "未扫描完整"):
-                source.fetch_papers(
-                    days=2, domains=["cs.AI"], fetch_timeout_seconds=0,
-                    scan_receipt_callback=receipts.append,
-                )
-        self.assertEqual(len(receipts), 1)
-        self.assertEqual(receipts[0]["status"], "failed")
-        self.assertTrue(receipts[0]["domain_receipts"][0]["queries"]["updated"]["truncated"])
+            source.client = client
+            papers = source.fetch_papers(
+                days=60, domains=["cs.AI"], scan_started_at=anchor, fetch_timeout_seconds=0,
+                scan_receipt_callback=receipts.append,
+            )
 
-    def test_page_budget_failure_does_not_cool_down_before_next_domain(self):
+        self.assertCountEqual(
+            [paper.paper_id for paper in papers],
+            [paper.get_short_id() for paper in [*recent, shared, revision, at_cutoff]],
+        )
+        receipt = receipts[0]
+        self.assertEqual(receipt["status"], "succeeded")
+        queries = receipt["domain_receipts"][0]["queries"]
+        self.assertGreater(queries["submitted"]["attempts"], 1)
+        self.assertGreater(queries["submitted"]["window_entries"], len(recent) + 1)
+        self.assertGreater(queries["updated"]["attempts"], 1)
+        self.assertFalse(queries["updated"]["truncated"])
+        self.assertTrue(any(
+            "submittedDate:[199101010000 TO " in search.query
+            and search.sort_by is arxiv.SortCriterion.LastUpdatedDate
+            for search in client.searches
+        ))
+        self.assertTrue(any(
+            "submittedDate:[20261116" in search.query and " TO 20261116" in search.query
+            for search in client.searches
+        ))
+
+    def test_updated_scan_fails_closed_if_a_minute_interval_exceeds_the_page_budget(self):
         from sources import arxiv_source
 
-        moment = datetime.now(timezone.utc)
+        moment = datetime(2026, 11, 19, 10, tzinfo=timezone.utc)
+        old = datetime(2026, 11, 9, 3, tzinfo=timezone.utc)
+        papers = [
+            _FakeResult(f"2611.{index:05d}v2", old, moment) for index in range(1, 6)
+        ]
+        client = _DailyPartitionClient(papers)
+        receipts = []
         with tempfile.TemporaryDirectory() as directory, patch.object(
-            arxiv_source, "_ARXIV_MAX_UPDATED_QUERY_PAGES", 2
+            arxiv_source, "_ARXIV_MAX_DAILY_QUERY_PAGES", 2
         ), patch.object(arxiv_source.time, "sleep") as sleep:
             source = ArxivSource(Path(directory), load_legacy_history=False)
-            source.client = _FakeClient(
-                [], [_FakeResult(f"2501.{index:05d}v1", moment, moment) for index in range(5)]
-            )
-            source.client.page_size = 2
-            with self.assertRaises(arxiv_source.ArxivFetchError):
+            source.client = client
+            with self.assertRaisesRegex(arxiv_source.ArxivFetchError, "未扫描完整"):
                 source.fetch_papers(
-                    days=2, domains=["cs.AI", "cs.LG"], fetch_timeout_seconds=0
+                    days=2, domains=["cs.AI", "cs.LG"], scan_started_at=moment,
+                    fetch_timeout_seconds=0, scan_receipt_callback=receipts.append,
                 )
             sleep.assert_not_called()
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0]["status"], "failed")
+        self.assertEqual(receipts[0]["total_new_candidates"], 0)
+        for domain in receipts[0]["domain_receipts"]:
+            self.assertEqual(domain["status"], "failed")
+            self.assertTrue(domain["queries"]["updated"]["truncated"])
+        self.assertTrue(any(search.query.startswith("cat:cs.LG") for search in client.searches))
 
 
 class ArxivTimeoutGuardTests(unittest.TestCase):
@@ -585,11 +717,11 @@ class ArxivRetryBackoffTests(unittest.TestCase):
         # 响应头要求 120s，比线性退避的 30s 更长 → 遵从响应头
         self.assertEqual(_arxiv_retry_wait(exc, 1), 120)
 
-    def test_retry_after_is_capped(self):
+    def test_retry_after_preserves_long_server_cooldown(self):
         from sources.arxiv_source import _arxiv_retry_wait
 
         exc = _http_error(429, "Too Many Requests", retry_after=3600)
-        self.assertEqual(_arxiv_retry_wait(exc, 1), 600)
+        self.assertEqual(_arxiv_retry_wait(exc, 1), 3600)
 
     def test_missing_retry_after_returns_none(self):
         from sources.arxiv_source import _retry_after_seconds

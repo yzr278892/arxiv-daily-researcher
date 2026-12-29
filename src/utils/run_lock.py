@@ -10,14 +10,24 @@
   trend_research_<params_hash>.lock  — 趋势研究（相同参数同时只允许一个）
 """
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows native fallback
+    fcntl = None
+
+_LOCK_EX = getattr(fcntl, "LOCK_EX", 2)
+_LOCK_SH = getattr(fcntl, "LOCK_SH", 1)
+_LOCK_NB = getattr(fcntl, "LOCK_NB", 4)
+_LOCK_UN = getattr(fcntl, "LOCK_UN", 8)
 import hashlib
 import os
 import re
 import signal
 import sys
 import time
+import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
@@ -53,6 +63,15 @@ DAILY_WORKFLOW_GATE = ".daily_workflow.gate"
 # 所有 ``run_lock`` 持有共享锁；WebUI 恢复持非阻塞独占锁，遇到活动任务时
 # 明确拒绝恢复，由用户在任务完成后重新提交。
 DATABASE_RESTORE_ACTIVITY_GATE = ".database_restore_activity.gate"
+# The Docker watcher creates this stable anchor in its control volume. It stays
+# fixed even when the operator changes the configured state directory.
+WORKER_RESTART_ACTIVITY_GATE = Path(__file__).resolve().parents[2] / "data" / "run" / ".worker-restart.gate"
+_RUN_OWNER: ContextVar[str | None] = ContextVar("run_owner", default=None)
+
+
+def current_run_owner() -> str | None:
+    """Identify this acquisition of the worker lock, even across PID reuse."""
+    return _RUN_OWNER.get()
 
 
 class DatabaseRestoreBusyError(RuntimeError):
@@ -165,6 +184,8 @@ def is_lock_held(lock_path: Path) -> bool:
     result: retaining one stable inode avoids a race where a new process locks
     a replacement file while another process still owns the old inode.
     """
+    if fcntl is None:
+        return False
     path = Path(lock_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_file = path.open("a+")
@@ -249,6 +270,9 @@ def _activity_gate(
     failure instead of an unbounded queue).  ``time.sleep`` stays
     interruptible, so a stop request wakes the waiter and it retries at once.
     """
+    if fcntl is None:
+        yield
+        return
     gate_path = _lock_dir() / gate_name
     gate_file = gate_path.open("a+")
     acquired = False
@@ -309,7 +333,7 @@ def legacy_import_activity_gate(
     automatically after the active work has finished, not fail because a
     polling timeout happened to expire.
     """
-    operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    operation = _LOCK_EX if exclusive else _LOCK_SH
     default_wait_note = (
         "旧历史导入等待其他任务空闲"
         if exclusive
@@ -339,12 +363,34 @@ def daily_workflow_gate(
     """
     with _activity_gate(
         DAILY_WORKFLOW_GATE,
-        operation=fcntl.LOCK_EX,
+        operation=_LOCK_EX,
         logger=logger,
         wait_note=wait_note,
         default_wait_note="每日研究流水线等待其他每日类任务完成",
         wait_timeout_seconds=wait_timeout_seconds,
     ):
+        yield
+
+
+@contextmanager
+def _worker_restart_activity_gate(*, nonblocking: bool):
+    try:
+        gate_file = WORKER_RESTART_ACTIVITY_GATE.open("r")
+    except FileNotFoundError:
+        # Direct CLI installations without the Docker watcher have no restart
+        # request consumer and need only the state-directory gate below.
+        yield
+        return
+    if fcntl is None:
+        gate_file.close()
+        yield
+        return
+    with gate_file:
+        operation = _LOCK_SH | (_LOCK_NB if nonblocking else 0)
+        try:
+            fcntl.flock(gate_file.fileno(), operation)
+        except BlockingIOError as exc:
+            raise DatabaseRestoreBusyError("Worker 正在重启") from exc
         yield
 
 
@@ -368,27 +414,21 @@ def database_restore_activity_gate(
     """
     directory = Path(data_dir) / "run" if data_dir is not None else _lock_dir()
     directory.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
     gate_path = directory / DATABASE_RESTORE_ACTIVITY_GATE
-    gate_file = gate_path.open("a+")
-    operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    operation = _LOCK_EX if exclusive else _LOCK_SH
     if nonblocking:
-        operation |= fcntl.LOCK_NB
-    acquired = False
-    try:
+        operation |= _LOCK_NB
+    with _worker_restart_activity_gate(nonblocking=nonblocking), gate_path.open("a+") as gate_file:
         try:
             fcntl.flock(gate_file.fileno(), operation)
         except (IOError, OSError) as exc:
             if exclusive and nonblocking:
                 raise DatabaseRestoreBusyError("数据库正被运行任务使用") from exc
             raise
-        acquired = True
         yield
-    finally:
-        try:
-            if acquired:
-                fcntl.flock(gate_file.fileno(), fcntl.LOCK_UN)
-        finally:
-            gate_file.close()
 
 
 @contextmanager
@@ -436,7 +476,8 @@ def run_lock(
     lock_file = open(lock_path, "a+")
 
     try:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except (IOError, OSError):
         try:
             lock_file.seek(0)
@@ -455,16 +496,16 @@ def run_lock(
         print(f"   锁文件: {lock_path}\n")
         sys.exit(LOCK_SKIPPED_EXIT_CODE)
 
-    # 写入诊断信息方便排查
+    owner = uuid.uuid4().hex
     try:
         lock_file.seek(0)
         lock_file.truncate()
         lock_file.write(
-            f"PID={os.getpid()}, started={datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+            f"PID={os.getpid()}, started={datetime.now().strftime('%Y-%m-%d %H:%M:%S')}, owner={owner}"
         )
         lock_file.flush()
     except Exception:
-        pass
+        owner = None
 
     # Turn SIGTERM into KeyboardInterrupt so pipeline-level interruption
     # handling can persist failed state before the context manager releases the
@@ -477,6 +518,7 @@ def run_lock(
 
     signal.signal(signal.SIGTERM, _sigterm_handler)
 
+    owner_context = _RUN_OWNER.set(owner)
     try:
         # The visible task lock remains the status/stop authority.  This
         # shared gate is only for atomic coordination with a database restore
@@ -484,9 +526,11 @@ def run_lock(
         with database_restore_activity_gate():
             yield
     finally:
+        _RUN_OWNER.reset(owner_context)
         signal.signal(signal.SIGTERM, _old_sigterm)
         try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
             lock_file.close()
         except Exception:
             pass

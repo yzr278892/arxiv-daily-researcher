@@ -9,6 +9,8 @@ and produces natural-week supplement reports.
 
 from __future__ import annotations
 
+from contextlib import closing
+
 import json
 import logging
 import sys
@@ -92,6 +94,8 @@ def _effective_full_repair(full_repair: Optional[bool]) -> bool:
 
 def run_import(
     full_repair: Optional[bool] = None,
+    *,
+    store: Optional[DailyResearchStore] = None,
 ) -> tuple[int, str, dict[str, Any]]:
     """Run HTML/compatibility import, leaving optional repair steps to caller.
 
@@ -100,7 +104,8 @@ def run_import(
     their own durable rows and retry state.
     """
     enabled = _effective_full_repair(full_repair)
-    store = DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)
+    owns_store = store is None
+    store = store or DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)
     run_id = store.start_run(0, run_kind="legacy_import")
     progress_callback = _make_progress_callback(store, run_id)
     mode_label = "完整修复" if enabled else "轻量建账"
@@ -156,6 +161,9 @@ def run_import(
             logger.warning("旧历史导入失败状态写入失败: %s", finish_exc)
         _save_summary(store, summary)
         return 1, run_id, summary
+    finally:
+        if owns_store:
+            store.close()
 
 
 def _run_automatic_supplement(
@@ -164,6 +172,7 @@ def _run_automatic_supplement(
     *,
     progress_callback=None,
     paper_limit: Optional[int] = None,
+    update_import_summary: bool = True,
 ) -> int:
     """Drain a bounded non-omission compatibility backlog into reports.
 
@@ -180,8 +189,16 @@ def _run_automatic_supplement(
             store.supplement_backlog_summary(reasons=reasons).get("pending", 0) or 0
         )
     except Exception as exc:
-        logger.warning("无法读取补充积压，跳过自动补充报告: %s", exc)
-        pending_before = 0
+        error = "无法读取旧历史补充积压"
+        summary["supplement"] = {"state": "failed", "error": error}
+        logger.warning("%s: %s", error, exc)
+        if update_import_summary:
+            _save_summary(store, summary)
+        return 1
+
+    def save_summary() -> None:
+        if update_import_summary:
+            _save_summary(store, summary)
 
     supplement = summary.setdefault("supplement", {})
     supplement.update(
@@ -196,12 +213,12 @@ def _run_automatic_supplement(
     )
     if pending_before <= 0:
         supplement.update({"state": "not_needed", "pending_after": 0})
-        _save_summary(store, summary)
+        save_summary()
         logger.info("旧历史完整修复没有无报告兼容数据，无需生成普通补充报告")
         return 0
 
     supplement["state"] = "running"
-    _save_summary(store, summary)
+    save_summary()
     logger.info(
         "[LegacySupplement] 自动处理 %s 条无报告历史数据；本次历史维护上限为 %s",
         pending_before,
@@ -272,7 +289,7 @@ def _run_automatic_supplement(
                         "error": "补充报告被中断；无报告历史数据会在下次完整修复时重试",
                     }
                 )
-                _save_summary(store, summary)
+                save_summary()
                 return 130
             if getattr(result, "success", None) is not True:
                 supplement.update(
@@ -283,7 +300,7 @@ def _run_automatic_supplement(
                         )[:4000],
                     }
                 )
-                _save_summary(store, summary)
+                save_summary()
                 logger.error("[LegacySupplement] 第 %s 批失败：%s", batch_index, supplement["error"])
                 return 1
 
@@ -292,7 +309,7 @@ def _run_automatic_supplement(
             )
             batch["pending_after"] = batch_pending_after
             supplement["pending_after"] = batch_pending_after
-            _save_summary(store, summary)
+            save_summary()
             logger.info(
                 "[LegacySupplement] 第 %s 批完成：处理 %s 篇，剩余 %s 篇",
                 batch_index,
@@ -306,7 +323,7 @@ def _run_automatic_supplement(
                         "error": "本批没有完成可交付论文；剩余数据已保留，后续完整修复会重试",
                     }
                 )
-                _save_summary(store, summary)
+                save_summary()
                 logger.warning("[LegacySupplement] 本批无进展，停止避免重复空跑")
                 break
     except KeyboardInterrupt:
@@ -316,11 +333,11 @@ def _run_automatic_supplement(
                 "error": "补充报告被中断；无报告历史数据会在下次完整修复时重试",
             }
         )
-        _save_summary(store, summary)
+        save_summary()
         return 130
     except Exception as exc:
         supplement.update({"state": "failed", "error": str(exc)[:4000]})
-        _save_summary(store, summary)
+        save_summary()
         logger.exception("[LegacySupplement] 自动补充报告异常终止")
         return 1
 
@@ -328,8 +345,19 @@ def _run_automatic_supplement(
         "pending_after",
         int(store.supplement_backlog_summary(reasons=reasons).get("pending", 0) or 0),
     )
-    _save_summary(store, summary)
+    save_summary()
     return 0
+
+
+def run_legacy_supplement(
+    store: DailyResearchStore, *, paper_limit: int
+) -> tuple[int, dict[str, Any]]:
+    """Process only the old-history backlog for one composed task step."""
+    summary: dict[str, Any] = {}
+    code = _run_automatic_supplement(
+        store, summary, paper_limit=paper_limit, update_import_summary=False
+    )
+    return code, summary["supplement"]
 
 
 def _run_full_repair_steps(
@@ -464,18 +492,51 @@ def _notify_legacy_import_result(run_id: str, summary: dict[str, Any], exit_code
         error_message=str(summary.get("error") or "") or None,
     )
     try:
-        store = DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)
-        notifier = NotifierAgent()
-        created = notifier.enqueue_workflow_result(store, run_id, result)
-        delivery = notifier.deliver_pending_workflow_results(store)
-        logger.info(
-            "旧历史导入通知：新建 %s，发送 %s，待补发 %s",
-            created,
-            delivery["sent"],
-            delivery["deferred"],
-        )
+        with closing(DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)) as store:
+            notifier = NotifierAgent()
+            created = notifier.enqueue_workflow_result(store, run_id, result)
+            delivery = notifier.deliver_pending_workflow_results(store)
+            logger.info(
+                "旧历史导入通知：新建 %s，发送 %s，待补发 %s",
+                created,
+                delivery["sent"],
+                delivery["deferred"],
+            )
     except Exception as exc:
         logger.warning("旧历史导入通知写入/发送失败: %s", exc)
+
+
+def finish_import_run(
+    store: DailyResearchStore, run_id: str, summary: dict[str, Any], workflow_code: int
+) -> None:
+    """Close the compatibility import run and persist its final summary."""
+    if workflow_code == 130:
+        summary.setdefault("error", "用户中断旧历史导入流程；未完成数据会在下次继续")
+        try:
+            store.fail_run(run_id, summary["error"])
+        except Exception:
+            logger.warning("旧历史导入中断收尾状态写入失败", exc_info=True)
+    elif workflow_code == 0:
+        try:
+            store.complete_run(run_id, {})
+        except Exception:
+            logger.warning("旧历史导入运行收尾失败", exc_info=True)
+    else:
+        # The HTML ledger may already be durable, but a complete
+        # repair is still a single user-visible workflow.  Do not
+        # show it as successful when a nested repair/scan/report
+        # step returned a failure; its detailed summary remains
+        # retryable and the parent run records a concise cause.
+        summary.setdefault(
+            "error",
+            "旧历史完整修复有步骤未完成；已保留已导入数据和待重试项",
+        )
+        try:
+            store.fail_run(run_id, summary["error"])
+        except Exception:
+            logger.warning("旧历史导入失败收尾状态写入失败", exc_info=True)
+    summary["finished_at"] = datetime.now().isoformat()
+    _save_summary(store, summary)
 
 
 def main(full_repair: Optional[bool] = None) -> int:
@@ -496,9 +557,9 @@ def main(full_repair: Optional[bool] = None) -> int:
             ):
                 import_code, run_id, summary = run_import(enabled)
                 if import_code == 0 and enabled:
-                    store = DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)
-                    progress = _make_progress_callback(store, run_id)
-                    workflow_code = _run_full_repair_steps(store, run_id, summary, progress)
+                    with closing(DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)) as store:
+                        progress = _make_progress_callback(store, run_id)
+                        workflow_code = _run_full_repair_steps(store, run_id, summary, progress)
                 else:
                     workflow_code = import_code
                 if import_code == 0 and not enabled:
@@ -506,34 +567,8 @@ def main(full_repair: Optional[bool] = None) -> int:
                     summary.setdefault("supplement", {"state": "skipped"})
                     summary.setdefault("omission_scan", {"state": "skipped"})
 
-                store = DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)
-                if workflow_code == 130:
-                    summary.setdefault("error", "用户中断旧历史导入流程；未完成数据会在下次继续")
-                    try:
-                        store.fail_run(run_id, summary["error"])
-                    except Exception:
-                        logger.warning("旧历史导入中断收尾状态写入失败", exc_info=True)
-                elif workflow_code == 0:
-                    try:
-                        store.complete_run(run_id, {})
-                    except Exception:
-                        logger.warning("旧历史导入运行收尾失败", exc_info=True)
-                else:
-                    # The HTML ledger may already be durable, but a complete
-                    # repair is still a single user-visible workflow.  Do not
-                    # show it as successful when a nested repair/scan/report
-                    # step returned a failure; its detailed summary remains
-                    # retryable and the parent run records a concise cause.
-                    summary.setdefault(
-                        "error",
-                        "旧历史完整修复有步骤未完成；已保留已导入数据和待重试项",
-                    )
-                    try:
-                        store.fail_run(run_id, summary["error"])
-                    except Exception:
-                        logger.warning("旧历史导入失败收尾状态写入失败", exc_info=True)
-                summary["finished_at"] = datetime.now().isoformat()
-                _save_summary(store, summary)
+                with closing(DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)) as store:
+                    finish_import_run(store, run_id, summary, workflow_code)
 
         _notify_legacy_import_result(run_id, summary, workflow_code)
         return workflow_code

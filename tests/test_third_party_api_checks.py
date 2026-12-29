@@ -13,6 +13,7 @@ from utils.config_io import (  # noqa: E402
     validate_openalex_connection,
     validate_semantic_scholar_connection,
 )
+from utils.request_identity import PROJECT_USER_AGENT
 
 
 class _Response:
@@ -42,6 +43,7 @@ class ThirdPartyApiCheckTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("999", message)
         self.assertEqual(request.get_header("Authorization"), "Bearer secret-key")
+        self.assertEqual(request.get_header("User-agent"), PROJECT_USER_AGENT)
         self.assertNotIn("secret-key", request.full_url)
 
     def test_openalex_invalid_key_has_a_clear_non_secret_error(self):
@@ -62,6 +64,7 @@ class ThirdPartyApiCheckTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("有效", message)
         self.assertEqual(request.get_header("X-api-key"), "secret-key")
+        self.assertEqual(request.get_header("User-agent"), PROJECT_USER_AGENT)
 
     def test_semantic_scholar_rate_limit_explains_anonymous_and_key_cases(self):
         error = HTTPError(

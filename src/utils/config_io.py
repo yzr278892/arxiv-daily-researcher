@@ -12,8 +12,10 @@ import os
 import re
 import shutil
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from threading import RLock
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 from utils.source_registry import (
     CORE_SOURCE_CODES,
     definitions_for_builtin_codes,
@@ -25,6 +27,8 @@ from utils.history_maintenance import (
     DEFAULT_HISTORY_MAINTENANCE_TIME_WINDOW_START,
     resolve_history_maintenance_schedule,
 )
+from utils.llm_providers import is_provider_secret_key, normalize_llm_workspace
+from utils.request_identity import PROJECT_USER_AGENT, normalize_arxiv_contact_email
 
 # ==================== Path Constants ====================
 
@@ -40,6 +44,155 @@ ENV_EXAMPLE_PATH = PROJECT_ROOT / ".env.example"
 # created by the mapped NAS user, so retain the backup in an application-owned
 # writable volume instead.
 DEFAULT_ENV_BACKUP_DIR = PROJECT_ROOT / "data" / "config_backups"
+_SETTINGS_WRITE_LOCK = RLock()
+_HELD_SETTINGS_LOCKS: set[Path] = set()
+_DEFAULT_REPORT_PRELOAD_COUNT = 50
+
+
+@contextmanager
+def _settings_lock(config_path: Path, env_path: Path, *, write: bool):
+    """Use the same gate for a settings snapshot and a read/merge/write."""
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+
+    directory = config_path.parent.resolve()
+    lock_path = directory / ".settings-write.lock"
+    with _SETTINGS_WRITE_LOCK:
+        # A save can return public_settings() while it still owns the gate.
+        if directory in _HELD_SETTINGS_LOCKS:
+            yield
+            return
+
+        handle = None
+        can_recover = True
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            handle = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            if write or not _is_permission_or_readonly_error(exc):
+                raise
+            # A collector can mount the settings directory read-only.
+            can_recover = False
+            try:
+                handle = os.open(lock_path, os.O_RDONLY)
+            except FileNotFoundError:
+                pass
+
+        try:
+            if fcntl is not None and handle is not None:
+                fcntl.flock(handle, fcntl.LOCK_EX if can_recover else fcntl.LOCK_SH)
+            _recover_settings(config_path, env_path, can_recover=can_recover)
+            _HELD_SETTINGS_LOCKS.add(directory)
+            try:
+                yield
+            finally:
+                _HELD_SETTINGS_LOCKS.remove(directory)
+        finally:
+            if handle is not None:
+                os.close(handle)
+
+
+def settings_write_lock(config_path: Optional[Path] = None, *, env_path: Optional[Path] = None):
+    return _settings_lock(Path(config_path or DEFAULT_CONFIG_PATH), Path(env_path or DEFAULT_ENV_PATH), write=True)
+
+
+def settings_snapshot_lock(config_path: Optional[Path] = None, *, env_path: Optional[Path] = None):
+    return _settings_lock(Path(config_path or DEFAULT_CONFIG_PATH), Path(env_path or DEFAULT_ENV_PATH), write=False)
+
+
+def _settings_journal(config_path: Path) -> Path:
+    return config_path.with_name(f".{config_path.name}.settings-rollback")
+
+
+def _read_settings_text(path: Path) -> Optional[str]:
+    try:
+        with path.open(encoding="utf-8", newline="") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def _sync_settings_directory(path: Path) -> None:
+    if os.name != "posix":
+        return
+    handle = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
+def _restore_settings(before: Mapping[Path, Optional[str]]) -> None:
+    failed = False
+    for path, content in before.items():
+        try:
+            try:
+                unchanged = _read_settings_text(path) == content
+            except UnicodeError:
+                unchanged = False
+            if unchanged:
+                continue
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                _atomic_write_text(path, content, preserve_existing_mode=True)
+            _sync_settings_directory(path.parent)
+        except (OSError, UnicodeError):
+            failed = True
+    if failed:
+        raise OSError("Settings save failed and rollback was incomplete; restore the configuration backup.")
+
+
+def _discard_settings_journal(journal: Path) -> None:
+    journal.unlink()
+    _sync_settings_directory(journal.parent)
+
+
+def _recover_settings(config_path: Path, env_path: Path, *, can_recover: bool) -> None:
+    journal = _settings_journal(config_path)
+    try:
+        previous = _read_settings_text(journal)
+        if previous is None:
+            return
+        if not can_recover:
+            raise OSError("配置保存中断，请先由可写的 Worker 或 WebUI 恢复设置。")
+        snapshot = json.loads(previous)
+        if (not isinstance(snapshot, list) or len(snapshot) != 2
+                or any(value is not None and not isinstance(value, str) for value in snapshot)):
+            raise ValueError
+    except ValueError:
+        raise OSError("配置恢复记录损坏，请使用本地配置备份恢复。") from None
+    _restore_settings(dict(zip((config_path, env_path), snapshot)))
+    _discard_settings_journal(journal)
+
+
+@contextmanager
+def rollback_settings_on_error(*paths: Path):
+    """Restore both files exactly if either write fails, including bind mounts.
+
+    Call after validating the whole request and while holding settings_write_lock.
+    For a paired save, persist a private rollback record before changing either
+    file so the next process can recover even after an abrupt exit.
+    """
+    before = {Path(path): _read_settings_text(Path(path)) for path in paths}
+    journal = _settings_journal(paths[0]) if len(before) == 2 else None
+    if journal is not None:
+        _atomic_write_text(journal, json.dumps(list(before.values())), mode=0o600)
+        _sync_settings_directory(journal.parent)
+    try:
+        yield
+        if journal is not None:
+            for directory in {path.parent for path in before}:
+                _sync_settings_directory(directory)
+    except BaseException:
+        _restore_settings(before)
+        if journal is not None:
+            _discard_settings_journal(journal)
+        raise
+    if journal is not None:
+        _discard_settings_journal(journal)
 
 
 class ConfigMigrationError(RuntimeError):
@@ -62,20 +215,51 @@ def legacy_config_path(project_root: Optional[Path] = None) -> Path:
 # saves and WebDAV restores reject an unsafe document *before* it becomes the
 # live config file.  It also keeps the thin WebUI image independent of the
 # full worker's settings imports.
-_PROJECT_RELATIVE_PATH_FIELDS = {
-    ("paths", "data_dir"),
-    ("paths", "reference_pdfs"),
-    ("paths", "reports"),
-    ("paths", "downloaded_pdfs"),
-    ("paths", "history_file"),
-    ("paths", "history_dir"),
-    ("keyword_tracker", "database", "path"),
-    ("daily_research", "db_path"),
+_STORAGE_PATH_OPTIONS = {
+    "data_dir": (("paths", "data_dir"), None),
+    "reference_pdfs": (("paths", "reference_pdfs"), "reference_pdfs"),
+    "reports": (("paths", "reports"), "reports"),
+    "downloaded_pdfs": (("paths", "downloaded_pdfs"), "downloaded_pdfs"),
+    "history_file": (("paths", "history_file"), "history.json"),
+    "history_dir": (("paths", "history_dir"), "history"),
+    "keyword_db_path": (("keyword_tracker", "database", "path"), "keywords/keywords.db"),
+    "daily_research_db_path": (("daily_research", "db_path"), "daily_research/daily_research.db"),
 }
+STORAGE_PATH_FIELDS = frozenset(_STORAGE_PATH_OPTIONS)
+
+
+def storage_path_settings(
+    config: Mapping[str, Any], *, include_defaults: bool = True
+) -> dict[str, Any]:
+    """Read portable path values, optionally deriving missing ones from data_dir."""
+    values = {}
+    for name, (keys, _) in _STORAGE_PATH_OPTIONS.items():
+        section: Any = config
+        for key in keys[:-1]:
+            section = section.get(key) if isinstance(section, Mapping) else None
+        if isinstance(section, Mapping) and keys[-1] in section:
+            values[name] = section[keys[-1]]
+
+    if include_defaults:
+        data_dir = values.setdefault("data_dir", "data")
+        root = Path(data_dir.strip()) if isinstance(data_dir, str) else Path("data")
+        for name, (_, suffix) in _STORAGE_PATH_OPTIONS.items():
+            if suffix is not None:
+                values.setdefault(name, (root / suffix).as_posix())
+    return values
+
+
+def resolve_storage_path(project_root: Path, name: str, value: object) -> Path:
+    keys, _ = _STORAGE_PATH_OPTIONS[name]
+    return resolve_project_relative_path(project_root, value, label=".".join(keys))
 
 
 def _resolve_project_relative_config_path(value: object, *, label: str) -> Path:
-    """Validate a portable config path without creating it or following writes."""
+    return resolve_project_relative_path(PROJECT_ROOT, value, label=label)
+
+
+def resolve_project_relative_path(project_root: Path, value: object, *, label: str) -> Path:
+    """Resolve a portable config path without allowing it to leave the project."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} 必须是非空项目相对路径")
     raw_path = Path(value.strip())
@@ -85,7 +269,7 @@ def _resolve_project_relative_config_path(value: object, *, label: str) -> Path:
         raise ValueError(f"{label} 不能包含父目录遍历（..）")
     if any(part in {"", "."} for part in raw_path.parts):
         raise ValueError(f"{label} 包含无效路径段")
-    root = PROJECT_ROOT.resolve()
+    root = Path(project_root).resolve()
     candidate = (root / raw_path).resolve(strict=False)
     try:
         candidate.relative_to(root)
@@ -94,19 +278,34 @@ def _resolve_project_relative_config_path(value: object, *, label: str) -> Path:
     return candidate
 
 
-def validate_config_document(config: object) -> Dict[str, Any]:
+def _validate_report_preload(enabled: object, count: object) -> None:
+    if not isinstance(enabled, bool):
+        raise ValueError("report_preview.preload_enabled 必须是布尔值")
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 500:
+        raise ValueError("report_preview.preload_count 必须是 1–500 的整数")
+
+
+def validate_config_document(config: object, *, require_report_output: bool = True) -> Dict[str, Any]:
     """Validate the safety-critical shape of a portable config.json document.
 
     This intentionally preserves unknown forward-compatible keys.  It checks
     only the structure that could change filesystem boundaries or cause a
     seemingly valid configuration to save a schedule the worker cannot run.
     Runtime type validation remains authoritative in ``Settings`` at worker
-    startup and fails closed there too.
+    startup and fails closed there too. Readers can open a legacy document
+    with both outputs disabled so the operator can repair it in the WebUI.
     """
     if not isinstance(config, dict):
         raise ValueError("config.json 根节点必须是 JSON 对象")
 
-    for *section_path, field_name in _PROJECT_RELATIVE_PATH_FIELDS:
+    normalize_llm_workspace(config.get("llm_workspace"))
+
+    data_sources = config.get("data_sources")
+    arxiv = data_sources.get("arxiv") if isinstance(data_sources, dict) else None
+    if isinstance(arxiv, dict) and "contact_email" in arxiv:
+        normalize_arxiv_contact_email(arxiv["contact_email"])
+
+    for (*section_path, field_name), _ in _STORAGE_PATH_OPTIONS.values():
         current: object = config
         valid_parent = True
         for section in section_path:
@@ -174,6 +373,48 @@ def validate_config_document(config: object) -> Dict[str, Any]:
             raise ValueError(
                 "favorites.auto_favorite_qualified_papers 必须是布尔值"
             )
+    zotero = config.get("zotero")
+    if zotero is not None:
+        if not isinstance(zotero, dict):
+            raise ValueError("zotero 配置段必须是对象")
+        from utils.zotero import validate_saved_scope
+
+        validate_saved_scope(
+            zotero.get("library_kind", "user"),
+            zotero.get("library_id", ""),
+            zotero.get("collection_keys", []),
+        )
+        save_collection_key = zotero.get("save_collection_key", "")
+        if not isinstance(save_collection_key, str) or (save_collection_key and not re.fullmatch(r"[A-Za-z0-9]{8}", save_collection_key)):
+            raise ValueError("zotero.save_collection_key 必须是 8 位字母或数字")
+        if save_collection_key and save_collection_key.upper() not in {
+            str(value).upper() for value in zotero.get("collection_keys", [])
+        }:
+            raise ValueError("zotero.save_collection_key 必须属于已选文件夹")
+    zotero_keywords = config.get("zotero_keywords")
+    if zotero_keywords is not None:
+        if not isinstance(zotero_keywords, dict):
+            raise ValueError("zotero_keywords 配置段必须是对象")
+        for key in ("enabled", "auto_sync_enabled", "use_for_ranking"):
+            if key in zotero_keywords and not isinstance(zotero_keywords[key], bool):
+                raise ValueError(f"zotero_keywords.{key} 必须是布尔值")
+        if zotero_keywords.get("sync_frequency", "weekly") not in {"weekly"}:
+            raise ValueError("zotero_keywords.sync_frequency 暂时只支持 weekly")
+        for key, upper in (("time_weight_half_life_days", 3650), ("ranking_dampening", 1), ("term_weight_cap", 10), ("adjustment_cap", 20)):
+            value = zotero_keywords.get(key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 or value > upper or (key in {"term_weight_cap", "adjustment_cap"} and value == 0)):
+                raise ValueError(f"zotero_keywords.{key} 超出有效范围")
+        value = zotero_keywords.get("max_terms_per_item")
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 50):
+            raise ValueError("zotero_keywords.max_terms_per_item 必须在 1–50 之间")
+        if "max_papers_per_sync" in zotero_keywords:
+            value = zotero_keywords["max_papers_per_sync"]
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 2000:
+                raise ValueError("zotero_keywords.max_papers_per_sync 必须是 1–2000 之间的整数")
+    scoring_settings = config.get("scoring_settings") or {}
+    sources = scoring_settings.get("keyword_library_sources", {}) if isinstance(scoring_settings, dict) else {}
+    if not isinstance(sources, dict) or any(not isinstance(value, bool) for value in sources.values()):
+        raise ValueError("scoring_settings.keyword_library_sources 必须是布尔值映射")
     backup = config.get("backup")
     if backup is not None:
         if not isinstance(backup, dict):
@@ -195,6 +436,25 @@ def validate_config_document(config: object) -> Dict[str, Any]:
             legacy_history["full_repair_enabled"], bool
         ):
             raise ValueError("legacy_history.full_repair_enabled 必须是布尔值")
+    report_settings = config.get("report_settings")
+    if report_settings is not None:
+        if not isinstance(report_settings, dict):
+            raise ValueError("report_settings 配置段必须是对象")
+        for key in ("enable_html_report", "enable_markdown_report", "html_report_template_v2"):
+            if key in report_settings and not isinstance(report_settings[key], bool):
+                raise ValueError(f"report_settings.{key} 必须是布尔值")
+        if require_report_output and not (
+            report_settings.get("enable_html_report", False)
+            or report_settings.get("enable_markdown_report", True)
+        ):
+            raise ValueError("日报配置无有效输出格式：至少启用 Markdown 或 HTML 报告。")
+    report_preview = config.get("report_preview", {})
+    if not isinstance(report_preview, dict):
+        raise ValueError("report_preview 配置段必须是对象")
+    _validate_report_preload(
+        report_preview.get("preload_enabled", True),
+        report_preview.get("preload_count", _DEFAULT_REPORT_PRELOAD_COUNT),
+    )
     keyword_tracker = config.get("keyword_tracker")
     if keyword_tracker is not None:
         if not isinstance(keyword_tracker, dict):
@@ -256,18 +516,32 @@ LLM_PROVIDERS = {
 
 # ==================== .env Field Definitions ====================
 
+ARXIV_COLLECTOR_ENV_FIELDS = frozenset({
+    "ARXIV_COLLECTOR_ENABLED", "ARXIV_COLLECTOR_URL", "ARXIV_COLLECTOR_TOKEN",
+})
 ENV_FIELDS = [
     # (key, label, is_secret, default_value)
+    ("ARXIV_COLLECTOR_ENABLED", "Use shared arXiv collector", False, ""),
+    ("ARXIV_COLLECTOR_URL", "arXiv Collector URL", False, ""),
+    ("ARXIV_COLLECTOR_TOKEN", "arXiv Collector Token", True, ""),
     # LLM - Cheap
     ("CHEAP_LLM__API_KEY", "Low-cost LLM API Key", True, ""),
     ("CHEAP_LLM__BASE_URL", "Low-cost LLM Base URL", False, "https://api.openai.com/v1"),
     ("CHEAP_LLM__MODEL_NAME", "Low-cost LLM Model", False, "gpt-4o-mini"),
     ("CHEAP_LLM__TEMPERATURE", "Low-cost LLM Temperature", False, "0.3"),
+    ("CHEAP_LLM__PARAMETER_MODE", "Low-cost LLM Parameter Mode", False, "auto"),
+    ("CHEAP_LLM__REASONING_EFFORT", "Low-cost LLM Reasoning Effort", False, "medium"),
+    ("CHEAP_LLM__AUTH_MODE", "Low-cost LLM Billing Mode", False, "api_key"),
+    ("CHEAP_LLM__SUBSCRIPTION_PROVIDER", "Low-cost Subscription Provider", False, "openai_siwc"),
     # LLM - Smart
     ("SMART_LLM__API_KEY", "High-perf LLM API Key", True, ""),
     ("SMART_LLM__BASE_URL", "High-perf LLM Base URL", False, "https://api.openai.com/v1"),
     ("SMART_LLM__MODEL_NAME", "High-perf LLM Model", False, "gpt-4o"),
     ("SMART_LLM__TEMPERATURE", "High-perf LLM Temperature", False, "0.3"),
+    ("SMART_LLM__PARAMETER_MODE", "High-perf LLM Parameter Mode", False, "auto"),
+    ("SMART_LLM__REASONING_EFFORT", "High-perf LLM Reasoning Effort", False, "medium"),
+    ("SMART_LLM__AUTH_MODE", "High-perf LLM Billing Mode", False, "api_key"),
+    ("SMART_LLM__SUBSCRIPTION_PROVIDER", "High-perf Subscription Provider", False, "openai_siwc"),
     # Third-party APIs
     ("ENABLE_OPENALEX", "Enable OpenAlex", False, "true"),
     ("OPENALEX_API_KEY", "OpenAlex API Key", True, ""),
@@ -300,6 +574,8 @@ SECTION_COMMENTS = {
     "target_domains": "ArXiv Target Domain Configuration",
     "keywords": "Keyword Configuration",
     "scoring_settings": "Scoring Configuration",
+    "zotero_keywords": "Zotero Keyword Extraction",
+    "zotero": "Read-only Zotero Preference Source",
     "paths": "Path Configuration",
     "keyword_tracker": "Keyword Trend Tracking Configuration",
     "notifications": "Notification Configuration",
@@ -308,6 +584,7 @@ SECTION_COMMENTS = {
     "concurrency": "Concurrency Configuration",
     "pdf_parser": "PDF Parser Configuration",
     "report_settings": "Report Configuration",
+    "report_preview": "WebUI Report Preview Configuration",
     "auto_update": "Release Update Notification Configuration",
     "token_tracking": "Token Tracking Configuration",
     "proxy": "Network Proxy Configuration",
@@ -342,12 +619,18 @@ def _is_permission_or_readonly_error(exc: OSError) -> bool:
     }
 
 
-def _rewrite_file_in_place(path: Path, content: str) -> None:
+def _rewrite_file_in_place(path: Path, content: str, *, mode: Optional[int] = None) -> None:
     """Safely flush a replacement when a single-file bind mount blocks rename."""
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(content)
         handle.flush()
         os.fsync(handle.fileno())
+    if mode is not None:
+        try:
+            os.chmod(path, mode)
+        except OSError as exc:
+            if not _is_permission_or_readonly_error(exc):
+                raise
 
 
 def _backup_env_file(path: Path) -> None:
@@ -434,7 +717,7 @@ def _atomic_write_text(
             # write.  New files retain the normal atomic requirement.
             if existing_stat is None or not _is_permission_or_readonly_error(exc):
                 raise
-            _rewrite_file_in_place(path, content)
+            _rewrite_file_in_place(path, content, mode=desired_mode)
             return
         try:
             os.replace(temporary_path, path)
@@ -444,8 +727,8 @@ def _atomic_write_text(
             # Single-file bind mounts (e.g. Docker ``-v ./.env:/app/.env``)
             # reject rename() onto the mount point with EBUSY.  Rewrite the
             # mounted file in place instead; the inode survives, so the host
-            # ownership and mode stay untouched.
-            _rewrite_file_in_place(path, content)
+            # ownership stays intact while tighter permissions are enforced.
+            _rewrite_file_in_place(path, content, mode=desired_mode)
         else:
             temporary_path = None
             os.chmod(path, desired_mode)
@@ -454,115 +737,130 @@ def _atomic_write_text(
             temporary_path.unlink(missing_ok=True)
 
 
-def read_env(path: Optional[Path] = None) -> Dict[str, str]:
-    """Read .env file into a flat dict. Skips comments and blank lines."""
-    if path is None:
-        path = DEFAULT_ENV_PATH
-    path = Path(path)
-    result = {}
-    if not path.exists():
-        return result
-
-    content = path.read_text(encoding="utf-8")
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if "=" in stripped:
-            key, _, value = stripped.partition("=")
-            key = key.strip()
-            value = value.strip()
-            # Remove surrounding quotes if present
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-                value = value[1:-1]
-            result[key] = value
-    return result
-
-
+# Use the same quoting rules when reading values and deciding which raw
+# assignments to preserve. Quoted values can span more than one line.
+_ENV_ASSIGNMENT = re.compile(
+    r"""
+    ^(?P<indent>[^\S\r\n]*)(?:export[^\S\r\n]+)?
+    (?P<key>[^#\s=:'"]+)[^\S\r\n]*[=:](?P<spacing>[^\S\r\n]*)
+    (?:
+        '(?P<literal>(?:\\[\s\S]|[^'\\])*)'
+        | "(?P<quoted>(?:\\[\s\S]|[^"\\])*)"
+        | (?P<plain>(?!['"])[^\r\n]*)
+    )
+    [^\S\r\n]*(?:\#[^\r\n]*)?(?:\r?\n|\Z)
+    """,
+    re.MULTILINE | re.VERBOSE,
+)
+_ENV_ESCAPES = {
+    "\\": "\\", '"': '"', "'": "'", "n": "\n", "r": "\r", "t": "\t",
+    "a": "\a", "b": "\b", "f": "\f", "v": "\v",
+}
+_ENV_WRITE_ESCAPES = str.maketrans({
+    "\\": "\\\\", '"': '\\"', "$": "$$", "\n": "\\n", "\r": "\\r", "\t": "\\t",
+})
 _DEPRECATED_ENV_KEYS = frozenset({"OPENALEX_EMAIL"})
 
 
+def _env_values(content: str, *, interpolate: bool = False) -> Dict[str, str]:
+    values: Dict[str, str] = {}
+    if interpolate:
+        from dotenv.variables import parse_variables
+
+        environment = dict(os.environ)
+    for match in _ENV_ASSIGNMENT.finditer(content):
+        key = match["key"]
+        if match["literal"] is not None:
+            value = match["literal"].replace("\\'", "'")
+        else:
+            quoted = match["quoted"]
+            if quoted is not None:
+                value = re.sub(r"\\([\\\"'nrtabfv])", lambda escape: _ENV_ESCAPES[escape[1]], quoted)
+            else:
+                plain = match["spacing"] + match["plain"]
+                value = re.split(r"[^\S\r\n]+#", plain, maxsplit=1)[0].strip()
+            if interpolate:
+                # A doubled dollar escapes interpolation in Compose. Split
+                # there before resolving the standard dotenv `${...}` references.
+                value = "$".join(
+                    "".join(atom.resolve(environment) for atom in parse_variables(part))
+                    for part in value.split("$$")
+                )
+            else:
+                value = value.replace("$$", "$")
+        values[key] = value
+        if interpolate:
+            environment[key] = value
+    return values
+
+
+def read_env(
+    path: Optional[Path] = None, *, interpolate: bool = False, encoding: str = "utf-8"
+) -> Dict[str, str]:
+    """Read dotenv values, optionally resolving references for Worker settings."""
+    path = Path(path if path is not None else DEFAULT_ENV_PATH)
+    if not path.exists():
+        return {}
+    with path.open(encoding=encoding, newline="") as source:
+        return _env_values(source.read(), interpolate=interpolate)
+
+
+def _preserve_empty_env_assignment(key: str) -> bool:
+    return is_provider_secret_key(key) or key in ARXIV_COLLECTOR_ENV_FIELDS
+
+
+def _format_env_assignment(key: str, value: str) -> str:
+    if not value:
+        return f"{key}=" if _preserve_empty_env_assignment(key) else f"# {key}="
+    if re.search(r"""[\s'"\\$#]""", value):
+        value = '"' + value.translate(_ENV_WRITE_ESCAPES) + '"'
+    return f"{key}={value}"
+
+
 def write_env(values: Dict[str, str], path: Optional[Path] = None) -> None:
-    """
-    Write .env file using .env.example as structural template.
+    """Update assignments while keeping unrelated lines and their quoting.
 
-    Active keys are written uncommented, empty keys stay commented.
-    Creates a ``.env.bak`` backup before writing. For a single-file Docker
-    bind mount whose parent is read-only to the runtime user, the backup is
-    retained under ``data/config_backups/.env.bak`` instead.
+    Use the example for a new file. Keep the existing backup and write path
+    for single-file Docker bind mounts.
     """
-    if path is None:
-        path = DEFAULT_ENV_PATH
-    path = Path(path)
-    # ``mailto`` no longer participates in OpenAlex authentication or quota
-    # allocation.  Drop a legacy value on the next normal panel/wizard save
-    # instead of perpetuating a misleading personal-data setting.
+    path = Path(path if path is not None else DEFAULT_ENV_PATH)
     values = {key: value for key, value in values.items() if key not in _DEPRECATED_ENV_KEYS}
+    existing = path.exists()
+    source_path = path if existing else ENV_EXAMPLE_PATH
+    content = ""
+    if source_path.exists():
+        with source_path.open(encoding="utf-8", newline="") as source:
+            content = source.read()
+    current = _env_values(content) if existing else {}
+    written = set()
 
-    # Backup existing
-    if path.exists():
+    def replace(match: re.Match[str]) -> str:
+        key = match["key"]
+        if key in _DEPRECATED_ENV_KEYS:
+            return ""
+        if key not in values:
+            return "" if existing else match[0]
+        written.add(key)
+        if current.get(key) == values[key]:
+            return match[0]
+        line_ending = "\r\n" if match[0].endswith("\r\n") else "\n"
+        return match["indent"] + _format_env_assignment(key, values[key]) + line_ending
+
+    updated = _ENV_ASSIGNMENT.sub(replace, content)
+    additional = [
+        _format_env_assignment(key, value)
+        for key, value in values.items()
+        if key not in written and (value or _preserve_empty_env_assignment(key))
+    ]
+    if additional:
+        if updated and not updated.endswith("\n"):
+            updated += "\n"
+        updated += "\n".join(additional) + "\n"
+    if existing:
+        if updated == content:
+            return
         _backup_env_file(path)
-
-    # If .env.example exists, use it as template
-    if ENV_EXAMPLE_PATH.exists():
-        template = ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
-    else:
-        # Fallback: just write all values flat
-        lines = []
-        for key, value in values.items():
-            if value:
-                lines.append(f"{key}={value}")
-        _atomic_write_text(path, "\n".join(lines) + "\n")
-        return
-
-    written_keys = set()
-    output_lines = []
-
-    for line in template.splitlines():
-        stripped = line.strip()
-
-        # Blank or pure comment lines - preserve as-is
-        if not stripped:
-            output_lines.append(line)
-            continue
-
-        if stripped.startswith("#"):
-            # Check if this is a commented-out KEY=VALUE
-            comment_body = stripped.lstrip("#").strip()
-            if "=" in comment_body:
-                potential_key = comment_body.split("=", 1)[0].strip()
-                if potential_key in values and values[potential_key]:
-                    output_lines.append(f"{potential_key}={values[potential_key]}")
-                    written_keys.add(potential_key)
-                    continue
-            output_lines.append(line)
-            continue
-
-        # Active KEY=VALUE line
-        if "=" in stripped:
-            key = stripped.split("=", 1)[0].strip()
-            if key in values:
-                val = values[key]
-                if val:
-                    output_lines.append(f"{key}={val}")
-                else:
-                    output_lines.append(f"# {key}=")
-                written_keys.add(key)
-                continue
-            output_lines.append(line)
-            continue
-
-        output_lines.append(line)
-
-    # Append any values not in template
-    extra = {k: v for k, v in values.items() if k not in written_keys and v}
-    if extra:
-        output_lines.append("")
-        output_lines.append("# Additional configuration")
-        for key, val in extra.items():
-            output_lines.append(f"{key}={val}")
-
-    _atomic_write_text(path, "\n".join(output_lines) + "\n")
+    _atomic_write_text(path, updated)
 
 
 # ==================== config.json Read / Write ====================
@@ -621,7 +919,7 @@ def read_config_json(path: Optional[Path] = None) -> Dict[str, Any]:
     if not path.exists():
         return {}
     with open(path, "r", encoding="utf-8") as f:
-        return validate_config_document(json5.load(f))
+        return validate_config_document(json5.load(f), require_report_output=False)
 
 
 def _indent_value(value_str: str, indent_level: int = 2) -> str:
@@ -867,10 +1165,13 @@ def build_config_dict(
     reference_ranking_weight: float = 0.25,
     learned_weight_dampening: float = 0.5,
     learned_term_weight_cap: float = 2.0,
+    use_manual_keyword_library: bool = True,
+    use_reference_keyword_library: bool = True,
+    use_zotero_keyword_library: bool = True,
     score_strategy_explicit: bool = True,
     include_all_in_report: bool = True,
     keyword_tracker_enabled: bool = True,
-    keyword_db_path: str = "data/keywords/keywords.db",
+    keyword_db_path: Optional[str] = None,
     keyword_normalization_enabled: bool = True,
     keyword_normalization_batch_size: int = 25,
     keyword_normalization_llm_role: str = "cheap",
@@ -907,7 +1208,7 @@ def build_config_dict(
     llm_retry_min_wait: int = 5,
     llm_retry_max_wait: int = 120,
     daily_research_persistence_enabled: bool = True,
-    daily_research_db_path: str = "data/daily_research/daily_research.db",
+    daily_research_db_path: Optional[str] = None,
     daily_max_papers_per_run: int = 200,
     auto_favorite_qualified_papers: bool = True,
     history_maintenance_max_papers_per_run: int = 200,
@@ -918,10 +1219,10 @@ def build_config_dict(
     daily_enable_deep_analysis: bool = True,
     legacy_import_full_repair_enabled: bool = False,
     data_dir: str = "data",
-    reference_pdfs: str = "data/reference_pdfs",
-    reports: str = "data/reports",
-    downloaded_pdfs: str = "data/downloaded_pdfs",
-    history_dir: str = "data/history",
+    reference_pdfs: Optional[str] = None,
+    reports: Optional[str] = None,
+    downloaded_pdfs: Optional[str] = None,
+    history_dir: Optional[str] = None,
     history_file: Optional[str] = None,
     pdf_parser_mode: str = "pymupdf",
     mineru_model_version: str = "pipeline",
@@ -929,6 +1230,7 @@ def build_config_dict(
     mineru_poll_timeout: int = 300,
     pdf_download_max_bytes: int = 50 * 1024 * 1024,
     enable_html_report: bool = True,
+    html_report_template_v2: bool = True,
     enable_markdown_report: bool = True,
     auto_update_enabled: bool = True,
     token_tracking_enabled: bool = True,
@@ -948,6 +1250,7 @@ def build_config_dict(
     proxy_openalex: bool = False,
     proxy_huggingface_papers: bool = False,
     proxy_semantic_scholar: bool = False,
+    proxy_zotero: bool = False,
     proxy_llm_api: bool = False,
     proxy_notifications: bool = False,
     proxy_webdav: bool = True,
@@ -963,8 +1266,28 @@ def build_config_dict(
     backup_enabled: bool = True,
     backup_local_retention_days: int = 7,
     backup_local_same_day_max_count: int = 0,
+    zotero_library_kind: str = "user",
+    zotero_library_id: str = "",
+    zotero_collection_keys: Optional[List[str]] = None,
+    zotero_save_collection_key: str = "",
+    zotero_keywords_enabled: bool = True,
+    zotero_auto_sync_enabled: bool = False,
+    zotero_sync_frequency: str = "weekly",
+    zotero_time_weight_half_life_days: float = 365,
+    zotero_ranking_dampening: float = 0.25,
+    zotero_term_weight_cap: float = 2.0,
+    zotero_adjustment_cap: float = 2.0,
+    zotero_max_terms_per_item: int = 12,
+    zotero_max_papers_per_sync: int = 100,
+    llm_workspace: Optional[Dict[str, Any]] = None,
+    extra_source_prl_selected: Optional[bool] = None,
+    report_preload_enabled: bool = True,
+    report_preload_count: int = _DEFAULT_REPORT_PRELOAD_COUNT,
+    arxiv_contact_email: str = "",
 ) -> Dict[str, Any]:
     """Build a nested config.json dict from flat parameters."""
+
+    _validate_report_preload(report_preload_enabled, report_preload_count)
 
     if (
         isinstance(daily_max_papers_per_run, bool)
@@ -1019,6 +1342,40 @@ def build_config_dict(
     backup_local_same_day_max_count = validate_local_backup_same_day_max_count(
         backup_local_same_day_max_count
     )
+    from utils.zotero import validate_saved_scope
+
+    zotero_library_kind, zotero_library_id, zotero_collection_keys = validate_saved_scope(
+        zotero_library_kind,
+        zotero_library_id,
+        zotero_collection_keys if zotero_collection_keys is not None else [],
+    )
+    if not isinstance(zotero_save_collection_key, str) or (zotero_save_collection_key and not re.fullmatch(r"[A-Za-z0-9]{8}", zotero_save_collection_key)):
+        raise ValueError("Zotero 保存目标文件夹必须是 8 位字母或数字")
+    if zotero_save_collection_key and zotero_save_collection_key.upper() not in set(zotero_collection_keys):
+        raise ValueError("Zotero 保存目标文件夹必须属于已选文件夹")
+    if zotero_sync_frequency != "weekly":
+        raise ValueError("Zotero 同步频率暂时只支持每周")
+    for name, value in (
+        ("zotero_keywords_enabled", zotero_keywords_enabled),
+        ("zotero_auto_sync_enabled", zotero_auto_sync_enabled),
+        ("use_manual_keyword_library", use_manual_keyword_library),
+        ("use_reference_keyword_library", use_reference_keyword_library),
+        ("use_zotero_keyword_library", use_zotero_keyword_library),
+    ):
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} 必须是布尔值")
+    for name, value, upper in (
+        ("zotero_time_weight_half_life_days", zotero_time_weight_half_life_days, 3650),
+        ("zotero_ranking_dampening", zotero_ranking_dampening, 1),
+        ("zotero_term_weight_cap", zotero_term_weight_cap, 10),
+        ("zotero_adjustment_cap", zotero_adjustment_cap, 20),
+    ):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 or value > upper or (name in {"zotero_term_weight_cap", "zotero_adjustment_cap"} and value == 0):
+            raise ValueError(f"{name} 超出有效范围")
+    if isinstance(zotero_max_terms_per_item, bool) or not isinstance(zotero_max_terms_per_item, int) or not 1 <= zotero_max_terms_per_item <= 50:
+        raise ValueError("zotero_max_terms_per_item 必须在 1–50 之间")
+    if isinstance(zotero_max_papers_per_sync, bool) or not isinstance(zotero_max_papers_per_sync, int) or not 1 <= zotero_max_papers_per_sync <= 2000:
+        raise ValueError("zotero_max_papers_per_sync 必须是 1–2000 之间的整数")
     raw_enabled = enabled_sources if enabled_sources is not None else ["arxiv"]
     if not isinstance(raw_enabled, list):
         raise ValueError("enabled_sources 必须是列表")
@@ -1057,17 +1414,22 @@ def build_config_dict(
         # False still wins.
         extra_sources_enabled = True
 
+    if extra_source_prl_selected is None:
+        extra_source_prl_selected = "prl" in normalized_enabled
+    elif not isinstance(extra_source_prl_selected, bool):
+        raise ValueError("PRL 来源选择必须是布尔值")
+
     # A checked extra-source switch without a selected source has no runtime
     # effect. Persist it as false so the configuration, worker status and
     # future WebUI reload all agree. PRL is special only because it remains a
     # reserved core code for compatibility while being shown under the extra
     # source group in the UI.
-    has_selected_extra_source = bool(normalized_definitions) or "prl" in normalized_enabled
+    has_selected_extra_source = bool(normalized_definitions) or extra_source_prl_selected
     extra_sources_enabled = bool(extra_sources_enabled and has_selected_extra_source)
-    if not extra_sources_enabled:
-        normalized_enabled = [
-            source for source in normalized_enabled if source != "prl"
-        ]
+    if not (extra_sources_enabled and extra_source_prl_selected):
+        normalized_enabled = [source for source in normalized_enabled if source != "prl"]
+    elif "prl" not in normalized_enabled:
+        normalized_enabled.append("prl")
     if extra_sources_enabled:
         # The enabled list is intentionally a complete, portable source scope:
         # a worker launched without the WebUI can reproduce exactly which
@@ -1132,6 +1494,7 @@ def build_config_dict(
             "arxiv": {
                 "fetch_timeout_seconds": arxiv_fetch_timeout_seconds,
                 "announcement_lookback_grace_days": arxiv_announcement_lookback_grace_days,
+                "contact_email": normalize_arxiv_contact_email(arxiv_contact_email),
             },
             # Hugging Face Papers is an optional curated supplementary feed,
             # never a replacement for arXiv category completeness.
@@ -1181,6 +1544,11 @@ def build_config_dict(
             "research_context": research_context,
         },
         "scoring_settings": {
+            "keyword_library_sources": {
+                "manual": use_manual_keyword_library,
+                "reference": use_reference_keyword_library,
+                "zotero": use_zotero_keyword_library,
+            },
             "keyword_relevance_score": {
                 "max_score_per_keyword": max_score_per_keyword,
             },
@@ -1198,16 +1566,9 @@ def build_config_dict(
         },
         "paths": {
             "data_dir": data_dir,
-            "reference_pdfs": reference_pdfs,
-            "reports": reports,
-            "downloaded_pdfs": downloaded_pdfs,
-            "history_dir": history_dir,
         },
         "keyword_tracker": {
             "enabled": keyword_tracker_enabled,
-            "database": {
-                "path": keyword_db_path,
-            },
             "normalization": {
                 "enabled": keyword_normalization_enabled,
                 "batch_size": keyword_normalization_batch_size,
@@ -1269,10 +1630,26 @@ def build_config_dict(
             "enable_deep_analysis": daily_enable_deep_analysis,
             "max_papers_per_run": daily_max_papers_per_run,
             "run_time": daily_run_time,
-            "db_path": daily_research_db_path,
         },
         "favorites": {
             "auto_favorite_qualified_papers": auto_favorite_qualified_papers,
+        },
+        "zotero": {
+            "library_kind": zotero_library_kind,
+            "library_id": zotero_library_id,
+            "collection_keys": zotero_collection_keys,
+            "save_collection_key": zotero_save_collection_key,
+        },
+        "zotero_keywords": {
+            "enabled": zotero_keywords_enabled,
+            "auto_sync_enabled": zotero_auto_sync_enabled,
+            "sync_frequency": zotero_sync_frequency,
+            "time_weight_half_life_days": zotero_time_weight_half_life_days,
+            "ranking_dampening": zotero_ranking_dampening,
+            "term_weight_cap": zotero_term_weight_cap,
+            "adjustment_cap": zotero_adjustment_cap,
+            "max_terms_per_item": zotero_max_terms_per_item,
+            "max_papers_per_sync": zotero_max_papers_per_sync,
         },
         "history_maintenance": {
             "max_papers_per_run": history_maintenance_max_papers_per_run,
@@ -1292,7 +1669,12 @@ def build_config_dict(
         },
         "report_settings": {
             "enable_html_report": enable_html_report,
+            "html_report_template_v2": html_report_template_v2,
             "enable_markdown_report": enable_markdown_report,
+        },
+        "report_preview": {
+            "preload_enabled": report_preload_enabled,
+            "preload_count": report_preload_count,
         },
         "auto_update": {
             "enabled": auto_update_enabled,
@@ -1309,6 +1691,7 @@ def build_config_dict(
                 "openalex": proxy_openalex,
                 "huggingface_papers": proxy_huggingface_papers,
                 "semantic_scholar": proxy_semantic_scholar,
+                "zotero": proxy_zotero,
                 "llm_api": proxy_llm_api,
                 "notifications": proxy_notifications,
                 "webdav": proxy_webdav,
@@ -1345,6 +1728,10 @@ def build_config_dict(
         },
     }
 
+    # Active PRL selection is already recorded in the enabled source list.
+    if extra_source_prl_selected and not extra_sources_enabled:
+        config["data_sources"]["extra_sources"]["prl_selected"] = True
+
     # Preserve a pre-V2 configuration's missing strategy on a UI/wizard
     # round-trip.  The absence intentionally means legacy compatibility; do
     # not silently flip an established installation to V2 merely by saving.
@@ -1358,22 +1745,38 @@ def build_config_dict(
             "learned_term_weight_cap": learned_term_weight_cap,
         }
 
-    # ``history_file`` was used by older configurations alongside
-    # ``history_dir``.  It is not edited by a current WebUI widget, but a
-    # save from any other tab must never silently discard it.
-    if history_file is not None:
-        config["paths"]["history_file"] = history_file
+    # Overrides are serialized only when provided. An omitted child path
+    # keeps following data_dir when the portable config is moved or edited.
+    for name, value in {
+        "reference_pdfs": reference_pdfs,
+        "reports": reports,
+        "downloaded_pdfs": downloaded_pdfs,
+        "history_file": history_file,
+        "history_dir": history_dir,
+    }.items():
+        if value is not None:
+            config["paths"][name] = value
+    if keyword_db_path is not None:
+        config["keyword_tracker"]["database"] = {"path": keyword_db_path}
+    if daily_research_db_path is not None:
+        config["daily_research"]["db_path"] = daily_research_db_path
+
+    if llm_workspace is not None:
+        config["llm_workspace"] = normalize_llm_workspace(llm_workspace)
 
     return config
 
 
-def flatten_config_dict(config: Dict[str, Any]) -> Dict[str, Any]:
+def flatten_config_dict(
+    config: Dict[str, Any], *, include_implicit_paths: bool = True
+) -> Dict[str, Any]:
     """
     Convert nested config.json structure into flat dict for UI display.
 
     Returns a dict with descriptive keys matching build_config_dict parameters.
     """
     flat = {}
+    flat["llm_workspace"] = normalize_llm_workspace(config.get("llm_workspace"))
 
     # Data sources
     ds = config.get("data_sources", {})
@@ -1417,6 +1820,11 @@ def flatten_config_dict(config: Dict[str, Any]) -> Dict[str, Any]:
         if has_extra_sources
         else bool(legacy_codes or configured_prl)
     )
+    selected_prl = extra_sources.get("prl_selected")
+    flat["extra_source_prl_selected"] = (
+        selected_prl if not requested_extra_sources and isinstance(selected_prl, bool)
+        else configured_prl
+    )
     flat["extra_sources_enabled"] = bool(
         requested_extra_sources and (bool(definitions) or configured_prl)
     )
@@ -1440,10 +1848,12 @@ def flatten_config_dict(config: Dict[str, Any]) -> Dict[str, Any]:
                 flat["enabled_sources"].append(code)
     flat["extra_source_definitions"] = definitions
     flat["reports_by_source"] = ds.get("reports_by_source", True)
-    flat["arxiv_fetch_timeout_seconds"] = ds.get("arxiv", {}).get("fetch_timeout_seconds", 180)
-    flat["arxiv_announcement_lookback_grace_days"] = ds.get("arxiv", {}).get(
-        "announcement_lookback_grace_days", 2
-    )
+    arxiv = ds.get("arxiv", {})
+    if not isinstance(arxiv, dict):
+        arxiv = {}
+    flat["arxiv_fetch_timeout_seconds"] = arxiv.get("fetch_timeout_seconds", 180)
+    flat["arxiv_announcement_lookback_grace_days"] = arxiv.get("announcement_lookback_grace_days", 2)
+    flat["arxiv_contact_email"] = arxiv.get("contact_email", "")
     hf_papers = ds.get("huggingface_papers", {})
     if not isinstance(hf_papers, dict):
         hf_papers = {}
@@ -1591,28 +2001,18 @@ def flatten_config_dict(config: Dict[str, Any]) -> Dict[str, Any]:
         flat["learned_weight_dampening"] = 0.5
         flat["learned_term_weight_cap"] = 2.0
     flat["include_all_in_report"] = sc.get("include_all_in_report", True)
+    library_sources = sc.get("keyword_library_sources", {})
+    if not isinstance(library_sources, dict):
+        library_sources = {}
+    flat["use_manual_keyword_library"] = library_sources.get("manual", True)
+    flat["use_reference_keyword_library"] = library_sources.get("reference", True)
+    flat["use_zotero_keyword_library"] = library_sources.get("zotero", True)
 
-    # Paths have no dedicated visible controls today (apart from the daily
-    # SQLite path in Advanced).  They still need to participate in the flat
-    # save contract: otherwise pressing “保存所有更改” on an unrelated tab
-    # replaces a user's custom data/report/history roots with hard-coded
-    # defaults.
-    paths = config.get("paths", {})
-    if not isinstance(paths, dict):
-        paths = {}
-    flat["data_dir"] = paths.get("data_dir", "data")
-    flat["reference_pdfs"] = paths.get("reference_pdfs", "data/reference_pdfs")
-    flat["reports"] = paths.get("reports", "data/reports")
-    flat["downloaded_pdfs"] = paths.get(
-        "downloaded_pdfs", "data/downloaded_pdfs"
-    )
-    flat["history_dir"] = paths.get("history_dir", "data/history")
-    flat["history_file"] = paths.get("history_file")
+    flat.update(storage_path_settings(config, include_defaults=include_implicit_paths))
 
     # Keyword tracker
     kt = config.get("keyword_tracker", {})
     flat["keyword_tracker_enabled"] = kt.get("enabled", True)
-    flat["keyword_db_path"] = kt.get("database", {}).get("path", "data/keywords/keywords.db")
     norm = kt.get("normalization", {})
     flat["keyword_normalization_enabled"] = norm.get("enabled", True)
     flat["keyword_normalization_batch_size"] = norm.get("batch_size", 25)
@@ -1679,9 +2079,6 @@ def flatten_config_dict(config: Dict[str, Any]) -> Dict[str, Any]:
     flat["daily_research_persistence_enabled"] = True
     flat["daily_max_papers_per_run"] = dr.get("max_papers_per_run", 200)
     flat["daily_run_time"] = dr.get("run_time", "12:00")
-    flat["daily_research_db_path"] = dr.get(
-        "db_path", "data/daily_research/daily_research.db"
-    )
 
     favorites = config.get("favorites", {})
     if not isinstance(favorites, dict):
@@ -1689,6 +2086,26 @@ def flatten_config_dict(config: Dict[str, Any]) -> Dict[str, Any]:
     flat["auto_favorite_qualified_papers"] = favorites.get(
         "auto_favorite_qualified_papers", True
     )
+
+    zotero = config.get("zotero", {})
+    if not isinstance(zotero, dict):
+        zotero = {}
+    flat["zotero_library_kind"] = zotero.get("library_kind", "user")
+    flat["zotero_library_id"] = zotero.get("library_id", "")
+    flat["zotero_collection_keys"] = zotero.get("collection_keys", [])
+    flat["zotero_save_collection_key"] = zotero.get("save_collection_key", "")
+    zotero_keywords = config.get("zotero_keywords", {})
+    if not isinstance(zotero_keywords, dict):
+        zotero_keywords = {}
+    flat["zotero_keywords_enabled"] = zotero_keywords.get("enabled", True)
+    flat["zotero_auto_sync_enabled"] = zotero_keywords.get("auto_sync_enabled", False)
+    flat["zotero_sync_frequency"] = zotero_keywords.get("sync_frequency", "weekly")
+    flat["zotero_time_weight_half_life_days"] = zotero_keywords.get("time_weight_half_life_days", 365)
+    flat["zotero_ranking_dampening"] = zotero_keywords.get("ranking_dampening", 0.25)
+    flat["zotero_term_weight_cap"] = zotero_keywords.get("term_weight_cap", 2.0)
+    flat["zotero_adjustment_cap"] = zotero_keywords.get("adjustment_cap", 2.0)
+    flat["zotero_max_terms_per_item"] = zotero_keywords.get("max_terms_per_item", 12)
+    flat["zotero_max_papers_per_sync"] = zotero_keywords.get("max_papers_per_sync", 100)
 
     # Older config files controlled historical maintenance with the daily
     # cap. Keep that effective value when they are displayed/saved once.
@@ -1727,7 +2144,13 @@ def flatten_config_dict(config: Dict[str, Any]) -> Dict[str, Any]:
     # Report
     rs = config.get("report_settings", {})
     flat["enable_html_report"] = rs.get("enable_html_report", True)
+    flat["html_report_template_v2"] = rs.get("html_report_template_v2", True)
     flat["enable_markdown_report"] = rs.get("enable_markdown_report", True)
+    report_preview = config.get("report_preview", {})
+    flat["report_preload_enabled"] = report_preview.get("preload_enabled", True)
+    flat["report_preload_count"] = report_preview.get(
+        "preload_count", _DEFAULT_REPORT_PRELOAD_COUNT
+    )
 
     # Auto-update
     au = config.get("auto_update", {})
@@ -1747,6 +2170,7 @@ def flatten_config_dict(config: Dict[str, Any]) -> Dict[str, Any]:
     flat["proxy_openalex"] = px_scope.get("openalex", False)
     flat["proxy_huggingface_papers"] = px_scope.get("huggingface_papers", False)
     flat["proxy_semantic_scholar"] = px_scope.get("semantic_scholar", False)
+    flat["proxy_zotero"] = px_scope.get("zotero", False)
     flat["proxy_llm_api"] = px_scope.get("llm_api", False)
     flat["proxy_notifications"] = px_scope.get("notifications", False)
     flat["proxy_webdav"] = px_scope.get("webdav", True)
@@ -1807,29 +2231,46 @@ def flatten_config_dict(config: Dict[str, Any]) -> Dict[str, Any]:
 # ==================== Validation ====================
 
 
-def validate_llm_connection(api_key: str, base_url: str, model_name: str) -> Tuple[bool, str]:
+def validate_llm_connection(
+    api_key: str, base_url: str, model_name: str, *,
+    parameter_mode: str = "auto", reasoning_effort: str = "medium", temperature: float = 0.3,
+    proxy_url: str = "", no_proxy: str = "",
+) -> Tuple[bool, str]:
     """Test LLM connection with a minimal request. Returns (success, message)."""
-    if not api_key or not base_url or not model_name:
-        return False, "API Key, Base URL, and Model Name are all required."
+    # Local OpenAI-compatible providers may deliberately require no API key.
+    # Pass an explicit empty key through to the SDK, as worker clients do.
+    if not base_url or not model_name:
+        return False, "Base URL and Model Name are required."
 
     try:
         from openai import OpenAI
 
-        client = OpenAI(api_key=api_key, base_url=base_url, timeout=15)
-        # 直接调用而非 worker 的请求池：WebUI 镜像不携带 worker 的 config 栈，
-        # 而一次性的连通性测试也不需要并发限流。
-        response = client.chat.completions.create(
-            model=model_name,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "This is a connection check. Reply with exactly OK.",
-                },
-                {"role": "user", "content": "Connection check."},
-            ],
-            max_tokens=5,
-        )
-        return True, f"Connection successful! Model: {response.model}"
+        from utils.llm_protocol import call_llm_with_fallback
+        from utils.llm_proxy import httpx_proxy_kwargs
+
+        options = {}
+        if proxy_url:
+            from openai import DefaultHttpxClient
+
+            options["http_client"] = DefaultHttpxClient(
+                timeout=30, **httpx_proxy_kwargs(base_url, proxy_url=proxy_url, no_proxy=no_proxy),
+            )
+        try:
+            client = OpenAI(api_key=api_key, base_url=base_url, timeout=30, max_retries=0, **options)
+        except Exception:
+            if options:
+                options["http_client"].close()
+            raise
+        try:
+            call_llm_with_fallback(
+                client, model_name, "Connection check.", temperature,
+                system_prompt="This is a connection check. Reply with exactly OK.",
+                base_url=base_url, parameter_mode=parameter_mode, reasoning_effort=reasoning_effort,
+                use_capability_cache=False,
+            )
+        finally:
+            client.close()
+        return True, f"Inference check completed successfully. Model: {model_name}"
     except ImportError:
         return False, "openai package not installed. Cannot test connection."
     except Exception as e:
@@ -1845,16 +2286,18 @@ def validate_smtp_connection(
 
     try:
         import smtplib
+        import ssl
 
-        if use_tls:
-            server = smtplib.SMTP(host, port, timeout=10)
-            server.starttls()
+        tls_context = ssl.create_default_context()
+        if port == 465 or not use_tls:
+            with smtplib.SMTP_SSL(host, port, timeout=10, context=tls_context) as server:
+                if user and password:
+                    server.login(user, password)
         else:
-            server = smtplib.SMTP_SSL(host, port, timeout=10)
-
-        if user and password:
-            server.login(user, password)
-        server.quit()
+            with smtplib.SMTP(host, port, timeout=10) as server:
+                server.starttls(context=tls_context)
+                if user and password:
+                    server.login(user, password)
         return True, "SMTP connection successful!"
     except Exception as e:
         return False, f"SMTP connection failed: {e}"
@@ -1950,7 +2393,7 @@ def validate_openalex_connection(api_key: str) -> Tuple[bool, str]:
         "https://api.openalex.org/works?" + urlparse.urlencode(params),
         headers={
             "Accept": "application/json",
-            "User-Agent": "ArxivDailyResearcher/2.0",
+            "User-Agent": PROJECT_USER_AGENT,
             **({"Authorization": f"Bearer {clean_key}"} if clean_key else {}),
         },
     )
@@ -1986,7 +2429,7 @@ def validate_semantic_scholar_connection(api_key: str) -> Tuple[bool, str]:
         "https://api.semanticscholar.org/graph/v1/paper/ARXIV:1706.03762?fields=title",
         headers={
             "Accept": "application/json",
-            "User-Agent": "ArxivDailyResearcher/2.0",
+            "User-Agent": PROJECT_USER_AGENT,
             **({"x-api-key": clean_key} if clean_key else {}),
         },
     )

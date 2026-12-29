@@ -1,9 +1,15 @@
+import sqlite3
 import tempfile
+import traceback
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import requests
 
 import sys
 
@@ -40,6 +46,19 @@ class NotificationOutboxTests(unittest.TestCase):
         self.addCleanup(temp_dir.cleanup)
         return DailyResearchStore(Path(temp_dir.name) / "daily.db")
 
+    def _clock(self):
+        class Clock(datetime):
+            current = datetime(2026, 1, 1, 8)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        clock_patch = patch("utils.daily_research_store.datetime", Clock)
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+        return Clock
+
     @staticmethod
     def _notifier(channels):
         notifier = NotifierAgent.__new__(NotifierAgent)
@@ -50,6 +69,7 @@ class NotificationOutboxTests(unittest.TestCase):
             NOTIFY_ON_SUCCESS=True,
             NOTIFY_ON_FAILURE=True,
             NOTIFY_ATTACH_REPORTS=False,
+            TOKEN_TRACKING_ENABLED=False,
         )
         notifier.notifiers_by_channel = {channel: object() for channel in channels}
         notifier.notifiers = list(notifier.notifiers_by_channel.values())
@@ -81,11 +101,227 @@ class NotificationOutboxTests(unittest.TestCase):
         self.assertEqual(len(recovered), 1)
         self.assertEqual(recovered[0]["attempt_count"], 2)
 
-        store.mark_notification_sent(recovered[0]["outbox_id"])
+        self.assertTrue(store.mark_notification_sent(recovered[0]["outbox_id"], recovered[0]["claim_token"]))
         sent = store.get_notification_outbox(recovered[0]["outbox_id"])
         self.assertEqual(sent["status"], "sent")
         self.assertIsNotNone(sent["sent_at"])
         self.assertEqual(store.get_pending_notification_count(), 0)
+
+    def test_only_the_current_lease_can_renew_or_settle_an_outbox_row(self):
+        store = self._store()
+        other = DailyResearchStore(store.db_path)
+        clock = self._clock()
+        store.enqueue_notification("run-1", "daily_run_result", "email", {"result": {}})
+        (first,) = store.claim_due_notifications()
+        row_id, old_token = first["outbox_id"], first["claim_token"]
+        clock.current += timedelta(seconds=800)
+        self.assertEqual(store.renew_notification_claim(row_id, old_token, retry=True), 2)
+        clock.current += timedelta(seconds=200)
+        self.assertEqual(other.claim_due_notifications(), [])
+        clock.current += timedelta(seconds=700)
+        self.assertIsNone(store.renew_notification_claim(row_id, old_token, retry=True))
+
+        (current,) = other.claim_due_notifications()
+        new_token = current["claim_token"]
+        self.assertNotEqual(old_token, new_token)
+        self.assertEqual(current["attempt_count"], 3)
+        self.assertIsNone(store.renew_notification_claim(row_id, old_token, retry=True))
+        self.assertFalse(store.mark_notification_sent(row_id, old_token))
+        self.assertFalse(store.reschedule_notification(row_id, old_token, "old delivery", 1))
+        self.assertFalse(store.fail_notification_permanently(row_id, old_token, "old payload"))
+        self.assertEqual(dict(other.get_notification_outbox(row_id)), dict(current))
+        self.assertTrue(other.mark_notification_sent(row_id, new_token))
+        sent = dict(other.get_notification_outbox(row_id))
+        self.assertFalse(store.reschedule_notification(row_id, old_token, "old delivery", 1))
+        self.assertEqual(dict(other.get_notification_outbox(row_id)), sent)
+
+    def test_each_dispatch_leases_only_the_notification_it_is_sending(self):
+        clock = self._clock()
+        routes = (
+            ("run", RunResult(success=False)),
+            ("workflow", WorkflowResult(workflow="Synthetic background workflow")),
+        )
+        for route, result in routes:
+            with self.subTest(route=route):
+                store = self._store()
+                other = DailyResearchStore(store.db_path)
+                original = self._notifier(["email"])
+                replacement = self._notifier(["email"])
+                original.settings.RETRY_MAX_ATTEMPTS = 1
+                enqueue = getattr(original, f"enqueue_{route}_result")
+                dispatch = getattr(original, f"deliver_pending_{route}_results")
+                replace_dispatch = getattr(replacement, f"deliver_pending_{route}_results")
+                send_method = f"send_{route}_result_to_channel"
+                enqueue(store, "first", result)
+                enqueue(store, "second", result)
+                started, release = Event(), Event()
+
+                def late_failure(channel, _result):
+                    started.set()
+                    self.assertTrue(release.wait(5))
+                    raise RuntimeError("old sender failed")
+
+                with patch.object(original, send_method, side_effect=late_failure) as old_send, patch.object(
+                    replacement, send_method,
+                ) as new_send, ThreadPoolExecutor(max_workers=1) as executor:
+                    pending = executor.submit(dispatch, store)
+                    try:
+                        self.assertTrue(started.wait(5))
+                        with other._connect() as connection:
+                            states = connection.execute(
+                                "SELECT run_id, status, attempt_count, claim_token "
+                                "FROM notification_outbox ORDER BY outbox_id"
+                            ).fetchall()
+                        self.assertEqual([tuple(row)[:3] for row in states], [
+                            ("first", "sending", 1), ("second", "pending", 0),
+                        ])
+                        self.assertIsNone(states[1]["claim_token"])
+                        self.assertEqual(replace_dispatch(other, limit=1)["sent"], 1)
+                        clock.current += timedelta(seconds=901)
+                        self.assertEqual(replace_dispatch(other, limit=1)["sent"], 1)
+                    finally:
+                        release.set()
+                    self.assertEqual(pending.result(5), {"claimed": 1, "sent": 0, "deferred": 0})
+                old_send.assert_called_once()
+                self.assertEqual(new_send.call_count, 2)
+                with other._connect() as connection:
+                    states = connection.execute(
+                        "SELECT status, attempt_count, last_error FROM notification_outbox ORDER BY outbox_id"
+                    ).fetchall()
+                self.assertEqual([tuple(row) for row in states], [("sent", 2, None), ("sent", 1, None)])
+
+    def test_retry_stops_if_another_sender_takes_over_during_backoff(self):
+        store = self._store()
+        other = DailyResearchStore(store.db_path)
+        clock = self._clock()
+        original = self._notifier(["email"])
+        replacement = self._notifier(["email"])
+        original.enqueue_run_result(store, "retry", RunResult(success=True))
+
+        def take_over(_seconds):
+            clock.current += timedelta(seconds=901)
+            self.assertEqual(replacement.deliver_pending_run_results(other)["sent"], 1)
+
+        with patch.object(original, "send_run_result_to_channel", side_effect=RuntimeError("synthetic failure")) as old_send, patch.object(
+            replacement, "send_run_result_to_channel",
+        ) as new_send, patch("notifications.notifier.time.sleep", side_effect=take_over):
+            self.assertEqual(original.deliver_pending_run_results(store), {"claimed": 1, "sent": 0, "deferred": 0})
+        old_send.assert_called_once()
+        new_send.assert_called_once()
+
+    def test_dispatch_revisits_deferred_rows_on_a_later_dispatch(self):
+        store = self._store()
+        clock = self._clock()
+        notifier = self._notifier(["email"])
+        first = RunResult(success=False, error_message="first failure")
+        second = RunResult(success=False, error_message="second failure")
+        notifier.enqueue_run_result(store, "first", first)
+        notifier.enqueue_run_result(store, "second", second)
+
+        def send(_channel, result):
+            if result == first:
+                raise RuntimeError("synthetic delivery failure")
+            clock.current += timedelta(seconds=2)
+
+        with patch.object(notifier, "send_run_result_to_channel", side_effect=send) as sender:
+            summary = notifier.deliver_pending_run_results(store)
+        self.assertEqual(summary, {"claimed": 2, "sent": 1, "deferred": 1})
+        self.assertEqual([call.args[1] for call in sender.call_args_list], [first, second])
+
+        with patch.object(notifier, "send_run_result_to_channel") as sender:
+            self.assertEqual(notifier.deliver_pending_run_results(store)["sent"], 1)
+        sender.assert_called_once_with("email", first)
+
+    def test_daily_email_recovers_all_committed_attachments_before_sending(self):
+        from modes.daily_research import _run_result_notification_entries
+        from utils.report_publication import ReportPublication
+
+        store = self._store()
+        clock = self._clock()
+        notifier = self._notifier(["email"])
+        notifier.settings.NOTIFY_ATTACH_REPORTS = True
+        archive = store.db_path.parent / "original-reports"
+        notifier.settings.REPORTS_DIR = store.db_path.parent / "current-reports"
+        email = Mock(spec=EmailNotifier)
+        notifier.notifiers_by_channel["email"] = email
+        run_id = store.start_run(0)
+        paths = {"arxiv": archive / "report.md", "arxiv_html": archive / "report.html"}
+        publication = ReportPublication(archive, run_id)
+        publication.directory.mkdir(parents=True)
+        publication.stage_path(paths["arxiv"]).write_text("# Report", encoding="utf-8")
+        result = RunResult(report_paths={key: str(path) for key, path in paths.items()})
+        entries = _run_result_notification_entries(notifier, result, report_archive=archive)
+        store.finalize_report_delivery(run_id, paths, {}, entries)
+
+        self.assertEqual(notifier.deliver_pending_run_results(store)["deferred"], 1)
+        email.send.assert_not_called()
+        self.assertEqual(store.get_pending_notification_count(), 1)
+
+        publication.stage_path(paths["arxiv_html"]).write_text("<p>Report</p>", encoding="utf-8")
+        clock.current += timedelta(minutes=1)
+        with (
+            patch.object(notifier, "_format_subject", return_value="Daily report"),
+            patch.object(notifier, "_format_html_body", return_value="<p>Daily report</p>"),
+            patch.object(notifier, "_format_body_for_platform", return_value="Daily report"),
+        ):
+            reopened = DailyResearchStore(store.db_path)
+            self.assertEqual(notifier.deliver_pending_run_results(reopened)["sent"], 1)
+            self.assertEqual(notifier.deliver_pending_run_results(reopened)["sent"], 0)
+        email.send.assert_called_once()
+        self.assertEqual(email.send.call_args.args[2], list(paths.values()))
+        self.assertFalse(publication.directory.exists())
+
+    def test_legacy_outbox_waits_for_missing_report_without_staging_metadata(self):
+        store = self._store()
+        clock = self._clock()
+        notifier = self._notifier(["email"])
+        path = store.db_path.parent / "legacy-report.md"
+        result = RunResult(report_paths={"arxiv": str(path)})
+        notifier.enqueue_run_result(store, "legacy", result)
+
+        with patch.object(notifier, "send_run_result_to_channel") as sender:
+            self.assertEqual(notifier.deliver_pending_run_results(store)["deferred"], 1)
+            sender.assert_not_called()
+            path.write_text("# Report", encoding="utf-8")
+            clock.current += timedelta(minutes=1)
+            self.assertEqual(notifier.deliver_pending_run_results(store)["sent"], 1)
+        sender.assert_called_once_with("email", result)
+
+    def test_receipt_failure_leaves_the_row_recoverable_without_an_immediate_resend(self):
+        store = self._store()
+        clock = self._clock()
+        notifier = self._notifier(["email"])
+        notifier.enqueue_run_result(store, "receipt", RunResult(success=True))
+        with patch.object(notifier, "send_run_result_to_channel") as send, patch.object(
+            store, "mark_notification_sent", side_effect=sqlite3.OperationalError("synthetic receipt write failure"),
+        ), self.assertRaises(sqlite3.OperationalError):
+            notifier.deliver_pending_run_results(store)
+        send.assert_called_once()
+        row = store.get_notification_outbox(1)
+        self.assertEqual((row["status"], row["attempt_count"]), ("sending", 1))
+
+        clock.current += timedelta(seconds=901)
+        with patch.object(notifier, "send_run_result_to_channel") as send:
+            self.assertEqual(notifier.deliver_pending_run_results(store)["sent"], 1)
+        send.assert_called_once()
+        row = store.get_notification_outbox(1)
+        self.assertEqual((row["status"], row["attempt_count"]), ("sent", 2))
+
+    def test_existing_outbox_rows_gain_a_token_on_their_next_claim(self):
+        store = self._store()
+        clock = self._clock()
+        store.enqueue_notification("legacy", "daily_run_result", "email", {"result": {}})
+        (first,) = store.claim_due_notifications()
+        with store._connect() as connection:
+            connection.execute("ALTER TABLE notification_outbox DROP COLUMN claim_token")
+            connection.execute("DELETE FROM schema_migrations WHERE migration = 'notification_claim_token'")
+        migrated = DailyResearchStore(store.db_path)
+        self.assertEqual(migrated.claim_due_notifications(), [])
+        clock.current += timedelta(seconds=901)
+        (recovered,) = migrated.claim_due_notifications()
+        self.assertEqual(recovered["outbox_id"], first["outbox_id"])
+        self.assertEqual(recovered["attempt_count"], 2)
+        self.assertNotEqual(recovered["claim_token"], first["claim_token"])
 
     def test_delivery_retries_only_the_failed_channel_and_keeps_it_pending(self):
         store = self._store()
@@ -139,6 +375,65 @@ class NotificationOutboxTests(unittest.TestCase):
         self.assertEqual(summary, {"claimed": 1, "sent": 1, "deferred": 0})
         send.assert_called_once_with("email", result)
 
+    def test_failed_run_queues_only_on_first_valid_transaction(self):
+        store = self._store()
+        run_id = store.start_run(0)
+        payload = {"result": {"success": False, "error_message": "metadata unavailable"}}
+        entry = {
+            "event_type": "daily_run_result",
+            "channel": "email",
+            "payload": payload,
+        }
+        invalid_entry = dict(entry, payload={"unserializable": object()})
+
+        with self.assertRaises(TypeError):
+            store.fail_run(run_id, "initial failure", notification_entries=[entry, invalid_entry])
+        with store._connect() as conn:
+            status = conn.execute(
+                "SELECT status FROM daily_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()["status"]
+        self.assertEqual(status, "running")
+        self.assertEqual(store.get_pending_notification_count(), 0)
+
+        with store._connect() as conn:
+            conn.execute(
+                """
+                CREATE TRIGGER refuse_test_channel BEFORE INSERT ON notification_outbox
+                WHEN NEW.channel = 'wechat_work'
+                BEGIN
+                    SELECT RAISE(ABORT, 'synthetic enqueue failure');
+                END
+                """
+            )
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "synthetic enqueue failure"):
+            store.fail_run(
+                run_id,
+                "initial failure",
+                notification_entries=[entry, dict(entry, channel="wechat_work")],
+            )
+        with store._connect() as conn:
+            status = conn.execute(
+                "SELECT status FROM daily_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()["status"]
+        self.assertEqual(status, "running")
+        self.assertEqual(store.get_pending_notification_count(), 0)
+
+        store.fail_run(run_id, "initial failure", notification_entries=[entry])
+        store.fail_run(run_id, "late error", notification_entries=[dict(entry, channel="telegram")])
+        completed_run = store.start_run(0)
+        store.complete_run(completed_run, {})
+        store.fail_run(completed_run, "late error", notification_entries=[entry])
+
+        with store._connect() as conn:
+            status, error = conn.execute(
+                "SELECT status, error FROM daily_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        self.assertEqual((status, error), ("failed", "initial failure"))
+        self.assertEqual(
+            [(row["run_id"], row["channel"]) for row in store.claim_due_notifications()],
+            [(run_id, "email")],
+        )
+
     def test_workflow_outbox_sends_one_consolidated_result_per_channel(self):
         store = self._store()
         notifier = self._notifier(["email", "telegram"])
@@ -175,6 +470,73 @@ class NotificationOutboxTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "sent")
         self.assertEqual(rows[1]["status"], "pending")
         self.assertEqual(rows[1]["attempt_count"], 2)
+
+    def test_irrecoverable_payload_becomes_a_dead_letter(self):
+        store = self._store()
+        notifier = self._notifier(["email"])
+        store.enqueue_notification(
+            "broken-1", "workflow_result", "email", {"result": {"workflow": "fixture"}}
+        )
+        with store._connect() as conn:
+            conn.execute("UPDATE notification_outbox SET payload_json = '{not json'")
+        with patch.object(notifier, "send_workflow_result_to_channel") as send:
+            first = notifier.deliver_pending_workflow_results(store)
+            second = notifier.deliver_pending_workflow_results(store)
+
+        send.assert_not_called()
+        self.assertEqual(first, {"claimed": 1, "sent": 0, "deferred": 0, "failed": 1})
+        self.assertEqual(second, {"claimed": 0, "sent": 0, "deferred": 0})
+        with store._connect() as conn:
+            row = conn.execute("SELECT status, last_error FROM notification_outbox").fetchone()
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("无法恢复", row["last_error"])
+        self.assertEqual(store.get_pending_notification_count(), 0)
+
+    def test_webhook_http_failure_keeps_credentials_out_of_logs_outcomes_and_outbox(self):
+        store = self._store()
+        endpoint = "https://receiver.example.test/path-placeholder?key=query-placeholder"
+        response = requests.Response()
+        response.status_code = 503
+        response.url = endpoint
+        notifier = self._notifier([])
+        notifier._register_notifier("generic", WebhookNotifier("generic", endpoint))
+        workflow = WorkflowResult(workflow="过去日报补跑")
+        self.assertEqual(notifier.enqueue_workflow_result(store, "workflow-1", workflow), 1)
+
+        expected = "HTTPError (HTTP 503)"
+        with patch(
+            "notifications.notifier.requests.post", return_value=response,
+        ) as post, patch("notifications.notifier.time.sleep"), self.assertLogs(
+            "notifications.notifier", level="WARNING",
+        ) as captured:
+            self.assertEqual(notifier.notify(RunResult()), {"generic": expected})
+            self.assertEqual(notifier.notify_workflow(workflow), {"generic": expected})
+            summary = notifier.deliver_pending_workflow_results(store)
+
+        self.assertEqual(summary, {"claimed": 1, "sent": 0, "deferred": 1})
+        self.assertEqual(post.call_count, 4)
+        with store._connect() as conn:
+            pending = conn.execute(
+                "SELECT status, last_error FROM notification_outbox WHERE run_id = 'workflow-1'"
+            ).fetchone()
+        self.assertEqual(tuple(pending), ("pending", expected))
+        self.assertTrue(all(expected in entry for entry in captured.output))
+        for sensitive in ("receiver.example.test", "path-placeholder", "query-placeholder"):
+            self.assertNotIn(sensitive, "\n".join(captured.output))
+
+    def test_test_notification_traceback_omits_raw_webhook_transport_error(self):
+        endpoint = "https://receiver.example.test/path-placeholder"
+        with patch(
+            "notifications.notifier.requests.post",
+            side_effect=requests.exceptions.SSLError(f"TLS connection to {endpoint} failed"),
+        ):
+            try:
+                send_test_notification("generic", {"GENERIC_WEBHOOK_URL": endpoint})
+            except RuntimeError as error:
+                self.assertEqual(str(error), "SSLError")
+                self.assertNotIn("path-placeholder", traceback.format_exc())
+            else:
+                self.fail("Webhook test delivery should record a transport failure")
 
     def test_workflow_format_uses_the_same_summary_on_markdown_telegram_and_email(self):
         notifier = self._notifier([])
@@ -242,14 +604,16 @@ class NotificationOutboxTests(unittest.TestCase):
             WebhookNotifier("wechat_work", "https://example.invalid")._validate_platform_response(
                 _Response({"errcode": 93000, "errmsg": "invalid webhook"})
             )
-        with self.assertRaisesRegex(RuntimeError, "description"):
+        with self.assertRaisesRegex(RuntimeError, "error_code=400") as telegram:
             WebhookNotifier("telegram", "https://example.invalid")._validate_platform_response(
-                _Response({"ok": False, "description": "chat not found"})
+                _Response({"ok": False, "error_code": 400, "description": "fake-echoed-secret"})
             )
-        with self.assertRaisesRegex(RuntimeError, "invalid_payload"):
+        self.assertNotIn("fake-echoed-secret", str(telegram.exception))
+        with self.assertRaisesRegex(RuntimeError, "业务失败") as slack:
             WebhookNotifier("slack", "https://example.invalid")._validate_platform_response(
-                _Response(text="invalid_payload")
+                _Response(text="fake-echoed-secret")
             )
+        self.assertNotIn("fake-echoed-secret", str(slack.exception))
 
         WebhookNotifier("dingtalk", "https://example.invalid")._validate_platform_response(
             _Response({"errcode": 0, "errmsg": "ok"})
@@ -363,6 +727,115 @@ class NotificationOutboxTests(unittest.TestCase):
         self.assertIn("深度分析未完成", fallback)
         self.assertIn("注意事项", email)
 
+
+
+    def test_render_template_uses_single_pass_substitution(self):
+        from notifications.notifier import _render_template
+
+        rendered = _render_template(
+            "A={first} B={second} C={missing}",
+            first="value with {second}",
+            second="REPLACED",
+        )
+        self.assertEqual(rendered, "A=value with {second} B=REPLACED C={missing}")
+
+    def test_smtp_send_and_validate_enforce_verified_tls_context(self):
+        import ssl
+        from notifications.notifier import EmailNotifier
+        from utils.config_io import validate_smtp_connection
+
+        notifier = EmailNotifier(
+            host="smtp.example.test",
+            port=587,
+            user="sender@example.test",
+            password="pw",
+            from_addr="sender@example.test",
+            to_addrs=["rcpt@example.test"],
+            use_tls=True,
+        )
+        with patch("notifications.notifier.smtplib.SMTP") as mock_smtp:
+            server = mock_smtp.return_value.__enter__.return_value
+            notifier.send("Subj", "Body")
+            ctx = server.starttls.call_args.kwargs.get("context")
+            self.assertIsInstance(ctx, ssl.SSLContext)
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(ctx.check_hostname)
+
+        ssl_notifier = EmailNotifier(
+            host="smtp.example.test",
+            port=465,
+            user="sender@example.test",
+            password="pw",
+            from_addr="sender@example.test",
+            to_addrs=["rcpt@example.test"],
+            use_tls=True,
+        )
+        with patch("notifications.notifier.smtplib.SMTP_SSL") as mock_ssl:
+            ssl_notifier.send("Subj", "Body")
+            ctx = mock_ssl.call_args.kwargs.get("context")
+            self.assertIsInstance(ctx, ssl.SSLContext)
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+
+        with patch("smtplib.SMTP") as mock_val_smtp:
+            val_server = mock_val_smtp.return_value.__enter__.return_value
+            ok, _ = validate_smtp_connection("smtp.example.test", 587, "user", "pw", True)
+            self.assertTrue(ok)
+            ctx = val_server.starttls.call_args.kwargs.get("context")
+            self.assertIsInstance(ctx, ssl.SSLContext)
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+
+
+    def test_platform_truncation_limits_wechat_tags_and_research_failure_email(self):
+        from notifications.notifier import NotifierAgent, TrendRunResult, WebhookNotifier
+
+        # WeChat Work UTF-8 byte-safe truncation (<= 4000 bytes even with 4-byte emoji)
+        wx = WebhookNotifier("wechat_work", "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k")
+        _, wx_payload, _ = wx._format_wechat_work("Subj", "🚀" * 1500)
+        self.assertLessEqual(len(wx_payload["markdown"]["content"].encode("utf-8")), 4000)
+
+        # Slack block limits (header <= 150, section <= 3000)
+        sl = WebhookNotifier("slack", "https://hooks.slack.com/services/T/B/X")
+        _, sl_payload, _ = sl._format_slack("H" * 200, "B" * 4000)
+        self.assertLessEqual(len(sl_payload["blocks"][0]["text"]["text"]), 150)
+        self.assertLessEqual(len(sl_payload["blocks"][1]["text"]["text"]), 3000)
+
+        # Telegram tag-safe truncation balances open HTML tags
+        tg = WebhookNotifier("telegram", "https://api.telegram.org/bot123/sendMessage", chat_id="1")
+        _, tg_payload, _ = tg._format_telegram("Subj", "<blockquote><b>" + "A" * 5000 + "</b></blockquote>")
+        tg_text = tg_payload["text"]
+        self.assertLessEqual(len(tg_text), 4000)
+        self.assertIn("</b></blockquote>", tg_text)
+
+        # Non-WeChat markdown omits WeChat-only <font color="comment"> tags
+        agent = NotifierAgent.__new__(NotifierAgent)
+        agent.settings = SimpleNamespace(TOKEN_TRACKING_ENABLED=False)
+        sample = RunResult(
+            run_timestamp="2026-12-29 10:00:00",
+            success=True,
+            total_papers_fetched=1,
+            total_qualified=1,
+            total_analyzed=1,
+            top_papers=[{"title": "Paper", "score": 9.0, "source": "arxiv", "tldr": "Short"}],
+        )
+        _, _, generic_top = agent._format_daily_markdown_fragments(sample, wechat_tags=False)
+        _, _, wechat_top = agent._format_daily_markdown_fragments(sample, wechat_tags=True)
+        self.assertNotIn("<font", generic_top)
+        self.assertIn('<font color="comment">', wechat_top)
+
+        # research_failure.html email template exists and renders safely
+        failed_trend = TrendRunResult(
+            run_timestamp="2026-12-29 10:00:00",
+            keywords=["quantum <sensing>"],
+            date_from="2026-01-01",
+            date_to="2026-06-01",
+            total_papers=0,
+            success=False,
+            error_message="upstream <503>",
+        )
+        html_body = agent._format_trend_html_body(failed_trend)
+        self.assertIsNotNone(html_body)
+        self.assertIn("quantum &lt;sensing&gt;", html_body)
+        self.assertIn("upstream &lt;503&gt;", html_body)
 
 if __name__ == "__main__":
     unittest.main()

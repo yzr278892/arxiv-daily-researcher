@@ -59,15 +59,16 @@ setup_venv() {
     if ! python3 -c "import arxiv" &> /dev/null; then
         echo "依赖未完整安装，正在安装..." >> "$LOG_FILE"
 
-        if [ -f "$PROJECT_DIR/requirements.txt" ]; then
-            pip install -r "$PROJECT_DIR/requirements.txt" >> "$LOG_FILE" 2>&1
+        if [ -f "$PROJECT_DIR/requirements-core.txt" ]; then
+            python3 -m pip install -r "$PROJECT_DIR/requirements-core.txt" >> "$LOG_FILE" 2>&1
             if [ $? -ne 0 ]; then
                 echo "ERROR: 安装依赖失败" >> "$LOG_FILE"
                 exit 1
             fi
             echo "依赖安装成功" >> "$LOG_FILE"
         else
-            echo "WARNING: requirements.txt 不存在" >> "$LOG_FILE"
+            echo "ERROR: requirements-core.txt 不存在，无法安装 Worker 依赖" >> "$LOG_FILE"
+            exit 1
         fi
     else
         echo "依赖检查通过" >> "$LOG_FILE"

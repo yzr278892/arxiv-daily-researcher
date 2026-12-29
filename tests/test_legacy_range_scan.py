@@ -111,6 +111,30 @@ class LegacyRangeScanTests(unittest.TestCase):
         rows = self.store.claim_supplement_backlog(10, reasons={"missed_scan"})
         self.assertEqual([(row["source"], row["paper_id"]) for row in rows], [("prl", "10.1103/new")])
 
+    def test_rescan_refreshes_undated_omission_without_counting_it_twice(self):
+        published = datetime(2026, 3, 2, tzinfo=timezone.utc)
+        self._record_delivered("2603.40000v1", published)
+        paper = _paper("2603.40001v1", published)
+        stale_payload = paper.to_dict()
+        stale_payload.update(source_date="invalid", published_date=None)
+        self.store.record_supplement_backlog([{
+            "source": "arxiv",
+            "paper_id": paper.paper_id,
+            "canonical_id": paper.canonical_id,
+            "version": paper.version,
+            "reason": "missed_scan",
+            "paper_json": stale_payload,
+        }])
+        self.assertEqual(self.store.missed_scan_backlog_state(), ({}, 1))
+
+        summary = scan_legacy_range(self.store, fetch_between=lambda *_days: [paper])
+
+        self.assertEqual(summary["missed_found"], 0)
+        self.assertEqual(summary["backlog_queued"], 0)
+        self.assertEqual(self.store.missed_scan_backlog_state(), ({published.date(): 1}, 0))
+        rows = self.store.claim_supplement_backlog(1, published_from=published.date())
+        self.assertEqual([row["paper_id"] for row in rows], [paper.paper_id])
+
     def test_report_batch_time_bounds_coverage_despite_an_old_paper(self):
         """A revised 2007 paper must not create a 19-year omission scan."""
         self._record_delivered(

@@ -39,6 +39,36 @@ def _missing_card() -> str:
 
 
 class HistoryReportPatchTests(unittest.TestCase):
+    def test_repaired_translation_preserves_math_in_markdown_and_html_artifacts(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            html_path = Path(temp_dir) / "report.html"
+            markdown_path = Path(temp_dir) / "report.md"
+            html_path.write_text(
+                _missing_card().replace(
+                    "<summary>Abstract</summary>",
+                    "<summary>摘要翻译</summary>",
+                ),
+                encoding="utf-8",
+            )
+            markdown_path.write_text("### 1. Repairable Quantum Paper\n", encoding="utf-8")
+
+            result = patch_historical_reports(
+                [html_path, markdown_path],
+                source="arxiv",
+                paper_id="2603.12345v1",
+                canonical_id="2603.12345",
+                paper=_paper().to_dict(),
+                abstract_cn=r"谱为\\(\lambda_{1}\\)，密度矩阵是 \(\rho\)。",
+            )
+
+            self.assertTrue(result["success"])
+            self.assertEqual(result["patched"], 2)
+            for path in (html_path, markdown_path):
+                self.assertIn(
+                    r"谱为$\lambda_{1}$，密度矩阵是 $\rho$。",
+                    path.read_text(encoding="utf-8"),
+                )
+
     def test_patches_only_the_sqlite_selected_nested_html_card(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             report = Path(temp_dir) / "report.html"

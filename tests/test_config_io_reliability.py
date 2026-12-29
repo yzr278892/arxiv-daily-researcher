@@ -31,6 +31,47 @@ from config import (  # noqa: E402
 
 
 class ConfigIOReliabilityTests(unittest.TestCase):
+    def test_zotero_keyword_controls_round_trip_and_validate(self):
+        config = build_config_dict(
+            use_manual_keyword_library=False,
+            use_reference_keyword_library=True,
+            use_zotero_keyword_library=False,
+            zotero_library_id="123",
+            zotero_collection_keys=["ABCD1234"],
+            zotero_save_collection_key="ABCD1234",
+            zotero_auto_sync_enabled=True,
+            zotero_time_weight_half_life_days=180,
+            zotero_max_terms_per_item=8,
+        )
+        flat = flatten_config_dict(config)
+        self.assertFalse(flat["use_manual_keyword_library"])
+        self.assertFalse(flat["use_zotero_keyword_library"])
+        self.assertEqual(flat["zotero_save_collection_key"], "ABCD1234")
+        self.assertTrue(flat["zotero_auto_sync_enabled"])
+        self.assertEqual(flat["zotero_time_weight_half_life_days"], 180)
+        self.assertEqual(flat["zotero_max_terms_per_item"], 8)
+        self.assertEqual(build_config_dict(**flat)["zotero_keywords"], config["zotero_keywords"])
+        validate_config_document(config)
+        config["zotero_keywords"]["ranking_dampening"] = -1
+        with self.assertRaisesRegex(ValueError, "ranking_dampening"):
+            validate_config_document(config)
+
+    def test_zotero_ranking_limits_match_scoring_policy(self):
+        for options in (
+            {"zotero_ranking_dampening": 1.1},
+            {"zotero_term_weight_cap": 0},
+            {"zotero_adjustment_cap": 0},
+            {"zotero_max_terms_per_item": 51},
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                build_config_dict(**options)
+        with self.assertRaisesRegex(ValueError, "已选文件夹"):
+            build_config_dict(
+                zotero_library_id="123",
+                zotero_collection_keys=["ROOT0001"],
+                zotero_save_collection_key="OTHER001",
+            )
+
     def test_legacy_config_is_copied_once_to_ignored_runtime_path(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -486,6 +527,66 @@ class ConfigIOReliabilityTests(unittest.TestCase):
                         {"favorites": {"auto_favorite_qualified_papers": invalid}}
                     )
 
+    def test_disabled_report_outputs_can_be_read_for_repair_but_not_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            document = {"report_settings": {"enable_html_report": False, "enable_markdown_report": False}}
+            path.write_text(json.dumps(document), encoding="utf-8")
+            self.assertEqual(read_config_json(path), document)
+            with self.assertRaisesRegex(ValueError, "至少启用 Markdown 或 HTML"):
+                write_config_json(document, path)
+            self.assertFalse(path.with_suffix(".json.bak").exists())
+            document["report_settings"]["enable_html_report"] = True
+            write_config_json(document, path)
+            self.assertEqual(read_config_json(path), document)
+
+    def test_report_preload_defaults_and_preserves_count_when_disabled(self):
+        legacy = flatten_config_dict({})
+        self.assertTrue(legacy["report_preload_enabled"])
+        self.assertEqual(legacy["report_preload_count"], 50)
+
+        for count in (1, 500):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / "config.json"
+                config = build_config_dict(
+                    report_preload_count=count,
+                    enable_html_report=False,
+                )
+                flat = flatten_config_dict(config)
+                flat["report_preload_enabled"] = False
+                write_config_json(build_config_dict(**flat), path)
+
+                saved = read_config_json(path)
+                self.assertEqual(
+                    saved["report_preview"],
+                    {"preload_enabled": False, "preload_count": count},
+                )
+                flat = flatten_config_dict(saved)
+                flat["report_preload_enabled"] = True
+                self.assertEqual(
+                    build_config_dict(**flat)["report_preview"],
+                    {"preload_enabled": True, "preload_count": count},
+                )
+
+                worker = Settings(PROJECT_ROOT=root)
+                worker.load_from_search_config(path)
+                self.assertFalse(worker.ENABLE_HTML_REPORT)
+
+    def test_report_preload_rejects_invalid_values(self):
+        for key, invalid_values in (
+            ("preload_enabled", (0, "true", None)),
+            ("preload_count", (0, 501, 50.0, "50", True, None)),
+        ):
+            for value in invalid_values:
+                with self.subTest(key=key, value=value):
+                    with self.assertRaisesRegex(ValueError, key):
+                        build_config_dict(**{f"report_{key}": value})
+                    with self.assertRaisesRegex(ValueError, key):
+                        validate_config_document({"report_preview": {key: value}})
+        with self.assertRaisesRegex(ValueError, "report_preview 配置段必须是对象"):
+            validate_config_document({"report_preview": None})
+
     def test_local_backup_retention_round_trips_without_an_upper_limit(self):
         config = build_config_dict(
             backup_local_retention_days=21,
@@ -727,6 +828,53 @@ class ConfigIOReliabilityTests(unittest.TestCase):
         self.assertEqual(saved["paths"], original["paths"])
         self.assertEqual(saved["daily_research"]["max_papers_per_run"], 5)
 
+    def test_webui_save_keeps_omitted_paths_inherited_and_explicit_overrides(self):
+        from modern_webui import backend
+        from utils import config_io
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "runtime" / "config.json"
+            config_path.parent.mkdir()
+            config_path.write_text(
+                "{paths: {data_dir: 'state', history_dir: 'portable-history'}, "
+                "keyword_tracker: {database: {}}}",
+                encoding="utf-8",
+            )
+            env_path = root / ".env"
+            env_path.write_text("WEBUI_AUTH_ENABLED=true\n", encoding="utf-8")
+
+            with (
+                patch.object(config_io, "PROJECT_ROOT", root),
+                patch.object(config_io, "DEFAULT_ENV_PATH", env_path),
+                patch.object(backend, "DEFAULT_CONFIG_PATH", config_path),
+                patch.object(backend, "DEFAULT_ENV_PATH", env_path),
+            ):
+                expected_db = root / "state/daily_research/daily_research.db"
+                self.assertEqual(backend.configured_db_path(), expected_db)
+                self.assertEqual(backend.configured_reports_dir(), root / "state/reports")
+
+                backend.save_settings({"daily_max_papers_per_run": 5}, {})
+                document = read_config_json(config_path)
+                self.assertEqual(document["paths"], {"data_dir": "state", "history_dir": "portable-history"})
+                self.assertNotIn("db_path", document["daily_research"])
+                self.assertNotIn("database", document["keyword_tracker"])
+                self.assertEqual(document["daily_research"]["max_papers_per_run"], 5)
+                worker = Settings(PROJECT_ROOT=root)
+                worker.load_from_search_config(config_path)
+                self.assertEqual(worker.DAILY_RESEARCH_DB_PATH, expected_db)
+                self.assertEqual(worker.REPORTS_DIR, backend.configured_reports_dir())
+                self.assertEqual(worker.KEYWORD_DB_PATH, root / "state/keywords/keywords.db")
+                self.assertEqual(worker.HISTORY_DIR, root / "portable-history")
+
+                backend.save_settings({"data_dir": "next-state", "daily_research_db_path": "ledger/papers.db"}, {})
+                worker.load_from_search_config(config_path)
+                self.assertEqual(worker.REPORTS_DIR, root / "next-state/reports")
+                self.assertEqual(backend.configured_reports_dir(), worker.REPORTS_DIR)
+                self.assertEqual(worker.DAILY_RESEARCH_DB_PATH, root / "ledger/papers.db")
+                self.assertEqual(backend.configured_db_path(), worker.DAILY_RESEARCH_DB_PATH)
+                self.assertEqual(worker.HISTORY_DIR, root / "portable-history")
+
     def test_huggingface_papers_configuration_and_proxy_round_trip(self):
         config = build_config_dict(
             enabled_sources=["arxiv", "huggingface_papers"],
@@ -834,6 +982,34 @@ class ConfigIOReliabilityTests(unittest.TestCase):
 
         self.assertFalse(runtime.EXTRA_SOURCES_ENABLED)
         self.assertEqual(runtime.ENABLED_SOURCES, ["arxiv"])
+
+    def test_saved_prl_selection_survives_disabling_extra_sources(self):
+        config = build_config_dict(
+            enabled_sources=["arxiv", "prl"],
+            extra_sources_enabled=True,
+            extra_source_definitions=[],
+        )
+        flat = flatten_config_dict(config)
+        self.assertTrue(flat["extra_source_prl_selected"])
+
+        flat["extra_sources_enabled"] = False
+        flat["enabled_sources"] = ["arxiv"]
+        disabled = build_config_dict(**flat)
+        self.assertEqual(disabled["data_sources"]["enabled"], ["arxiv"])
+        self.assertFalse(disabled["data_sources"]["extra_sources"]["enabled"])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "config.json"
+            path.write_text(json.dumps(disabled), encoding="utf-8")
+            runtime = Settings()
+            runtime.load_from_search_config(path)
+        self.assertEqual(runtime.ENABLED_SOURCES, ["arxiv"])
+
+        flat = flatten_config_dict(disabled)
+        self.assertTrue(flat["extra_source_prl_selected"])
+        flat["extra_sources_enabled"] = True
+        restored = build_config_dict(**flat)
+        self.assertTrue(restored["data_sources"]["extra_sources"]["enabled"])
+        self.assertEqual(restored["data_sources"]["enabled"], ["arxiv", "prl"])
 
     def test_explicit_extra_switch_also_controls_prl(self):
         document = {
@@ -1053,11 +1229,14 @@ class LLMConnectionTestTests(unittest.TestCase):
                 if raise_exc is not None:
                     raise raise_exc
                 created["kwargs"] = kwargs
-                return type("Resp", (), {"model": "stub-model"})()
+                return type("Resp", (), {"model": "stub-model", "choices": [{"message": {"content": "OK"}}]})()
 
         class _Client:
-            def __init__(self, api_key, base_url, timeout):
+            def __init__(self, api_key, base_url, timeout, max_retries=0):
                 self.chat = type("Chat", (), {"completions": _Completions()})()
+
+            def close(self):
+                created["closed"] = True
 
         import types
 
@@ -1072,10 +1251,29 @@ class LLMConnectionTestTests(unittest.TestCase):
     def test_success_uses_client_directly_without_worker_pool(self):
         result, created = self._run_with_fake_openai()
         self.assertEqual(result[0], True)
-        self.assertIn("stub-model", result[1])
+        self.assertIn("Model: m", result[1])
+        self.assertTrue(created["closed"])
         self.assertEqual(created["kwargs"]["model"], "m")
 
     def test_api_error_is_reported_as_failure(self):
         result, _ = self._run_with_fake_openai(raise_exc=RuntimeError("boom"))
         self.assertEqual(result[0], False)
         self.assertIn("boom", result[1])
+
+
+def test_inplace_rewrite_fallback_tightens_env_permissions_to_0600(tmp_path, monkeypatch):
+    import errno
+    import os
+    from utils import config_io
+
+    env_path = tmp_path / ".env"
+    env_path.write_text("FOO=bar\n", encoding="utf-8")
+    os.chmod(env_path, 0o644)
+
+    def fake_replace(src, dst):
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    monkeypatch.setattr(os, "replace", fake_replace)
+    config_io.write_env({"FOO": "baz"}, env_path)
+    assert (env_path.stat().st_mode & 0o777) == 0o600
+    assert config_io.read_env(env_path)["FOO"] == "baz"

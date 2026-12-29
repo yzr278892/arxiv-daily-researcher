@@ -1,7 +1,7 @@
 {
   "private": true,
   "scripts": {
-    "test:browser": "node tests/webui_browser_smoke.cjs"
+    "test:browser": "node tests/webui_browser_smoke.cjs && node tests/arxiv_collector_browser.cjs && node tests/backfill_queue_browser.cjs && node tests/mcp_browser.cjs"
   },
   "devDependencies": {
     "playwright": "1.63.0"

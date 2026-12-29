@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Release tag whose deployment references must match VERSION
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -33,13 +40,22 @@ jobs:
             requirements-core.txt
             requirements-webui.txt
 
+      - name: Validate release deployment references
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+        run: python scripts/check_release_consistency.py --tag "$RELEASE_TAG" --repository "$RELEASE_REPOSITORY"
+
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-core.txt -r requirements-webui.txt pytest
 
       - name: Run regression suite
-        run: python -m pytest -q
+        run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE/src${PYTHONPATH:+:$PYTHONPATH}"
+          python -m pytest -q
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -53,6 +69,10 @@ jobs:
           cp tests/fixtures/webui_screenshot.env .env
           docker compose -f docker-compose.yml config --quiet
           docker compose -f tests/docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml --profile arxiv-collector config --quiet
+          docker compose -f tests/docker-compose.yml --profile arxiv-collector config --quiet
+          bash -n scripts/smoke_arxiv_collector.sh
+          bash -n scripts/promote_release_images.sh
 
       - name: Set up browser smoke dependencies
         run: |
@@ -64,17 +84,6 @@ jobs:
 
   image-smoke:
     name: Build and start both images
+    if: ${{ inputs.release_tag == '' }}
     needs: test
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build Worker and WebUI
-        run: |
-          docker build -f docker/Dockerfile --target worker --build-arg PIP_INDEX_URL=https://pypi.org/simple --build-arg PIP_TRUSTED_HOST=pypi.org -t adr-smoke-worker:ci .
-          docker build -f docker/Dockerfile --target webui --build-arg PIP_INDEX_URL=https://pypi.org/simple --build-arg PIP_TRUSTED_HOST=pypi.org -t adr-smoke-webui:ci .
-
-      - name: Start images and check their real entrypoints
-        run: bash scripts/smoke_containers.sh adr-smoke-worker:ci adr-smoke-webui:ci
+    uses: ./.github/workflows/test-images.yml

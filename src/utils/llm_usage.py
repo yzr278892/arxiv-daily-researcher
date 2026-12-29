@@ -24,7 +24,7 @@ def _nonnegative_int(value: Any) -> Optional[int]:
         return None
     try:
         return max(0, int(value)) if value is not None else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -74,6 +74,7 @@ def extract_token_usage(
         cached = usage_value(
             usage,
             "cached_prompt_tokens",
+            "prompt_cache_hit_tokens",
             "cached_input_tokens",
             "cache_read_input_tokens",
             "cache_read_tokens",
@@ -81,6 +82,10 @@ def extract_token_usage(
             "cached_tokens",
         )
     cached = cached or 0
+    if reported_input is None:
+        missed = usage_value(usage, "prompt_cache_miss_tokens")
+        if missed is not None:
+            reported_input = cached + missed
 
     if reported_input is None:
         return estimated, 0, output

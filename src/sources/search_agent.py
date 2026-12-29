@@ -6,6 +6,8 @@
 
 import logging
 from datetime import date, datetime, timezone
+
+from utils.arxiv_request import ArxivRequestDeferred
 from pathlib import Path
 from typing import Any, Callable, List, Dict, Optional
 
@@ -391,6 +393,12 @@ class SearchAgent:
         self,
         days: int = 7,
         scan_receipt_callbacks: Optional[Dict[str, Callable[[Dict[str, Any]], None]]] = None,
+        *,
+        scan_started_at: Optional[datetime] = None,
+        scan_window_options: Optional[dict[str, int]] = None,
+        split_arxiv_submitted: bool = False,
+        days_by_source: Optional[dict[str, int]] = None,
+        defer_journal_enrichment: bool = False,
     ) -> Dict[str, List[PaperMetadata]]:
         """
         从所有启用的数据源抓取论文。
@@ -400,6 +408,10 @@ class SearchAgent:
             scan_receipt_callbacks: 可选的报告来源→回调映射。ArXiv 写入
                 完整的领域级收据；Hugging Face Papers 和 OpenAlex 期刊写入
                 最小的来源级终态收据。任一收据持久化失败都会中止本次扫描。
+            scan_started_at: 初次扫描时间，用于固定各来源的日期边界。
+            scan_window_options: 初次扫描时的各来源日期偏移量。
+            days_by_source: 各报告来源（含独立期刊）的扫描天数。
+            defer_journal_enrichment: 先抓取候选，入队筛选后再补全期刊元数据。
 
         返回:
             Dict[str, List[PaperMetadata]]: {数据源名: 论文列表}
@@ -407,6 +419,8 @@ class SearchAgent:
         """
         results = {}
         receipt_callbacks = scan_receipt_callbacks or {}
+        window_options = scan_window_options or {}
+        source_days = days_by_source or {}
 
         for source_name, source in self.sources.items():
             logger.info(f">>> 从 {source.display_name} 抓取论文...")
@@ -418,18 +432,32 @@ class SearchAgent:
 
             try:
                 if source_name == "arxiv":
+                    arxiv_options = (
+                        {
+                            "scan_started_at": scan_started_at,
+                            "split_submitted": split_arxiv_submitted,
+                            "announcement_lookback_grace_days": window_options.get("arxiv_announcement_grace_days"),
+                        }
+                        if scan_started_at is not None else {}
+                    )
                     papers = source.fetch_papers(
-                        days=days,
+                        days=source_days.get(source_name, days),
                         domains=self.arxiv_domains,
                         scan_receipt_callback=receipt_callbacks.get("arxiv"),
+                        **arxiv_options,
                     )
                     results["arxiv"] = papers
 
                 elif source_name == "openalex":
                     # OpenAlex 返回的论文按期刊分组
-                    papers = source.fetch_papers(days=days)
+                    options = {"scan_started_at": scan_started_at} if scan_started_at is not None else {}
+                    if source_days:
+                        options["days_by_journal"] = source_days
+                    if defer_journal_enrichment:
+                        options["enrich_arxiv"] = False
+                    papers = source.fetch_papers(days=days, **options)
                     # 增强：获取 Semantic Scholar TLDR
-                    if self.enable_semantic_scholar and self.semantic_scholar_enricher:
+                    if not defer_journal_enrichment and self.enable_semantic_scholar and self.semantic_scholar_enricher:
                         papers = self._enrich_with_semantic_scholar(papers)
                     # 按 source 字段分组（期刊代码）
                     for paper in papers:
@@ -449,7 +477,14 @@ class SearchAgent:
                         )
 
                 else:
-                    papers = source.fetch_papers(days=days)
+                    options = {}
+                    if source_name == HUGGINGFACE_PAPERS_SOURCE_NAME and scan_started_at is not None:
+                        options = {
+                            "now": scan_started_at,
+                            "availability_lag_days": window_options.get("huggingface_availability_lag_days"),
+                            "lookback_grace_days": window_options.get("huggingface_lookback_grace_days"),
+                        }
+                    papers = source.fetch_papers(days=source_days.get(source_name, days), **options)
                     results[source_name] = papers
                     self._emit_source_scan_receipt(
                         receipt_callbacks.get(source_name),
@@ -470,7 +505,10 @@ class SearchAgent:
                             "failed",
                             error=exc,
                         )
-                logger.exception(f"[{source_name}] 抓取失败")
+                if source_name == "arxiv" and isinstance(exc, ArxivRequestDeferred):
+                    logger.warning("[arxiv] 抓取待重试: %s", exc)
+                else:
+                    logger.exception(f"[{source_name}] 抓取失败")
                 raise
 
         # 统计
@@ -478,6 +516,14 @@ class SearchAgent:
         logger.info(f">>> 总计抓取 {total} 篇论文，来自 {len(results)} 个数据源")
 
         return results
+
+    def enrich_selected_journal_papers(self, papers: List[PaperMetadata]) -> None:
+        journal = self.sources.get("openalex")
+        if journal is None:
+            return
+        journal.enrich_arxiv_metadata(papers)
+        if self.enable_semantic_scholar and self.semantic_scholar_enricher:
+            self._enrich_with_semantic_scholar([paper for paper in papers if not paper.semantic_scholar_tldr])
 
     def fetch_source_papers_between(
         self,
@@ -536,18 +582,19 @@ class SearchAgent:
         date_from: date,
         date_to: date,
         *,
+        sources: Optional[List[str]] = None,
         scan_receipt_callbacks: Optional[
             Dict[str, Callable[[Dict[str, Any]], None]]
         ] = None,
     ) -> Dict[str, List[PaperMetadata]]:
-        """Fetch every enabled report source for an inclusive historical range."""
+        """Fetch the selected enabled report sources for an inclusive historical range."""
         if not isinstance(date_from, date) or not isinstance(date_to, date):
             raise ValueError("历史范围必须是 date")
         if date_from > date_to:
             raise ValueError("历史范围起始日期不能晚于结束日期")
         callbacks = scan_receipt_callbacks or {}
         results: Dict[str, List[PaperMetadata]] = {}
-        for source_name in self.get_enabled_sources():
+        for source_name in self.get_enabled_sources() if sources is None else sources:
             papers = self.fetch_source_papers_between(
                 source_name,
                 date_from,

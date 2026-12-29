@@ -1,21 +1,27 @@
 """SQLite omission scan grouping and natural-calendar-week supplement runs."""
 
+import json
+import sqlite3
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from contextlib import closing
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from modes.history_maintenance import _step_result  # noqa: E402
 from modes.history_omission_scan import (  # noqa: E402
+    HISTORY_OMISSION_SCAN_STATE_KEY,
     _scan_sqlite_history,
     run_history_omission_scan,
 )
 from sources.base_source import PaperMetadata  # noqa: E402
 from utils.daily_research_store import DailyResearchStore  # noqa: E402
+from utils.history_maintenance import HISTORY_MAINTENANCE_PARTIAL_EXIT_CODE  # noqa: E402
 
 
 def _entry(canonical: str, published: str, reason: str = "missed_scan") -> dict:
@@ -197,6 +203,131 @@ class HistoryOmissionScanTests(unittest.TestCase):
             },
         )
 
+    def test_migrated_backlog_dates_preserve_legacy_fields_and_avoid_json_reads(self):
+        db_path = Path(self.temp.name) / "legacy.db"
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute("""
+                CREATE TABLE supplement_backlog (
+                    backlog_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL, canonical_id TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 0, paper_id TEXT,
+                    reason TEXT NOT NULL, detail TEXT, paper_json TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL, resolved_run_id TEXT,
+                    UNIQUE(source, canonical_id, version)
+                )
+            """)
+            legacy = [
+                ("2603.41001", {"source_date": "2026-03-02T23:00:00-05:00",
+                                "published_date": "2026-03-09"}, "pending"),
+                ("2603.41002", {"source_date": "invalid",
+                                "published_date": "2026-03-09T00:13:00Z"}, "failed"),
+                ("2603.41003", "{broken JSON", "pending"),
+                ("2603.41004", ["2026-03-02"], "pending"),
+                ("2603.41005", {"published_date": "2026-02-30"}, "pending"),
+                ("2603.41006", None, "skipped"),
+            ]
+            for i, (canonical_id, payload, status) in enumerate(legacy, start=1):
+                created_at = f"2026-03-0{i}T00:00:00"
+                raw = json.dumps(payload) if isinstance(payload, (dict, list)) else payload
+                conn.execute(
+                    """
+                    INSERT INTO supplement_backlog (
+                        source, canonical_id, version, paper_id, reason,
+                        paper_json, status, created_at, updated_at
+                    ) VALUES ('arxiv', ?, 1, ?, 'missed_scan', ?, ?, ?, ?)
+                    """,
+                    (canonical_id, f"{canonical_id}v1", raw, status, created_at, created_at),
+                )
+
+        store = DailyResearchStore(db_path)
+        with patch("utils.daily_research_store.json.loads", side_effect=AssertionError("parsed JSON")):
+            self.assertEqual(store.missed_scan_backlog_state(), (
+                {date(2026, 3, 2): 1, date(2026, 3, 9): 1}, 3,
+            ))
+            self.assertEqual(
+                store.supplement_backlog_summary(
+                    reasons={"missed_scan"}, published_from="2026-03-02", published_to="2026-03-08"
+                ),
+                {
+                    "breakdown": {"missed_scan": {"pending": 1}},
+                    "pending": 1,
+                    "oldest_pending_at": "2026-03-01T00:00:00",
+                },
+            )
+        with patch.object(
+            DailyResearchStore, "_migrate_supplement_backlog_day",
+            side_effect=AssertionError("reran the migration"),
+        ):
+            reopened = DailyResearchStore(db_path)
+        rows = reopened.claim_supplement_backlog(1, published_from="2026-03-09")
+        self.assertEqual([row["canonical_id"] for row in rows], ["2603.41002"])
+        reopened.record_supplement_backlog([{
+            "source": "arxiv", "canonical_id": "2603.41002", "version": 1,
+            "reason": "missed_scan", "detail": "Updated without new metadata",
+        }])
+        self.assertEqual(reopened.missed_scan_backlog_state(), (
+            {date(2026, 3, 2): 1, date(2026, 3, 9): 1}, 3,
+        ))
+
+    def test_backlog_pages_are_bounded_and_keep_position_after_resolving_rows(self):
+        store = DailyResearchStore(Path(self.temp.name) / "paged.db")
+        entries = [_entry(f"2603.{n:05d}", "2026-03-02") for n in range(1, 122)]
+        store.record_supplement_backlog(entries)
+        pages = store.supplement_backlog_pages(
+            reasons={"missed_scan"}, published_from=date(2026, 3, 2)
+        )
+
+        with patch("utils.daily_research_store.json.loads", wraps=json.loads) as decode:
+            first = next(pages)
+            self.assertEqual(len(first), 50)
+            self.assertEqual(decode.call_count, 50)
+            store.resolve_supplement_backlog(
+                "first-page", [("arxiv", row["canonical_id"], 1) for row in first],
+                status="delivered",
+            )
+            remaining = [row["canonical_id"] for page in pages for row in page]
+            self.assertEqual(decode.call_count, len(entries))
+
+        self.assertEqual(remaining, [entry["canonical_id"] for entry in entries[50:]])
+
+    def test_undated_rows_produce_partial_receipt_without_generating_a_report(self):
+        store = DailyResearchStore(Path(self.temp.name) / "undated.db")
+        undated = _entry("2603.40001", "invalid")
+        missing = _entry("2603.40002", "invalid")
+        del missing["paper_json"]
+        store.record_supplement_backlog([undated, missing])
+        store.resolve_supplement_backlog(
+            "previous-run", [("arxiv", "2603.40002", 1)], status="failed"
+        )
+
+        pipeline_factory = Mock()
+        with (
+            patch("modes.history_omission_scan.settings.ENABLE_NOTIFICATIONS", True),
+            patch("modes.history_omission_scan._scan_sqlite_history", return_value={}),
+            patch("modes.history_omission_scan.NotifierAgent") as notifier,
+        ):
+            exit_code, _, summary = run_history_omission_scan(
+                store=store, pipeline_factory=pipeline_factory
+            )
+
+        pipeline_factory.assert_not_called()
+        self.assertEqual(exit_code, HISTORY_MAINTENANCE_PARTIAL_EXIT_CODE)
+        self.assertEqual(summary["weeks"], [])
+        self.assertEqual(summary["pending_after"], 2)
+        self.assertEqual(summary["unresolved_dates"], 2)
+        self.assertIn("2 篇遗漏论文日期待补", summary["issues"][0])
+        self.assertEqual(_step_result(exit_code, summary), {
+            "state": "partial", "issue": summary["issues"][0],
+        })
+        self.assertEqual(json.loads(store.get_app_state(HISTORY_OMISSION_SCAN_STATE_KEY)), summary)
+        notification = notifier.return_value.enqueue_workflow_result.call_args.args[2]
+        self.assertTrue(notification.partial)
+        self.assertEqual(notification.summary["日期待补"], 2)
+        self.assertEqual(store.supplement_backlog_summary()["breakdown"], {
+            "missed_scan": {"pending": 1, "failed": 1},
+        })
+
     def test_runs_each_week_in_capped_batches_with_sunday_report_dates(self):
         calls = []
 
@@ -347,6 +478,48 @@ class HistoryOmissionScanTests(unittest.TestCase):
         self.assertEqual(row["status"], "failed")
         self.assertIn("有步骤未完成", row["error"])
 
+
+
+    def test_week_pipeline_exception_is_isolated_so_later_weeks_continue(self):
+        import tempfile
+        from types import SimpleNamespace
+        from datetime import date
+        from utils.daily_research_store import DailyResearchStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = DailyResearchStore(Path(tmpdir) / "state.db")
+            store.record_supplement_backlog(
+                [
+                    _entry("2601.00001", "2026-01-05"),
+                    _entry("2601.00002", "2026-01-12"),
+                ]
+            )
+            seen_weeks = []
+
+            class _FakePipeline:
+                def run(self, **kwargs):
+                    ws = kwargs["supplement_week_start"]
+                    seen_weeks.append(ws)
+                    if ws == date(2026, 1, 5):
+                        raise RuntimeError("week 1 transient crash")
+                    store.resolve_supplement_backlog(
+                        "fake-run", [("arxiv", "2601.00002", 1)], status="delivered"
+                    )
+                    return SimpleNamespace(
+                        success=True, interrupted=False, total_papers_fetched=1, report_paths={}
+                    )
+
+            with patch("modes.history_omission_scan._scan_sqlite_history", return_value={"errors": [], "failed_chunks": 0}):
+                code, _, summary = run_history_omission_scan(
+                    store=store, notify=False, pipeline_factory=_FakePipeline
+                )
+
+            self.assertEqual(seen_weeks, [date(2026, 1, 5), date(2026, 1, 12)])
+            states = {w["week_start"]: w["state"] for w in summary["weeks"]}
+            self.assertEqual(states["2026-01-05"], "failed")
+            self.assertEqual(states["2026-01-12"], "completed")
+            self.assertNotEqual(code, 0)
+            store.close()
 
 if __name__ == "__main__":
     unittest.main()

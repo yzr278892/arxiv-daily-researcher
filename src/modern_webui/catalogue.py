@@ -6,6 +6,188 @@ does not depend on a server-side presentation framework.
 
 # ─── Translation dictionary ────────────────────────────────────────────────
 _TRANSLATIONS: dict[str, dict[str, str]] = {
+    "llm_api_providers": {"zh": "API 供应商", "en": "API Providers"},
+    "llm_chatgpt_subscription": {"zh": "ChatGPT 订阅", "en": "ChatGPT Subscription"},
+    "llm_paper_pdf_services": {"zh": "论文与解析服务", "en": "Paper & PDF Services"},
+    "llm_provider_name": {"zh": "供应商名称", "en": "Provider name"},
+    "llm_add_provider": {"zh": "添加供应商", "en": "Add provider"},
+    "llm_delete_provider": {"zh": "删除供应商", "en": "Delete provider"},
+    "llm_custom_provider": {"zh": "自定义 OpenAI 兼容服务", "en": "Custom OpenAI-compatible service"},
+    "llm_common_model": {"zh": "常用模型", "en": "Selected model"},
+    "llm_fetch_models": {"zh": "获取模型", "en": "Fetch models"},
+    "llm_search_models": {"zh": "搜索模型", "en": "Search models"},
+    "llm_manual_model": {"zh": "手动添加模型 ID", "en": "Add a model ID"},
+    "llm_add_model": {"zh": "添加模型", "en": "Add model"},
+    "llm_advanced_parameters": {"zh": "高级参数", "en": "Advanced parameters"},
+    "llm_refresh_accounts": {"zh": "刷新账户", "en": "Refresh accounts"},
+    "llm_model_changes_next_task": {
+        "zh": "保存后，新任务使用所选模型。",
+        "en": "New tasks use the selected models after saving.",
+    },
+    "llm_catalog_invalid": {
+        "zh": "模型目录格式无效，可手动添加模型。",
+        "en": "The model catalogue has an invalid format. Add models manually.",
+    },
+    "llm_catalog_no_valid_ids": {
+        "zh": "模型目录中没有有效的模型 ID，可手动添加模型。",
+        "en": "The catalogue contains no valid model IDs. Add models manually.",
+    },
+    "llm_catalog_access_denied": {
+        "zh": "获取模型失败：请检查该供应商的密钥和访问权限。",
+        "en": "Could not fetch models. Check this provider's API key and access permissions.",
+    },
+    "llm_catalog_unavailable": {
+        "zh": "该服务未提供模型目录，可手动添加模型。",
+        "en": "This service does not provide a model catalogue. Add models manually.",
+    },
+    "llm_catalog_rate_limited": {
+        "zh": "获取模型遇到限流，请稍后重试。",
+        "en": "Model discovery was rate limited. Try again later.",
+    },
+    "llm_catalog_redirected": {
+        "zh": "模型目录发生重定向，请填写服务商的最终 API 地址。",
+        "en": "The model catalogue redirected the request. Enter the provider's final API URL.",
+    },
+    "llm_catalog_too_large": {
+        "zh": "模型目录响应过大，可手动添加模型。",
+        "en": "The model catalogue response is too large. Add models manually.",
+    },
+    "llm_catalog_timeout": {
+        "zh": "获取模型超时，请检查服务地址或稍后重试。",
+        "en": "Fetching models timed out. Check the service URL or try again later.",
+    },
+    "llm_catalog_network_error": {
+        "zh": "无法读取模型目录，请检查服务地址、代理和网络。",
+        "en": "Could not read the model catalogue. Check the service URL, proxy, and network.",
+    },
+    "llm_test_model_required": {
+        "zh": "请先选择要测试的模型。",
+        "en": "Choose a model to test first.",
+    },
+    "llm_api_key_invalid": {
+        "zh": "API Key 格式无效。",
+        "en": "The API key format is invalid.",
+    },
+    "llm_provider_credentials_invalid": {
+        "zh": "供应商地址和密钥必须是文本。",
+        "en": "The provider URL and API key must be text.",
+    },
+    "llm_subscription_account_invalid": {
+        "zh": "订阅账户 ID 无效。",
+        "en": "The subscription account ID is invalid.",
+    },
+    "llm_subscription_model_not_selected": {
+        "zh": "所选订阅模型未加入当前账户的常用模型，请重新选择。",
+        "en": "This subscription model is not selected for the current account. Choose a model again.",
+    },
+    "llm_provider_id_invalid": {
+        "zh": "供应商 ID 必须以小写字母开头，且仅含小写字母、数字或下划线，最多 48 个字符。",
+        "en": "Provider IDs must start with a lowercase letter and use at most 48 lowercase letters, digits, or underscores.",
+    },
+    "llm_provider_url_invalid_parts": {
+        "zh": "供应商 Base URL 必须是无空白、查询参数或片段的 HTTP(S) 地址。",
+        "en": "Use an HTTP(S) provider base URL without whitespace, query parameters, or a fragment.",
+    },
+    "llm_provider_url_invalid": {
+        "zh": "供应商 Base URL 必须是有效的 HTTP(S) 地址，且不能包含用户信息。",
+        "en": "Use a valid HTTP(S) provider base URL without embedded credentials.",
+    },
+    "llm_provider_url_required": {
+        "zh": "供应商 Base URL不能为空。",
+        "en": "Enter a provider base URL.",
+    },
+    "llm_provider_url_text_invalid": {
+        "zh": "供应商 Base URL必须是不含控制字符且不超过 2048 个字符的字符串。",
+        "en": "Use a provider base URL of at most 2,048 characters without control characters.",
+    },
+    "llm_provider_name_required": {
+        "zh": "供应商名称不能为空。",
+        "en": "Enter a provider name.",
+    },
+    "llm_provider_name_text_invalid": {
+        "zh": "供应商名称必须是不含控制字符且不超过 80 个字符的字符串。",
+        "en": "Use a provider name of at most 80 characters without control characters.",
+    },
+    "llm_model_id_required": {
+        "zh": "模型 ID不能为空。",
+        "en": "Enter a model ID.",
+    },
+    "llm_model_id_text_invalid": {
+        "zh": "模型 ID必须是不含控制字符且不超过 256 个字符的字符串。",
+        "en": "Use a model ID of at most 256 characters without control characters.",
+    },
+    "llm_role_model_id_required": {
+        "zh": "角色模型 ID不能为空。",
+        "en": "Enter a model ID for this role.",
+    },
+    "llm_role_model_id_text_invalid": {
+        "zh": "角色模型 ID必须是不含控制字符且不超过 256 个字符的字符串。",
+        "en": "Use a role model ID of at most 256 characters without control characters.",
+    },
+    "llm_subscription_id_required": {
+        "zh": "订阅 client_id不能为空。",
+        "en": "The subscription client_id is required.",
+    },
+    "llm_subscription_id_text_invalid": {
+        "zh": "订阅 client_id必须是不含控制字符且不超过 256 个字符的字符串。",
+        "en": "Use a subscription client_id of at most 256 characters without control characters.",
+    },
+    "llm_provider_models_invalid": {
+        "zh": "供应商常用模型必须是列表。",
+        "en": "Selected provider models must be a list.",
+    },
+    "llm_selected_models_limit": {
+        "zh": "每个供应商或订阅账户最多保存 100 个常用模型。",
+        "en": "Select at most 100 models for each provider or subscription account.",
+    },
+    "llm_providers_limit": {
+        "zh": "API 供应商必须是列表，且最多保存 32 个。",
+        "en": "API providers must be a list with at most 32 entries.",
+    },
+    "llm_provider_id_duplicate": {
+        "zh": "API 供应商 ID 不能重复。",
+        "en": "API provider IDs must be unique.",
+    },
+    "llm_workspace_version_invalid": {
+        "zh": "LLM 工作区 version 必须为 1。",
+        "en": "The LLM workspace version must be 1.",
+    },
+    "llm_subscription_models_invalid": {
+        "zh": "订阅常用模型必须按账户 client_id 保存为对象，且最多保存 32 个账户。",
+        "en": "Selected subscription models must be an object keyed by client_id, with at most 32 accounts.",
+    },
+    "llm_subscription_id_whitespace": {
+        "zh": "订阅 client_id 不能包含首尾空白。",
+        "en": "The subscription client_id must not have leading or trailing whitespace.",
+    },
+    "llm_role_auth_invalid": {
+        "zh": "LLM 角色 auth_mode 必须是 api_key 或 subscription。",
+        "en": "The role's auth_mode must be api_key or subscription.",
+    },
+    "llm_role_provider_invalid": {
+        "zh": "LLM 角色 provider_id 必须是字符串。",
+        "en": "The role's provider_id must be text.",
+    },
+    "llm_subscription_provider_invalid": {
+        "zh": "订阅角色不能绑定 API 供应商。",
+        "en": "A subscription role cannot use an API provider.",
+    },
+    "llm_role_provider_missing": {
+        "zh": "角色所选的 API 供应商已不存在，请重新选择。",
+        "en": "This role's API provider no longer exists. Choose another provider.",
+    },
+    "llm_role_model_not_selected": {
+        "zh": "角色模型不在所选 API 供应商的常用模型列表中。",
+        "en": "This role's model is not in the API provider's selected models.",
+    },
+    "llm_role_provider_required": {
+        "zh": "选择 API 模型前必须先选择供应商。",
+        "en": "Choose a provider before selecting an API model.",
+    },
+    "llm_env_invalid": {
+        "zh": "LLM 环境配置必须是不含控制字符的字符串。",
+        "en": "LLM environment settings must be text without control characters.",
+    },
     # ── config_panel.py ──────────────────────────────────────────────────
     "sidebar_caption": {
         "zh": "配置面板",
@@ -88,7 +270,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "auth_login_failed": {"zh": "用户名或密码错误。", "en": "Incorrect username or password."},
     "auth_retry_wait": {"zh": "登录尝试过于频繁，请在 {seconds} 秒后重试。", "en": "Too many attempts. Try again in {seconds} seconds."},
     "auth_logout": {"zh": "退出登录", "en": "Sign out"},
-    "auth_change_password": {"zh": "修改管理员密码", "en": "Change administrator password"},
+    "auth_change_password": {"zh": "修改我的密码", "en": "Change my password"},
     "auth_current_password": {"zh": "当前密码", "en": "Current password"},
     "auth_new_password": {"zh": "新密码", "en": "New password"},
     "auth_save_password": {"zh": "保存新密码", "en": "Save new password"},
@@ -96,8 +278,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "auth_password_changed": {"zh": "密码已更新，请重新登录。", "en": "Password updated. Please sign in again."},
     "auth_accounts_title": {"zh": "账户管理", "en": "Account Management"},
     "auth_accounts_hint": {
-        "zh": "账户可访问完整面板。所有者可管理全部账户；每个账户可自行修改密码。",
-        "en": "Accounts have full panel access. The owner manages all accounts; each account can change its own password.",
+        "zh": "管理员分配账户角色；高级用户管理完整配置；普通用户修改业务配置；访客只读访问。",
+        "en": "The administrator assigns account roles. Advanced users manage all settings, users edit research settings, and guests have read-only access.",
     },
     "auth_accounts_disabled": {
         "zh": "当前已选择仅内网使用，面板登录保护处于关闭状态。",
@@ -107,8 +289,11 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "auth_account_col_username": {"zh": "用户名", "en": "Username"},
     "auth_account_col_role": {"zh": "权限", "en": "Role"},
     "auth_account_col_current": {"zh": "当前", "en": "Current"},
-    "auth_account_role_owner": {"zh": "所有者", "en": "Owner"},
-    "auth_account_role_admin": {"zh": "完整权限", "en": "Full access"},
+    "auth_account_role_owner": {"zh": "管理员", "en": "Administrator"},
+    "auth_account_role_advanced": {"zh": "高级用户", "en": "Advanced user"},
+    "auth_account_role_user": {"zh": "普通用户", "en": "User"},
+    "auth_account_role_guest": {"zh": "访客", "en": "Guest"},
+    "auth_account_role_admin": {"zh": "高级用户", "en": "Advanced user"},
     "auth_account_current": {"zh": "当前登录", "en": "Signed in"},
     "auth_change_own_password": {"zh": "修改我的密码", "en": "Change My Password"},
     "auth_account_add_title": {"zh": "添加账户", "en": "Add Account"},
@@ -146,25 +331,25 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "nav_group_content": {"zh": "内容", "en": "CONTENT"},
     "nav_group_config": {"zh": "配置", "en": "CONFIGURATION"},
     "nav_group_system": {"zh": "系统", "en": "SYSTEM"},
-    "nav_daily_research": {"zh": "🚀 每日研究", "en": "🚀 Daily Research"},
-    "nav_past_daily": {"zh": "🗓 过去日报", "en": "🗓 Past Daily Reports"},
-    "nav_trend_tasks": {"zh": "📈 趋势任务", "en": "📈 Trend Tasks"},
-    "nav_queue": {"zh": "📋 队列", "en": "📋 Queues"},
-    "nav_logs": {"zh": "📜 日志", "en": "📜 Logs"},
-    "nav_reports": {"zh": "📄 报告", "en": "📄 Reports"},
-    "nav_favorites": {"zh": "⭐ 收藏", "en": "⭐ Favorites"},
-    "nav_paper_search": {"zh": "🔎 检索", "en": "🔎 Search"},
-    "nav_analytics": {"zh": "📊 用量统计", "en": "📊 Usage Statistics"},
-    "nav_keywords": {"zh": "🔑 关键词", "en": "🔑 Keywords"},
-    "nav_data_sources": {"zh": "🧭 数据源", "en": "🧭 Data Sources"},
-    "nav_scoring": {"zh": "⚖️ 评分", "en": "⚖️ Scoring"},
-    "nav_api": {"zh": "🔌 API", "en": "🔌 API"},
-    "nav_notifications": {"zh": "🔔 通知", "en": "🔔 Notifications"},
-    "nav_advanced": {"zh": "⚙️ 高级设置", "en": "⚙️ Advanced"},
-    "nav_accounts": {"zh": "👤 账户", "en": "👤 Accounts"},
-    "nav_backup_sync": {"zh": "☁️ 备份与同步", "en": "☁️ Backup & Sync"},
-    "nav_history_tasks": {"zh": "🗂 历史维护", "en": "🗂 History Maintenance"},
-    "nav_diagnostics": {"zh": "🩺 运行诊断", "en": "🩺 Run Diagnostics"},
+    "nav_daily_research": {"zh": "每日研究", "en": "Daily Research"},
+    "nav_past_daily": {"zh": "过去日报", "en": "Past Daily Reports"},
+    "nav_trend_tasks": {"zh": "趋势任务", "en": "Trend Tasks"},
+    "nav_queue": {"zh": "队列", "en": "Queues"},
+    "nav_logs": {"zh": "日志", "en": "Logs"},
+    "nav_reports": {"zh": "报告", "en": "Reports"},
+    "nav_favorites": {"zh": "收藏", "en": "Favorites"},
+    "nav_paper_search": {"zh": "检索", "en": "Search"},
+    "nav_analytics": {"zh": "用量统计", "en": "Usage Statistics"},
+    "nav_keywords": {"zh": "关键词", "en": "Keywords"},
+    "nav_data_sources": {"zh": "数据源", "en": "Data Sources"},
+    "nav_scoring": {"zh": "评分", "en": "Scoring"},
+    "nav_api": {"zh": "API", "en": "API"},
+    "nav_notifications": {"zh": "通知", "en": "Notifications"},
+    "nav_advanced": {"zh": "高级设置", "en": "Advanced"},
+    "nav_accounts": {"zh": "账户", "en": "Accounts"},
+    "nav_backup_sync": {"zh": "备份与同步", "en": "Backup & Sync"},
+    "nav_history_tasks": {"zh": "历史维护", "en": "History Maintenance"},
+    "nav_diagnostics": {"zh": "运行诊断", "en": "Run Diagnostics"},
     "rm_auto_refresh": {"zh": "自动刷新", "en": "Auto refresh"},
     "rm_auto_refresh_help": {
         "zh": "开启后，有任务运行时每 5 秒刷新状态、队列与日志尾部；刚点击启动时会短暂检查，任务结束后自动停止刷新。",
@@ -336,10 +521,6 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Page {page} of {pages} · {start}–{end} of {total}",
     },
     "an_diag_title": {"zh": "运行诊断", "en": "Run diagnostics"},
-    "an_diag_runs_hint": {
-        "zh": "显示所选时间范围内的每日研究与过去日报；旧历史维护任务请在“系统 → 历史维护”查看。",
-        "en": "Shows daily-research and past-date runs in the selected range. View history-maintenance tasks in System → History Maintenance.",
-    },
     "an_diag_runs_empty": {
         "zh": "尚无每日研究或过去日报运行记录。",
         "en": "No daily-research or past-date run is recorded yet.",
@@ -367,8 +548,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "fav_state_like": {"zh": "已喜欢", "en": "Liked"},
     "fav_state_dislike": {"zh": "已不喜欢", "en": "Disliked"},
     "fav_hint": {
-        "zh": "在报告里点 👍/👎 收藏论文；这里按时间浏览收藏、统计关键词，并可全量检索历史论文。",
-        "en": "Mark papers with 👍/👎 in reports; browse them by time here, see keyword stats, and search the full history below.",
+        "zh": "在报告中标记喜欢或不喜欢；这里按时间浏览收藏、统计关键词，并可全量检索历史论文。",
+        "en": "Like or dislike papers in reports; browse them by time here, see keyword stats, and search the full history below.",
     },
     "fav_list_title": {"zh": "收藏的论文", "en": "Liked papers"},
     "fav_list_hint": {
@@ -376,8 +557,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Newest marks first; click a title to open the paper page.",
     },
     "fav_no_likes": {
-        "zh": "还没有收藏论文；在报告里点 👍 后会出现在这里。",
-        "en": "No liked papers yet; tap 👍 in a report and they will appear here.",
+        "zh": "还没有收藏论文；在报告中标记喜欢后会出现在这里。",
+        "en": "No liked papers yet; papers you like in a report will appear here.",
     },
     "fav_keywords_title": {"zh": "收藏关键词统计", "en": "Liked keyword stats"},
     "fav_keywords_empty": {
@@ -1667,8 +1848,8 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "zh": "0 表示不过滤；按历史评分总分过滤",
         "en": "0 disables the filter; uses the historical total score",
     },
-    "ps_liked_only_label": {"zh": "只看收藏 (👍)", "en": "Liked only (👍)"},
-    "ps_search_btn": {"zh": "🔍 检索", "en": "🔍 Search"},
+    "ps_liked_only_label": {"zh": "只看收藏", "en": "Liked only"},
+    "ps_search_btn": {"zh": "检索", "en": "Search"},
     "ps_idle_hint": {"zh": "输入条件后点击检索。留空检索词可只用过滤器浏览全库。", "en": "Enter criteria and click Search. An empty query lists the whole archive with filters."},
     "ps_result_title": {"zh": "共 {total} 篇匹配", "en": "{total} matching papers"},
     "ps_no_match": {"zh": "没有匹配的论文。", "en": "No matching papers."},
@@ -1742,6 +1923,46 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "learned_library_empty": {
         "zh": "学习库为空：标记收藏/不喜欢或运行几次 v1 评分后，这里会逐步出现带权重的关键词与作者。",
         "en": "The learned library is empty: mark likes/dislikes or run a few v1-scored days and weighted keywords/authors will accumulate here.",
+    },
+    "zotero_pdf_status_unknown": {
+        "zh": "文献条目已保存，暂时无法确认 PDF 附件状态。",
+        "en": "The paper item was saved. The PDF attachment status could not be confirmed. ",
+    },
+    "zotero_pdf_upload_failed": {
+        "zh": "PDF 上传失败，文献条目已保存。",
+        "en": "The PDF upload failed. The paper item was saved. ",
+    },
+    "zotero_pdf_download_unavailable": {
+        "zh": "PDF 暂时无法获取，文献条目已保存。",
+        "en": "The PDF is temporarily unavailable. The paper item was saved.",
+    },
+    "zotero_pdf_missing_source": {
+        "zh": "报告未包含可安全获取的 PDF 地址，文献条目已保存。",
+        "en": "The report has no supported PDF download source. The paper item was saved.",
+    },
+    "zotero_pdf_storage_quota": {
+        "zh": "Zotero 存储空间不足，请释放空间后重试。",
+        "en": "Zotero storage is full. Free some space and retry.",
+    },
+    "zotero_pdf_permission": {
+        "zh": "Zotero 没有授予所需的附件访问权限，请检查 API Key 和文库权限。",
+        "en": "Zotero attachment access was denied. Check the API key and library permissions.",
+    },
+    "zotero_pdf_network": {
+        "zh": "附件传输连接失败，请检查网络和代理后重试。",
+        "en": "The attachment connection failed. Check the network and proxy, then retry.",
+    },
+    "zotero_pdf_rate_limit": {
+        "zh": "Zotero 请求受限，请等待后重试。",
+        "en": "Zotero requests are rate limited. Wait before retrying.",
+    },
+    "zotero_pdf_not_found": {
+        "zh": "Zotero 文库或附件已不存在，请重新检查文库。",
+        "en": "The Zotero library or attachment no longer exists. Check the library.",
+    },
+    "zotero_pdf_conflict": {
+        "zh": "Zotero 文库被锁定或附件已更新，请稍后重试。",
+        "en": "The Zotero library is locked or the attachment changed. Retry later.",
     },
     "learned_library_note": {
         "zh": "权重 = 收藏(+1)/不喜欢(-1)/v1 及格(+0.25) 信号之和；评分时按限幅与衰减生效。",

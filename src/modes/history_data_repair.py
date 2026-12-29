@@ -163,6 +163,7 @@ def run_history_data_repair(
     internal step. ``paper_limit`` is an internal/test override; normal calls
     use ``history_maintenance.max_papers_per_run``.
     """
+    owns_store = store is None
     store = store or DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)
     effective_limit = resolve_history_maintenance_paper_limit(paper_limit)
     run_id = store.start_run(0, run_kind="history_data_repair")
@@ -457,3 +458,5 @@ def run_history_data_repair(
                 store.record_token_usage(run_id, usage, mode="history_data_repair")
         except Exception:
             logger.debug("历史数据补全 Token 用量记录失败", exc_info=True)
+        if owns_store:
+            store.close()

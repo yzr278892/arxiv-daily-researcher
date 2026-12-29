@@ -1,8 +1,13 @@
 import json
 import sys
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+
+import httpx
+import openai
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -14,6 +19,8 @@ from scoring_policy import (  # noqa: E402
 )
 from report.daily.modules.base_module import FormatHelper  # noqa: E402
 from report.daily.modules.renderers import ScoringRenderer  # noqa: E402
+from utils.llm_request_budget import llm_request_budget  # noqa: E402
+from utils.subscription_siwc import SIWCClient  # noqa: E402
 
 
 def _score_payload(**overrides):
@@ -25,6 +32,46 @@ def _score_payload(**overrides):
     }
     payload.update(overrides)
     return json.dumps(payload)
+
+
+@contextmanager
+def _subscription_scoring_agent(*replies, maximum=5):
+    outputs = iter(replies)
+    requests = []
+
+    def dispatch(request):
+        requests.append(json.loads(request.content))
+        output = next(outputs)
+        if isinstance(output, int):
+            return httpx.Response(output, json={"error": {"message": "Synthetic provider error"}})
+        events = [
+            {"type": "response.output_text.delta", "delta": output, "sequence_number": 1},
+            {"type": "response.completed", "response": {}},
+        ]
+        wire = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=wire.encode())
+
+    client = SIWCClient(account_id="synthetic-registration")
+    model = SimpleNamespace(model_name="synthetic-review", temperature=0.3)
+    agent = AnalysisAgent.__new__(AnalysisAgent)
+    agent.model_configs = {"cheap": model}
+    agent.cheap_client = client
+    with openai.OpenAI(
+        api_key="synthetic-only",
+        base_url="https://scoring.example.test/v1",
+        max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(dispatch)),
+    ) as sdk, patch.object(client, "_token_for_run", return_value="synthetic-only"), patch.object(
+        client, "_client_for_run", return_value=sdk
+    ), patch.multiple(
+        settings,
+        SCORE_STRATEGY="legacy_weighted_keyword_v1",
+        MAX_SCORE_PER_KEYWORD=10,
+        LLM_RETRY_MAX_ATTEMPTS=maximum,
+        LLM_REQUEST_POOL_ENABLED=False,
+        TOKEN_TRACKING_ENABLED=False,
+    ), patch("tenacity.wait_exponential_jitter", return_value=lambda _: 0):
+        yield agent, requests
 
 
 class ScoringValidationTests(unittest.TestCase):
@@ -48,6 +95,150 @@ class ScoringValidationTests(unittest.TestCase):
                     self._agent_with_response(payload).score_paper_with_keywords(
                         "title", ["Alice"], "abstract", keywords
                     )
+
+    def test_invalid_score_json_logs_location_without_response_text(self):
+        response_text = "Synthetic model reply to keep out of diagnostics"
+        malformed = '{"reasoning": "' + response_text + '",\n}'
+        with self.assertRaises(json.JSONDecodeError) as expected_error:
+            json.loads(malformed)
+        agent = self._agent_with_response(malformed)
+
+        with self.assertLogs("agents.analysis_agent", "WARNING") as logs:
+            with self.assertRaises(RuntimeError) as result:
+                agent.score_paper_with_keywords(
+                    "title", ["Alice"], "abstract", {"quantum sensing": 1.0}
+                )
+
+        self.assertNotIn(response_text, "\n".join(logs.output))
+        self.assertNotIn(response_text, str(result.exception))
+        self.assertRegex(
+            str(result.exception),
+            f"无效的 JSON（第 {expected_error.exception.lineno} 行，第 {expected_error.exception.colno} 列）",
+        )
+
+    def test_score_keyword_errors_leave_model_supplied_names_out_of_diagnostics(self):
+        unexpected = "Synthetic model output"
+        payload = _score_payload(keyword_scores={"quantum sensing": 8, unexpected: 2})
+
+        with self.assertLogs("agents.analysis_agent", "WARNING") as logs:
+            with self.assertRaisesRegex(RuntimeError, "缺少关键词: noise；包含 1 个未配置关键词") as result:
+                self._agent_with_response(payload).score_paper_with_keywords(
+                    "title", ["Alice"], "abstract", {"quantum sensing": 1.0, "noise": 0.5}
+                )
+
+        self.assertNotIn(unexpected, "\n".join(logs.output))
+        self.assertNotIn(unexpected, str(result.exception))
+
+    def test_complete_score_uses_exact_json_shape_and_one_request(self):
+        keyword = '量子 "noise"'
+        scores = {"quantum sensing": 8, keyword: 2.5}
+        with _subscription_scoring_agent(_score_payload(keyword_scores=scores)) as (agent, requests):
+            result = agent.score_paper_with_keywords(
+                "title", ["Alice"], "abstract", dict.fromkeys(scores, 1),
+            )
+
+        self.assertEqual(result.keyword_scores, scores)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["text"]["format"], {"type": "json_object"})
+        instructions = requests[0]["instructions"]
+        shape = instructions.split("并将占位值替换为实际结果：\n")[1].split("\n\n要求:")[0]
+        self.assertEqual(json.loads(shape)["keyword_scores"], dict.fromkeys(scores))
+
+    def test_partial_score_completes_only_the_missing_positive_and_negative_keys(self):
+        primary = _score_payload(keyword_scores={"quantum sensing": 8})
+        supplementary = json.dumps({"keyword_scores": {"1": 2.5, "2": 4}})
+        with _subscription_scoring_agent(primary, supplementary) as (agent, requests), patch.multiple(
+            settings,
+            SCORE_STRATEGY=WEIGHTED_KEYWORD_WITH_PENALTIES_V1,
+            NEGATIVE_KEYWORDS=["quantum communication"],
+            NEGATIVE_KEYWORD_WEIGHTS={"quantum communication": 0.5},
+        ), llm_request_budget(4) as budget:
+            result = agent.score_paper_with_keywords(
+                "title", ["Alice"], "abstract", {"quantum sensing": 1, "noise": 0.5},
+            )
+            self.assertEqual((budget.used, budget.maximum), (2, 4))
+
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[1]["text"]["format"], {"type": "json_object"})
+        instructions = requests[1]["instructions"]
+        labels = instructions.split("关键词与编号：\n")[1].splitlines()[0]
+        self.assertEqual(json.loads(labels), {"1": "noise", "2": "quantum communication"})
+        shape = instructions.split("只返回 JSON 对象：\n")[1].splitlines()[0]
+        self.assertEqual(json.loads(shape), {"keyword_scores": {"1": None, "2": None}})
+        self.assertEqual(requests[0]["input"][-1]["content"], requests[1]["input"][-1]["content"])
+        self.assertEqual(result.keyword_scores, {"quantum sensing": 8, "noise": 2.5})
+        self.assertEqual(result.negative_keyword_scores, {"quantum communication": 4})
+        self.assertEqual(result.reasoning, json.loads(primary)["reasoning"])
+
+    def test_partial_score_recovers_an_omission_accompanied_by_a_rewritten_keyword(self):
+        configured = "locality-preserving multipartite purification"
+        rewritten = "locality preserving multipartite purificaton"
+        primary = _score_payload(keyword_scores={"quantum sensing": 8, rewritten: 9})
+        supplementary = json.dumps({"keyword_scores": {"1": 2.5}})
+        with _subscription_scoring_agent(primary, supplementary) as (agent, requests):
+            result = agent.score_paper_with_keywords(
+                "title", ["Alice"], "abstract", {"quantum sensing": 1, configured: 0.5},
+            )
+
+        self.assertEqual(len(requests), 2)
+        instructions = requests[1]["instructions"]
+        labels = instructions.split("关键词与编号：\n")[1].splitlines()[0]
+        self.assertEqual(json.loads(labels), {"1": configured})
+        self.assertNotIn(rewritten, instructions)
+        self.assertEqual(result.keyword_scores, {"quantum sensing": 8, configured: 2.5})
+        self.assertEqual(result.total_score, 9.25)
+
+    def test_partial_score_waits_for_stage_retry_when_no_request_budget_remains(self):
+        primary = _score_payload(keyword_scores={"quantum sensing": 8})
+        for maximum, responses in [(1, [primary]), (2, [503, primary])]:
+            with self.subTest(maximum=maximum), _subscription_scoring_agent(
+                *responses, '{"keyword_scores": {"1": 2.5}}', maximum=maximum,
+            ) as (agent, requests):
+                with self.assertRaisesRegex(RuntimeError, "缺少关键词: noise"):
+                    agent.score_paper_with_keywords(
+                        "title", ["Alice"], "abstract", {"quantum sensing": 1, "noise": 0.5},
+                    )
+            self.assertEqual(len(requests), maximum)
+
+    def test_score_with_other_invalid_fields_does_not_request_supplementary_scores(self):
+        cases = [
+            {"keyword_scores": {}},
+            {"keyword_scores": {"unrequested keyword": 2}},
+            {"keyword_scores": {"quantum sensing": 8, "noise": 2, "unrequested keyword": 1}},
+            {"keyword_scores": {"quantum sensing": 11}},
+            {"keyword_scores": {"quantum sensing": 8}, "reasoning": ""},
+            {"keyword_scores": {"quantum sensing": 8}, "tldr": ""},
+            {"keyword_scores": {"quantum sensing": 8}, "extracted_keywords": [0]},
+        ]
+        for fields in cases:
+            with self.subTest(fields=fields), _subscription_scoring_agent(
+                _score_payload(**fields), '{"keyword_scores": {"1": 2.5}}',
+            ) as (agent, requests):
+                with self.assertRaises(RuntimeError):
+                    agent.score_paper_with_keywords(
+                        "title", ["Alice"], "abstract", {"quantum sensing": 1, "noise": 0.5},
+                    )
+            self.assertEqual(len(requests), 1)
+
+    def test_bad_supplementary_score_leaves_original_paper_failed_without_more_requests(self):
+        primary = _score_payload(keyword_scores={"quantum sensing": 8})
+        foreign = "Synthetic unattested keyword"
+        for supplementary in (
+            503, '{"keyword_scores": {"1": null}}', '{"keyword_scores": {"1": 11}}',
+            json.dumps({"keyword_scores": {"1": 2.5, foreign: 3}}),
+            '{"keyword_scores": {"noise": 2.5}}',
+            '{"keyword_scores": {"1": 2.5}, "reasoning": "unrequested field"}',
+        ):
+            with self.subTest(supplementary=supplementary), _subscription_scoring_agent(
+                primary, supplementary, '{"keyword_scores": {"1": 2.5}}',
+            ) as (agent, requests), self.assertLogs("agents.analysis_agent", "WARNING") as logs:
+                with self.assertRaisesRegex(RuntimeError, "缺少关键词: noise.*关键词补评失败") as result:
+                    agent.score_paper_with_keywords(
+                        "title", ["Alice"], "abstract", {"quantum sensing": 1, "noise": 0.5},
+                    )
+            self.assertEqual(len(requests), 2)
+            self.assertNotIn(foreign, "\n".join(logs.output))
+            self.assertNotIn(foreign, str(result.exception))
 
     def test_rejects_missing_tldr_instead_of_persisting_a_placeholder(self):
         payload = _score_payload(tldr="")
@@ -249,6 +440,30 @@ class ScoringValidationTests(unittest.TestCase):
         self.assertEqual(result.relevance_score, 5.9)
         self.assertEqual(result.qualification_threshold, 6.0)
         self.assertEqual(result.core_keywords_used, ["core"])
+
+    def test_v2_accepts_call_scoped_core_keyword_sources(self):
+        payload = _score_payload(keyword_scores={"core": 5.0, "reference": 9.0})
+        with patch.object(settings, "SCORE_STRATEGY", CORE_RELEVANCE_V2), patch.object(
+            settings, "PRIMARY_KEYWORDS", ["core"]
+        ), patch.object(settings, "CORE_RELEVANCE_THRESHOLD", 6.0), patch.object(
+            settings, "CORE_KEYWORD_MIN_SCORE", 7.0
+        ), patch.object(settings, "REFERENCE_RANKING_WEIGHT", 0.5):
+            result = self._agent_with_response(payload).score_paper_with_keywords(
+                "title", ["Alice"], "abstract", {"core": 1.0, "reference": 1.0},
+                primary_keywords_override=["reference"],
+            )
+
+        self.assertTrue(result.is_qualified)
+        self.assertEqual(result.core_keywords_used, ["reference"])
+        self.assertEqual(result.relevance_score, 9.0)
+
+    def test_v2_explicitly_empty_core_sources_do_not_fall_back_to_all(self):
+        with patch.object(settings, "SCORE_STRATEGY", CORE_RELEVANCE_V2):
+            with self.assertRaisesRegex(ScoreValidationError, "至少需要启用一个"):
+                self._agent_with_response(_score_payload()).score_paper_with_keywords(
+                    "title", ["Alice"], "abstract", {"quantum sensing": 1.0, "noise": 0.5},
+                    primary_keywords_override=[],
+                )
 
     def test_v2_expert_author_cannot_qualify_zero_core_relevance(self):
         payload = _score_payload(keyword_scores={"core": 0, "reference": 10})

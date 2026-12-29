@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -288,13 +289,14 @@ class LLMResponseCompatibilityTests(unittest.TestCase):
         agent._download_and_parse_pdf = lambda _url: "paper text"
         agent._call_smart_llm = lambda _prompt, **_kwargs: '{"provider_error": "empty output"}'
 
-        self.assertIsNone(
+        with self.assertRaisesRegex(ValueError, "未包含可渲染内容") as raised:
             agent.deep_analyze(
                 "A paper",
                 "https://arxiv.org/pdf/2501.12345v1.pdf",
                 "abstract",
             )
-        )
+        from utils.llm_resilience import is_retryable_llm_error
+        self.assertTrue(is_retryable_llm_error(raised.exception))
 
     def test_deep_analysis_prompt_explicitly_describes_list_fields(self):
         agent = AnalysisAgent.__new__(AnalysisAgent)
@@ -335,6 +337,17 @@ class LLMResponseCompatibilityTests(unittest.TestCase):
         self.assertIn('"innovations": ["...", "..."]', system_prompts[0])
         self.assertIn("论文内容", prompts[0])
 
+
+
+    def test_clean_json_string_escapes_latex_u_commands_while_preserving_unicode(self):
+        agent = AnalysisAgent.__new__(AnalysisAgent)
+        bs = chr(92)
+        raw = '{"formula": "' + bs + 'underline{x} + ' + bs + 'uparrow + ' + bs + 'u03b1"}'
+        cleaned = agent._clean_json_string(raw)
+        parsed = json.loads(cleaned)
+        self.assertEqual(parsed["formula"], bs + "underline{x} + " + bs + "uparrow + \u03b1")
+        from utils.llm_resilience import is_retryable_llm_error
+        self.assertFalse(is_retryable_llm_error(KeyboardInterrupt()))
 
 if __name__ == "__main__":
     unittest.main()

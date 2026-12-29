@@ -2,13 +2,20 @@ import fitz  # pymupdf
 import logging
 import json
 import hashlib
+import os
+import tempfile
+from copy import deepcopy
 from pathlib import Path
-from typing import Dict, Set, List, Optional
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
 from config import settings
 from utils.llm_request_pool import call_chat_completion
+from utils.llm_parameters import call_with_adaptive_parameters
 from utils.llm_resilience import build_llm_client
-from utils.llm_health import LLMHealthRecorder
+from utils.llm_model_identity import freeze_model_config, model_cache_identity
+from utils.llm_health import LLMHealthRecorder, record_llm_health
 from utils.llm_usage import record_token_usage as record_llm_token_usage
+from utils.webui_trigger import sanitize_task_error_summary
 from difflib import SequenceMatcher
 
 logger = logging.getLogger(__name__)
@@ -30,8 +37,10 @@ class KeywordAgent:
 
     def __init__(self, health_recorder: Optional[LLMHealthRecorder] = None):
         # 初始化低成本LLM客户端
+        self.model_config = freeze_model_config(settings.CHEAP_LLM)
         self.client = build_llm_client(
-            settings.CHEAP_LLM.api_key, settings.CHEAP_LLM.base_url
+            self.model_config.api_key, self.model_config.base_url,
+            model_config=self.model_config,
         )
 
         # 缓存文件路径
@@ -43,7 +52,10 @@ class KeywordAgent:
     ) -> None:
         recorder = getattr(self, "_health_recorder", None)
         if recorder is not None:
-            recorder("cheap", settings.CHEAP_LLM.model_name, success, error)
+            record_llm_health(
+                recorder, "cheap", self.model_config.model_name, success, error,
+                model_config=self.model_config, client=self.client,
+            )
 
     def set_health_recorder(self, health_recorder: Optional[LLMHealthRecorder]) -> None:
         """Attach optional passive observability after agent construction."""
@@ -74,23 +86,31 @@ class KeywordAgent:
             dict: 缓存数据，格式：
             {
                 "pdf_hashes": {"filename": "hash_value"},
+                "pdf_extraction_fingerprints": {"filename": "contract_hash"},
+                "pdf_keyword_tiers": {"filename": {"high_importance": ["term"], ...}},
                 "pdf_keywords": {"filename": {"keyword": weight}},
                 "keywords": {"keyword": weight}  # 兼容旧版本
             }
         """
+        empty = {
+            "pdf_hashes": {}, "pdf_extraction_fingerprints": {},
+            "pdf_keyword_tiers": {}, "pdf_keywords": {}, "keywords": {},
+        }
         if not self.cache_file.exists():
-            return {"pdf_hashes": {}, "pdf_keywords": {}, "keywords": {}}
+            return empty
 
         try:
             with open(self.cache_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                # 兼容旧版本缓存格式
-                if "pdf_keywords" not in data:
-                    data["pdf_keywords"] = {}
+                if not isinstance(data, dict):
+                    raise ValueError("关键词缓存必须是 JSON 对象")
+                for key in empty:
+                    if not isinstance(data.get(key), dict):
+                        data[key] = {}
                 return data
         except Exception as e:
-            logger.warning(f"加载缓存失败: {e}，将重新提取")
-            return {"pdf_hashes": {}, "pdf_keywords": {}, "keywords": {}}
+            logger.warning("加载缓存失败: %s，将重新提取", sanitize_task_error_summary(e))
+            return empty
 
     def _save_cache(self, cache_data: Dict):
         """
@@ -99,13 +119,28 @@ class KeywordAgent:
         参数:
             cache_data: 要保存的缓存数据
         """
+        temporary_path = None
         try:
             self.cache_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.cache_file, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.cache_file.parent,
+                prefix=f".{self.cache_file.name}.", suffix=".tmp", delete=False,
+            ) as f:
+                temporary_path = Path(f.name)
                 json.dump(cache_data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary_path, self.cache_file)
             logger.info(f"关键词缓存已保存到 {self.cache_file}")
+            return True
         except Exception as e:
-            logger.error(f"保存缓存失败: {e}")
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("无法清理关键词缓存临时文件")
+            logger.error("保存关键词检查点失败: %s", sanitize_task_error_summary(e))
+            return False
 
     def _calculate_similarity(self, str1: str, str2: str) -> float:
         """
@@ -144,8 +179,9 @@ class KeywordAgent:
 
         threshold = settings.SIMILARITY_THRESHOLD
         keywords_list = list(keywords_dict.items())
-        # 按权重降序排序，优先保留高权重关键词
-        keywords_list.sort(key=lambda x: x[1], reverse=True)
+        # Prefer higher weights, then a stable spelling order. Equal-weight
+        # fuzzy matches must not depend on filesystem or hash-seed order.
+        keywords_list.sort(key=lambda item: (-item[1], item[0].casefold(), item[0]))
 
         deduplicated = {}
         removed_count = 0
@@ -197,104 +233,10 @@ class KeywordAgent:
             logger.error(f"PDF无法读取 {pdf_path}: {e}")
             return ""
 
-    def generate_weighted_keywords(self) -> Dict[str, float]:
-        """
-        从参考PDF中提取带权重的关键词字典（支持缓存、增量更新和PDF删除检测）。
-
-        流程:
-        1. 加载缓存，检查哪些PDF是新增的、修改的或删除的
-        2. 删除已删除PDF对应的关键词
-        3. 只对新增PDF使用LLM提取关键词
-        4. 合并所有现存PDF的关键词并去重
-        5. 根据重要性分配不同权重
-        6. 保存缓存供下次使用
-
-        返回值:
-            Dict[str, float]: 关键词-权重字典，例如 {"quantum computing": 0.8, "qubit": 0.5}
-
-        降级策略:
-            - 如果未启用reference提取，则返回空字典
-            - 如果没有找到参考PDF，则返回空字典
-            - 如果LLM调用失败，则返回缓存的关键词
-        """
-        # 检查是否启用reference关键词提取
-        if not settings.ENABLE_REFERENCE_EXTRACTION:
-            logger.info("Reference关键词提取未启用，跳过。")
-            return {}
-
-        pdf_files = list(settings.REF_PDF_DIR.glob("*.pdf"))
-
-        if not pdf_files:
-            logger.warning("未找到参考PDF。无法提取reference关键词。")
-            return {}
-
-        logger.info(f"发现 {len(pdf_files)} 个参考PDF。正在检查缓存...")
-
-        # 加载缓存
-        cache = self._load_cache()
-        cached_hashes = cache.get("pdf_hashes", {})
-        cached_pdf_keywords = cache.get("pdf_keywords", {})
-
-        # 当前PDF文件名集合
-        current_pdf_names = {pdf.name for pdf in pdf_files}
-        cached_pdf_names = set(cached_hashes.keys())
-
-        # 检测删除的PDF
-        deleted_pdfs = cached_pdf_names - current_pdf_names
-        if deleted_pdfs:
-            logger.info(f"检测到 {len(deleted_pdfs)} 个PDF已被删除:")
-            for pdf_name in deleted_pdfs:
-                removed_keywords = cached_pdf_keywords.get(pdf_name, {})
-                logger.info(f"  - {pdf_name} (包含 {len(removed_keywords)} 个关键词)")
-                # 从缓存中删除
-                cached_hashes.pop(pdf_name, None)
-                cached_pdf_keywords.pop(pdf_name, None)
-
-        # 检测新增或修改的PDF
-        new_pdfs = []
-        current_hashes = {}
-
-        for pdf in pdf_files:
-            pdf_hash = self._calculate_pdf_hash(pdf)
-            current_hashes[pdf.name] = pdf_hash
-
-            # 如果PDF不在缓存中，或哈希值变化了，则视为新PDF
-            if pdf.name not in cached_hashes or cached_hashes[pdf.name] != pdf_hash:
-                new_pdfs.append(pdf)
-
-        # 如果没有新增PDF且没有删除PDF，直接返回缓存
-        if not new_pdfs and not deleted_pdfs:
-            logger.info("所有PDF均已缓存，无需重新处理。")
-            # 从所有PDF的关键词合并生成最终关键词
-            merged_keywords = {}
-            for pdf_name in current_pdf_names:
-                pdf_keywords = cached_pdf_keywords.get(pdf_name, {})
-                for kw, weight in pdf_keywords.items():
-                    if kw in merged_keywords:
-                        merged_keywords[kw] = max(merged_keywords[kw], weight)
-                    else:
-                        merged_keywords[kw] = weight
-            logger.info(f"缓存的关键词数量: {len(merged_keywords)} 个")
-            return merged_keywords
-
-        if deleted_pdfs:
-            logger.info(f"由于PDF删除，需要重新生成关键词集合")
-
-        if new_pdfs:
-            logger.info(f"检测到 {len(new_pdfs)} 个新增/修改的PDF，需要提取关键词")
-
-            # 聚合简化的文本上下文（限制总长度以避免令牌溢出）
-            context_text = ""
-            # 最多分析5个新PDF以节省时间和成本
-            for pdf in new_pdfs[:5]:
-                context_text += (
-                    f"---\n论文: {pdf.name}\n{self._extract_text_from_pdf(pdf)[:2000]}\n"
-                )
-                logger.info(f"  提取文本: {pdf.name}")
-
-            # Keep reusable extraction instructions before changing PDF
-            # excerpts so compatible providers can reuse their prefix cache.
-            system_prompt = f"""你是一名研究助理。基于用户提供的学术论文摘录，提取真正核心的技术概念和术语。
+    @staticmethod
+    def _reference_system_prompt() -> str:
+        # This prefix is identical for every PDF in one extraction contract.
+        return f"""你是一名研究助理。基于用户提供的学术论文摘录，提取真正核心的技术概念和术语。
 
 研究背景:
 {settings.RESEARCH_CONTEXT if settings.RESEARCH_CONTEXT else "通用学术研究"}
@@ -327,124 +269,242 @@ class KeywordAgent:
   "low_importance": []
 }}
 """
-            prompt = f"""论文摘录:
-{context_text}"""
 
-            try:
-                response = call_chat_completion(
-                    self.client,
-                    model=settings.CHEAP_LLM.model_name,
-                    messages=[
+    def _reference_extraction_fingerprint(self, system_prompt: str) -> str:
+        contract = {
+            "version": 2,
+            "model": model_cache_identity(self.model_config, 0.3),
+            "system_prompt": system_prompt,
+            "pdf_pages": 2,
+            "excerpt_characters": 2000,
+        }
+        return hashlib.sha256(
+            json.dumps(contract, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+    @staticmethod
+    def _validate_keyword_tiers(data) -> Dict[str, List[str]]:
+        """An explicitly empty tier is valid; missing or malformed output is not."""
+        if not isinstance(data, dict):
+            raise ValueError("参考关键词结果必须是 JSON 对象")
+        result = {}
+        for tier in ("high_importance", "medium_importance", "low_importance"):
+            terms = data.get(tier)
+            if not isinstance(terms, list) or any(
+                not isinstance(term, str) or not term.strip() for term in terms
+            ):
+                raise ValueError("参考关键词结果必须包含三个有效的术语数组")
+            result[tier] = [term.strip() for term in terms]
+        return result
+
+    @staticmethod
+    def _weight_keyword_tiers(tiers: Dict[str, List[str]]) -> Dict[str, float]:
+        """Weights are local policy and never require a model to repeat extraction."""
+        weighted = {}
+        for tier, count, weight in (
+            ("high_importance", settings.REFERENCE_COUNT_HIGH, settings.REFERENCE_WEIGHT_HIGH),
+            ("medium_importance", settings.REFERENCE_COUNT_MEDIUM, settings.REFERENCE_WEIGHT_MEDIUM),
+            ("low_importance", settings.REFERENCE_COUNT_LOW, settings.REFERENCE_WEIGHT_LOW),
+        ):
+            for term in tiers[tier][:count]:
+                weighted[term] = max(weighted.get(term, weight), weight)
+        return dict(sorted(weighted.items(), key=lambda item: (-item[1], item[0].casefold(), item[0])))
+
+    def _extract_pdf_keyword_tiers(
+        self, filename: str, text: str, system_prompt: str
+    ) -> Dict[str, List[str]]:
+        prompt = "论文摘录:\n" + json.dumps(
+            {"filename": filename, "excerpt": text}, ensure_ascii=False
+        )
+        model = self.model_config
+        try:
+            response = call_with_adaptive_parameters(
+                lambda **kwargs: call_chat_completion(self.client, **kwargs),
+                model_name=model.model_name,
+                base_url=model.base_url,
+                endpoint="chat_completions",
+                parameter_mode=model.parameter_mode,
+                temperature=0.3,
+                reasoning_effort=model.reasoning_effort,
+                extra={
+                    "model": model.model_name,
+                    "messages": [
                         {"role": "system", "content": system_prompt.strip()},
                         {"role": "user", "content": prompt},
                     ],
-                    temperature=0.3,
-                    response_format={"type": "json_object"},
+                    "response_format": {"type": "json_object"},
+                },
+                log=logger,
+            )
+            usage = getattr(response, "usage", None)
+            if settings.TOKEN_TRACKING_ENABLED and usage:
+                record_llm_token_usage(model.model_name, usage, len(system_prompt + prompt) // 4)
+            content = response.choices[0].message.content
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("参考关键词模型未返回可用正文")
+            if "```json" in content:
+                content = content.split("```json")[1].split("```")[0].strip()
+            elif "```" in content:
+                content = content.split("```")[1].split("```")[0].strip()
+            tiers = self._validate_keyword_tiers(json.loads(content))
+        except Exception as exc:
+            self._record_llm_health(False, exc)
+            raise
+        self._record_llm_health(True)
+        return tiers
+
+    def generate_weighted_keywords(self, *, force_enabled: Optional[bool] = None) -> Dict[str, float]:
+        """Extract each PDF independently and checkpoint only completed work.
+
+        Changed files and extraction contracts are retried; deleted files and
+        stale results stop contributing. Importance tiers are retained so a
+        weight or similarity-policy change can be applied without an LLM call.
+        """
+        self._prepared_reference_cache = None
+        reference_enabled = (
+            settings.ENABLE_REFERENCE_EXTRACTION
+            if force_enabled is None
+            else bool(force_enabled)
+        )
+        if not reference_enabled:
+            logger.info("Reference关键词提取未启用，跳过。")
+            return {}
+        max_keywords = settings.MAX_REFERENCE_KEYWORDS
+        if isinstance(max_keywords, bool) or not isinstance(max_keywords, int) or max_keywords < 1:
+            raise ValueError("参考关键词数量上限必须是正整数")
+
+        pdf_files = sorted(
+            settings.REF_PDF_DIR.glob("*.pdf"), key=lambda path: (path.name.casefold(), path.name)
+        )
+        current_pdf_names = [pdf.name for pdf in pdf_files]
+        current_hashes = {pdf.name: self._calculate_pdf_hash(pdf) for pdf in pdf_files}
+        logger.info("发现 %s 个参考PDF，正在检查逐文件提取缓存...", len(pdf_files))
+        cache = self._load_cache()
+        previous_checkpoint = deepcopy(cache)
+        cache["schema_version"] = 2
+        cached_hashes = cache["pdf_hashes"]
+        cached_fingerprints = cache["pdf_extraction_fingerprints"]
+        cached_tiers = cache["pdf_keyword_tiers"]
+        system_prompt = self._reference_system_prompt()
+        fingerprint = self._reference_extraction_fingerprint(system_prompt)
+
+        # Legacy weighted-only caches cannot prove which document/contract
+        # produced a term. Invalidate those entries once instead of marking
+        # never-extracted or failed documents as complete again.
+        cached_names = set(cached_hashes) | set(cached_fingerprints) | set(cached_tiers)
+        for filename in cached_names:
+            valid = bool(current_hashes.get(filename)) and (
+                cached_hashes.get(filename) == current_hashes[filename]
+                and cached_fingerprints.get(filename) == fingerprint
+            )
+            if valid:
+                try:
+                    cached_tiers[filename] = self._validate_keyword_tiers(cached_tiers.get(filename))
+                except ValueError:
+                    valid = False
+            if not valid:
+                cached_hashes.pop(filename, None)
+                cached_fingerprints.pop(filename, None)
+                cached_tiers.pop(filename, None)
+
+        def checkpoint(*, aggregate=False):
+            nonlocal previous_checkpoint
+            if aggregate:
+                pdf_keywords = {}
+                merged = {}
+                for filename in current_pdf_names:
+                    if filename not in cached_tiers:
+                        continue
+                    terms = self._weight_keyword_tiers(cached_tiers[filename])
+                    pdf_keywords[filename] = terms
+                    for term, weight in terms.items():
+                        merged[term] = max(merged.get(term, weight), weight)
+                cache["pdf_keywords"] = pdf_keywords
+                deduplicated = self._deduplicate_keywords(merged)
+                # This cap is a local aggregation policy. Keep all per-PDF
+                # tiers so increasing it can reveal cached terms immediately.
+                cache["keywords"] = dict(list(deduplicated.items())[:max_keywords])
+            if cache != previous_checkpoint and self._save_cache(cache):
+                previous_checkpoint = deepcopy(cache)
+
+        # Persist removals and invalidation even if the next model call is
+        # interrupted. Successful per-file checkpoints then accumulate safely.
+        checkpoint(aggregate=True)
+        pending = [pdf for pdf in pdf_files if pdf.name not in cached_hashes]
+        logger.info("参考PDF缓存命中 %s/%s，待提取 %s 份", len(cached_hashes), len(pdf_files), len(pending))
+        failures = 0
+        for index, pdf in enumerate(pending, 1):
+            stage = "PDF读取"
+            logger.info("参考PDF提取 %s/%s: %s", index, len(pending), pdf.name)
+            try:
+                if not current_hashes[pdf.name]:
+                    raise ValueError("无法读取 PDF 内容哈希")
+                excerpt = self._extract_text_from_pdf(pdf)[:2000].strip()
+                if not excerpt:
+                    raise ValueError("PDF 前两页没有可提取的文本")
+                stage = "关键词提取"
+                tiers = self._extract_pdf_keyword_tiers(pdf.name, excerpt, system_prompt)
+                cached_tiers[pdf.name] = tiers
+                cached_hashes[pdf.name] = current_hashes[pdf.name]
+                cached_fingerprints[pdf.name] = fingerprint
+                cache["pdf_keywords"][pdf.name] = self._weight_keyword_tiers(tiers)
+                # Persist the document immediately; expensive fuzzy merging
+                # runs once after extraction (or at the start of a resumed run).
+                checkpoint()
+            except Exception as exc:
+                failures += 1
+                logger.warning(
+                    "参考PDF%s失败 [%s]: %s；下次运行将重试",
+                    stage, pdf.name, sanitize_task_error_summary(exc),
                 )
-                usage = getattr(response, "usage", None)
-                if settings.TOKEN_TRACKING_ENABLED and usage:
-                    record_llm_token_usage(
-                        settings.CHEAP_LLM.model_name,
-                        usage,
-                        len(system_prompt + prompt) // 4,
-                    )
-                content = response.choices[0].message.content
 
-                # 处理可能的非标准JSON输出包装（去除 markdown 代码块）
-                if "```json" in content:
-                    content = content.split("```json")[1].split("```")[0].strip()
-                elif "```" in content:
-                    content = content.split("```")[1].split("```")[0].strip()
+        checkpoint(aggregate=True)
+        if failures:
+            logger.warning(
+                "参考PDF关键词准备部分完成：%s/%s 份可用，%s 份待重试",
+                len(cached_hashes), len(pdf_files), failures,
+            )
+        else:
+            logger.info(
+                "参考PDF关键词准备完成：%s 份，%s 个关键词（数量上限 %s）",
+                len(pdf_files), len(cache["keywords"]), max_keywords,
+            )
+        # Daily research mirrors this same snapshot into SQLite immediately
+        # after preparation. Do not issue a second failed LLM request merely
+        # because the optional library mirror consumes the prepared result.
+        self._prepared_reference_cache = deepcopy(cache)
+        return cache["keywords"]
 
-                data = json.loads(content)
-
-                # 构建新提取的关键词字典
-                new_keywords = {}
-
-                # 添加高重要性关键词
-                high_keywords = data.get("high_importance", [])
-                for kw in high_keywords[: settings.REFERENCE_COUNT_HIGH]:
-                    new_keywords[kw] = settings.REFERENCE_WEIGHT_HIGH
-
-                # 添加中重要性关键词
-                medium_keywords = data.get("medium_importance", [])
-                for kw in medium_keywords[: settings.REFERENCE_COUNT_MEDIUM]:
-                    new_keywords[kw] = settings.REFERENCE_WEIGHT_MEDIUM
-
-                # 添加低重要性关键词
-                low_keywords = data.get("low_importance", [])
-                for kw in low_keywords[: settings.REFERENCE_COUNT_LOW]:
-                    new_keywords[kw] = settings.REFERENCE_WEIGHT_LOW
-
-                logger.info(f"从新PDF中提取了 {len(new_keywords)} 个新关键词:")
-                logger.info(
-                    f"  高权重({settings.REFERENCE_WEIGHT_HIGH}): {len(high_keywords[:settings.REFERENCE_COUNT_HIGH])} 个"
-                )
-                logger.info(
-                    f"  中权重({settings.REFERENCE_WEIGHT_MEDIUM}): {len(medium_keywords[:settings.REFERENCE_COUNT_MEDIUM])} 个"
-                )
-                logger.info(
-                    f"  低权重({settings.REFERENCE_WEIGHT_LOW}): {len(low_keywords[:settings.REFERENCE_COUNT_LOW])} 个"
-                )
-
-                # 只为实际分析过的PDF保存其关键词
-                for pdf in new_pdfs[:5]:
-                    cached_pdf_keywords[pdf.name] = new_keywords.copy()
-
-                self._record_llm_health(True)
-
-            except Exception as e:
-                self._record_llm_health(False, e)
-                logger.error(f"通过LLM提取关键词失败: {e}")
-                import traceback
-
-                traceback.print_exc()
-                logger.info("继续使用现有缓存的关键词")
-
-        # 从所有现存PDF的关键词合并生成最终关键词
-        merged_keywords = {}
-        for pdf_name in current_pdf_names:
-            pdf_keywords = cached_pdf_keywords.get(pdf_name, {})
-            for kw, weight in pdf_keywords.items():
-                # 如果关键词已存在，保留更高的权重
-                if kw in merged_keywords:
-                    merged_keywords[kw] = max(merged_keywords[kw], weight)
-                else:
-                    merged_keywords[kw] = weight
-
-        logger.info(f"合并后关键词总数: {len(merged_keywords)} 个")
-
-        # 去除相似关键词
-        deduplicated_keywords = self._deduplicate_keywords(merged_keywords)
-        logger.info(f"去重后关键词总数: {len(deduplicated_keywords)} 个")
-
-        # 保存缓存
-        cache_data = {
-            "pdf_hashes": current_hashes,
-            "pdf_keywords": cached_pdf_keywords,
-            "keywords": deduplicated_keywords,  # 保留用于向后兼容
-        }
-        self._save_cache(cache_data)
-
-        return deduplicated_keywords
-
-    def get_all_keywords(self) -> Dict[str, float]:
+    def get_all_keywords(
+        self,
+        *,
+        use_manual_source: bool = True,
+        use_reference_source: Optional[bool] = None,
+    ) -> Dict[str, float]:
         """
         获取所有关键词（主要关键词 + reference关键词）的合并字典。
 
         返回值:
             Dict[str, float]: 合并后的关键词-权重字典
         """
-        # 从配置获取主要关键词
-        all_keywords = settings.get_merged_keywords()
+        # Source toggles are call-scoped. Do not mutate global settings while a
+        # concurrent run or WebUI request may be reading them.
+        all_keywords = (
+            settings.get_merged_keywords() if use_manual_source else {}
+        )
 
         # 关闭时连缓存读取/合并都不进行。这样旧的关键词缓存仍可在以后
         # 重新启用时复用，但不会影响当前这次研究的评分或排序。
-        if settings.ENABLE_REFERENCE_EXTRACTION:
-            reference_keywords = self.generate_weighted_keywords()
+        use_reference = (
+            settings.ENABLE_REFERENCE_EXTRACTION
+            if use_reference_source is None
+            else bool(use_reference_source)
+        )
+        if use_reference:
+            reference_keywords = self.generate_weighted_keywords(force_enabled=True)
         else:
             reference_keywords = {}
-            logger.info("Reference关键词提取已关闭；仅使用主要关键词。")
+            logger.info("Reference 关键词来源已关闭。")
 
         # 合并（主要关键词优先，不会被覆盖）
         negative_keys = set()
@@ -462,3 +522,125 @@ class KeywordAgent:
         logger.info(f"总权重: {sum(all_keywords.values()):.2f}")
 
         return all_keywords
+
+    def sync_keyword_library(self, store, *, include_reference: bool = True) -> Dict[str, Dict]:
+        """Mirror direct and reference keyword inputs into the source-aware store.
+
+        This is an explicit integration hook for the daily-run coordinator. It
+        is separate from ``get_all_keywords`` so legacy scoring remains
+        unchanged until a caller opts into source toggles and ranking policy.
+        """
+        result: Dict[str, Dict] = {}
+        manual = settings.get_merged_keywords()
+        manual_items = [{
+                "item_key": "configured-keywords",
+                "fingerprint": hashlib.sha256(
+                    json.dumps(manual, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                ).hexdigest(),
+                "metadata": {"kind": "direct_configuration"},
+                "terms": [
+                    {"term": term, "term_type": "keyword", "weight": weight}
+                    for term, weight in manual.items()
+                ],
+            }] if manual else []
+        result["manual"] = self._replace_keyword_source_if_changed(
+            store, "manual", "global", manual_items
+        )
+
+        if not include_reference:
+            result["reference"] = {"source": "reference", "items": 0, "terms": 0, "skipped": True}
+            return result
+
+        cache = getattr(self, "_prepared_reference_cache", None)
+        if cache is None:
+            self.generate_weighted_keywords(force_enabled=True)
+            cache = self._prepared_reference_cache
+        self._prepared_reference_cache = None
+        if cache is None:
+            cache = self._load_cache()
+        cached_pdf_keywords = cache.get("pdf_keywords", {})
+        cached_hashes = cache.get("pdf_hashes", {})
+        pdf_files = {path.name: path for path in settings.REF_PDF_DIR.glob("*.pdf")}
+        reference_items = []
+        for filename, path in sorted(pdf_files.items()):
+            terms = cached_pdf_keywords.get(filename, {})
+            if not isinstance(terms, dict):
+                terms = {}
+            observed_at = None
+            try:
+                observed_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+            except OSError:
+                pass
+            pdf_fingerprint = str(cached_hashes.get(filename) or self._calculate_pdf_hash(path))
+            term_rows = [
+                {"term": term, "term_type": "keyword", "weight": weight}
+                for term, weight in terms.items()
+                if isinstance(term, str) and isinstance(weight, (int, float))
+            ]
+            fingerprint = hashlib.sha256(
+                json.dumps(
+                    {"pdf": pdf_fingerprint, "terms": term_rows},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
+            reference_items.append({
+                "item_key": filename,
+                "fingerprint": fingerprint,
+                "observed_at": observed_at,
+                "metadata": {"filename": filename},
+                "terms": term_rows,
+            })
+        result["reference"] = self._replace_keyword_source_if_changed(
+            store, "reference", "reference-pdfs", reference_items
+        )
+        return result
+
+    @staticmethod
+    def _replace_keyword_source_if_changed(store, source: str, scope_key: str, items: List[Dict]) -> Dict:
+        """Avoid rewriting a whole source snapshot when its effective rows match."""
+        existing = {
+            item["item_key"]: item
+            for item in store.get_keyword_library_snapshot(source, scope_key)
+        }
+
+        def normalized_terms(rows):
+            result = {}
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                term = str(row.get("term") or "").strip()
+                term_type = str(row.get("term_type") or "keyword")
+                if not term:
+                    continue
+                key = (term.casefold(), term_type)
+                result[key] = (
+                    term,
+                    float(row.get("weight", 1.0)),
+                    row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
+                )
+            return result
+
+        unchanged = len(existing) == len(items)
+        if unchanged:
+            for item in items:
+                previous = existing.get(item["item_key"])
+                if previous is None or any(
+                    previous.get(field) != item.get(field)
+                    for field in ("fingerprint", "observed_at", "metadata")
+                ) or normalized_terms(previous.get("terms")) != normalized_terms(item.get("terms")):
+                    unchanged = False
+                    break
+        if unchanged:
+            term_count = sum(len(item.get("terms") or []) for item in items)
+            return {
+                "source": source,
+                "scope_key": scope_key,
+                "items": len(items),
+                "terms": term_count,
+                "updated": False,
+            }
+        return {
+            **store.replace_keyword_library_snapshot(source, scope_key, items),
+            "updated": True,
+        }

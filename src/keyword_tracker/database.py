@@ -8,6 +8,7 @@ trend charts and for normalized aliases which cannot be reconstructed from an
 HTML report alone.
 """
 
+from contextlib import contextmanager
 import sqlite3
 import logging
 from pathlib import Path
@@ -123,12 +124,17 @@ class KeywordDatabase:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_tables()
 
-    def _get_connection(self) -> sqlite3.Connection:
-        """获取数据库连接（使用 WAL 模式以支持并发读写）"""
+    @contextmanager
+    def _get_connection(self):
+        """获取数据库连接并在事务提交/回滚后关闭连接（使用 WAL 模式支持并发读写）。"""
         conn = sqlite3.connect(self.db_path, timeout=30)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _ensure_tables(self) -> None:
         """创建派生表（如不存在；与论文库表共存于同一文件）"""

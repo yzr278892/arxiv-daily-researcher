@@ -42,6 +42,11 @@ concurrency:
 jobs:
   trend-research:
     runs-on: ubuntu-latest
+    # Optional shared collector; values enter the process environment without
+    # being interpolated into a shell script or written into the dotenv file.
+    env:
+      ARXIV_COLLECTOR_URL: ${{ vars.ARXIV_COLLECTOR_URL || secrets.ARXIV_COLLECTOR_URL }}
+      ARXIV_COLLECTOR_TOKEN: ${{ secrets.ARXIV_COLLECTOR_TOKEN }}
     timeout-minutes: 90
 
     steps:
@@ -58,42 +63,14 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements-core.txt
 
-      - name: Create .env from secrets
-        run: |
-          cat > .env << 'ENVEOF'
-          CHEAP_LLM__API_KEY=${{ secrets.CHEAP_LLM_API_KEY }}
-          CHEAP_LLM__BASE_URL=${{ secrets.CHEAP_LLM_BASE_URL }}
-          CHEAP_LLM__MODEL_NAME=${{ secrets.CHEAP_LLM_MODEL_NAME }}
-          CHEAP_LLM__TEMPERATURE=${{ secrets.CHEAP_LLM_TEMPERATURE }}
-          SMART_LLM__API_KEY=${{ secrets.SMART_LLM_API_KEY }}
-          SMART_LLM__BASE_URL=${{ secrets.SMART_LLM_BASE_URL }}
-          SMART_LLM__MODEL_NAME=${{ secrets.SMART_LLM_MODEL_NAME }}
-          SMART_LLM__TEMPERATURE=${{ secrets.SMART_LLM_TEMPERATURE }}
-          OPENALEX_API_KEY=${{ secrets.OPENALEX_API_KEY }}
-          SEMANTIC_SCHOLAR_API_KEY=${{ secrets.SEMANTIC_SCHOLAR_API_KEY }}
-          ENABLE_NOTIFICATIONS=${{ secrets.ENABLE_NOTIFICATIONS }}
-          SMTP_HOST=${{ secrets.SMTP_HOST }}
-          SMTP_PORT=${{ secrets.SMTP_PORT }}
-          SMTP_USER=${{ secrets.SMTP_USER }}
-          SMTP_PASSWORD=${{ secrets.SMTP_PASSWORD }}
-          SMTP_FROM=${{ secrets.SMTP_FROM }}
-          SMTP_TO=${{ secrets.SMTP_TO }}
-          WECHAT_WEBHOOK_URL=${{ secrets.WECHAT_WEBHOOK_URL }}
-          DINGTALK_WEBHOOK_URL=${{ secrets.DINGTALK_WEBHOOK_URL }}
-          DINGTALK_SECRET=${{ secrets.DINGTALK_SECRET }}
-          TELEGRAM_BOT_TOKEN=${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID=${{ secrets.TELEGRAM_CHAT_ID }}
-          SLACK_WEBHOOK_URL=${{ secrets.SLACK_WEBHOOK_URL }}
-          GENERIC_WEBHOOK_URL=${{ secrets.GENERIC_WEBHOOK_URL }}
-          ENVEOF
-
       - name: Restore persisted SQLite state
         uses: actions/cache/restore@v4
         with:
           path: |
             data/keywords/
             data/daily_research/
-          key: research-state-${{ github.run_id }}
+            data/arxiv/
+          key: research-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             research-state-
 
@@ -101,12 +78,22 @@ jobs:
         run: |
           mkdir -p data/reports/trend_research/markdown \
                    data/reports/trend_research/html \
-                   data/keywords data/daily_research data/run logs
+                   data/keywords data/daily_research data/arxiv data/run logs
 
       - name: Run trend research
         run: |
           python - << 'PYEOF'
           import os, subprocess, sys, shlex
+
+          # An unset Actions Secret is an empty string. Preserve the app's
+          # defaults for optional settings where an empty string is invalid.
+          for name in (
+              "CHEAP_LLM__BASE_URL", "CHEAP_LLM__MODEL_NAME", "CHEAP_LLM__TEMPERATURE",
+              "SMART_LLM__BASE_URL", "SMART_LLM__MODEL_NAME", "SMART_LLM__TEMPERATURE",
+              "ENABLE_NOTIFICATIONS", "SMTP_PORT",
+          ):
+              if os.environ.get(name) == "":
+                  del os.environ[name]
 
           # 使用 shlex.split 正确处理含空格的引号关键词
           # 例：输入 '"reduction map" entanglement' → ['reduction map', 'entanglement']
@@ -141,6 +128,30 @@ jobs:
           INPUT_CATEGORIES: ${{ inputs.categories }}
           INPUT_SORT_ORDER: ${{ inputs.sort_order }}
           INPUT_MAX_RESULTS: ${{ inputs.max_results }}
+          CHEAP_LLM__API_KEY: ${{ secrets.CHEAP_LLM_API_KEY }}
+          CHEAP_LLM__BASE_URL: ${{ secrets.CHEAP_LLM_BASE_URL }}
+          CHEAP_LLM__MODEL_NAME: ${{ secrets.CHEAP_LLM_MODEL_NAME }}
+          CHEAP_LLM__TEMPERATURE: ${{ secrets.CHEAP_LLM_TEMPERATURE }}
+          SMART_LLM__API_KEY: ${{ secrets.SMART_LLM_API_KEY }}
+          SMART_LLM__BASE_URL: ${{ secrets.SMART_LLM_BASE_URL }}
+          SMART_LLM__MODEL_NAME: ${{ secrets.SMART_LLM_MODEL_NAME }}
+          SMART_LLM__TEMPERATURE: ${{ secrets.SMART_LLM_TEMPERATURE }}
+          OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
+          SEMANTIC_SCHOLAR_API_KEY: ${{ secrets.SEMANTIC_SCHOLAR_API_KEY }}
+          ENABLE_NOTIFICATIONS: ${{ secrets.ENABLE_NOTIFICATIONS }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          SMTP_TO: ${{ secrets.SMTP_TO }}
+          WECHAT_WEBHOOK_URL: ${{ secrets.WECHAT_WEBHOOK_URL }}
+          DINGTALK_WEBHOOK_URL: ${{ secrets.DINGTALK_WEBHOOK_URL }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
 
       - name: Upload reports as artifacts
         if: always()
@@ -159,4 +170,5 @@ jobs:
           path: |
             data/keywords/
             data/daily_research/
-          key: research-state-${{ github.run_id }}
+            data/arxiv/
+          key: research-state-${{ github.run_id }}-${{ github.run_attempt }}

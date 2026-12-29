@@ -180,5 +180,23 @@ class BatchEnrichmentTests(unittest.TestCase):
         self.assertIsNone(result["10.1/0"])
         self.assertEqual(result["10.1/599"]["tldr"], "second")
 
+
+    def test_doi_special_characters_are_url_encoded_in_path(self):
+        enricher = SemanticScholarEnricher()
+        self.addCleanup(enricher.close)
+        seen_urls = []
+
+        def fake_get(url, params, timeout=10):
+            seen_urls.append(url)
+            return _Response({"tldr": {"text": "Encoded OK"}})
+
+        enricher._api_get = fake_get
+        doi = "10.1002/(SICI)1097-0258#frag?q=1%20"
+        self.assertEqual(enricher.get_tldr(doi), "Encoded OK")
+        self.assertEqual(len(seen_urls), 1)
+        self.assertNotIn("#", seen_urls[0])
+        self.assertNotIn("?", seen_urls[0])
+        self.assertIn("%23frag%3Fq%3D1%2520", seen_urls[0])
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,9 @@
 {
+  // LLM provider metadata and role selections are managed by WebUI → API.
+  // null keeps existing CHEAP_LLM / SMART_LLM settings until the first save.
+  // API keys remain in .env as LLM_PROVIDER_<ID>__API_KEY; never put them here.
+  "llm_workspace": null,
+
   // ==================================================
   // Data Source Configuration
   // ==================================================
@@ -13,12 +18,15 @@
       // 本地保留当天全部副本；昨天及更早每天仅留最新一份，再按保留期清理；0 表示保留每日归档
       // WebDAV 为增量备份：仅当数据库内容变化时上传，远端永不删除
       "enabled": true,
+      // "prl_selected": true, // 可选。额外数据源关闭时记住已选的 PRL。
       "definitions": []
     },
     "reports_by_source": true,
     "arxiv": {
       "fetch_timeout_seconds": 180,
-      "announcement_lookback_grace_days": 2
+      "announcement_lookback_grace_days": 2,
+      // 可选。仅向 arXiv 查询接口发送的联系邮箱，留空时只发送项目标识。
+      "contact_email": ""
     },
     // Optional curated supplementary feed; it does not replace arXiv's
     // complete category scan and remains disabled in "enabled" by default.
@@ -85,6 +93,7 @@
   // Scoring Configuration
   // ==================================================
   "scoring_settings": {
+    "keyword_library_sources": {"manual": true, "reference": true, "zotero": true},
     "keyword_relevance_score": {
       "max_score_per_keyword": 10
     },
@@ -233,6 +242,26 @@
     "auto_favorite_qualified_papers": true
   },
 
+  // The API key belongs in .env. A report paper is written to Zotero only
+  // when the operator presses its save button.
+  "zotero": {
+    "library_kind": "user",
+    "library_id": "",
+    "collection_keys": [],
+    "save_collection_key": ""
+  },
+  "zotero_keywords": {
+    "enabled": true,
+    "auto_sync_enabled": false,
+    "sync_frequency": "weekly",
+    "time_weight_half_life_days": 365,
+    "ranking_dampening": 0.25,
+    "term_weight_cap": 2.0,
+    "adjustment_cap": 2.0,
+    "max_terms_per_item": 12,
+    "max_papers_per_sync": 100
+  },
+
   // Historical repair and supplement reports use this independent cap.
   // HTML indexing and source-range scans still complete; excess SQLite work
   // remains pending for the next history-maintenance task. 0 = unlimited.
@@ -272,6 +301,15 @@
   },
 
   // ==================================================
+  // WebUI Report Preview Configuration
+  // ==================================================
+  "report_preview": {
+    "preload_enabled": true,
+    // Number of recent report entries to preload per group (1–500).
+    "preload_count": 50
+  },
+
+  // ==================================================
   // Release Update Notification Configuration
   // ==================================================
   "auto_update": {
@@ -299,6 +337,7 @@
       "openalex": false,
       "huggingface_papers": false,
       "semantic_scholar": false,
+      "zotero": false,
       "llm_api": false,
       "notifications": false,
       "webdav": true,

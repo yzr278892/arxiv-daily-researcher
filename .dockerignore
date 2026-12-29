@@ -55,6 +55,8 @@ CHANGELOG.md
 requirements.txt
 .pytest_cache/
 /node_modules/
+# Native clients are built separately and are not used by backend images.
+clients/
 .zcode/
 .claude/
 .codex/

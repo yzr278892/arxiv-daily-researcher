@@ -6,8 +6,12 @@ replace itself.  It compares the packaged ``VERSION`` with the latest GitHub
 Release and notifies the configured channels when an operator action is needed.
 """
 
+import json
 import os
 import sys
+import tempfile
+import time
+from contextlib import suppress, closing
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -18,6 +22,9 @@ VERSION_FILE = Path(__file__).resolve().parent.parent.parent / "VERSION"
 _NOTIFIED_STATE_KEY = "update_notified_version"
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent.parent / "configs" / "templates"
 _CHECK_GATE_FILENAME = ".update_check.gate"
+_RELEASE_STATUS_FILENAME = "release_status.json"
+_RELEASE_STATUS_MAX_AGE = 2 * 24 * 60 * 60
+_RELEASE_STATUS_MAX_BYTES = 4096
 
 
 def _log(logger, message: str, level: str = "info") -> None:
@@ -79,14 +86,20 @@ def _load_template(name: str, subdir: str = "notifications") -> str | None:
             lines = content.splitlines()
             body_lines = []
             in_header = True
+            in_html_comment = False
             for line in lines:
                 stripped = line.strip()
+                if in_html_comment:
+                    if "-->" in stripped:
+                        in_html_comment = False
+                    continue
+                if in_header and not stripped:
+                    continue
                 if in_header and (stripped.startswith("#") and not stripped.startswith("##")):
                     continue
                 if in_header and stripped.startswith("<!--"):
-                    # Skip HTML comment blocks
-                    continue
-                if in_header and stripped.startswith("-->"):
+                    if "-->" not in stripped:
+                        in_html_comment = True
                     continue
                 in_header = False
                 body_lines.append(line)
@@ -96,21 +109,30 @@ def _load_template(name: str, subdir: str = "notifications") -> str | None:
     return None
 
 
-def _inject_proxy_env(logger=None):
-    """
-    从 config.py 的代理配置注入 http_proxy/https_proxy 环境变量，
-    供 GitHub Release 请求使用。
-    """
+def _update_proxy_kwargs(url: str) -> dict:
+    """Resolve per-request proxy options for GitHub update checks without mutating os.environ."""
     try:
         from config import settings
-        if not getattr(settings, "PROXY_UPDATE_CHECK", False):
-            return
-        proxy_url = getattr(settings, "PROXY_URL", "")
-        if proxy_url:
-            os.environ["http_proxy"] = proxy_url
-            os.environ["https_proxy"] = proxy_url
-            if logger:
-                logger.info(f"[更新检查] 已注入代理: {proxy_url}")
+        from utils.llm_proxy import requests_proxy_kwargs
+
+        if not getattr(settings, "PROXY_ENABLED", False) or not getattr(
+            settings, "PROXY_UPDATE_CHECK", False
+        ):
+            return {}
+        proxy_url = str(getattr(settings, "PROXY_URL", "") or "").strip()
+        if not proxy_url:
+            return {}
+        no_proxy = str(getattr(settings, "PROXY_NO_PROXY", "") or "")
+        return requests_proxy_kwargs(url, proxy_url=proxy_url, no_proxy=no_proxy)
+    except Exception:
+        return {}
+
+
+def _inject_proxy_env(logger=None):
+    """Compatibility hook; logs when scoped update-check proxy is enabled without mutating os.environ."""
+    try:
+        if _update_proxy_kwargs(GITHUB_LATEST_RELEASE_PAGE) and logger:
+            logger.info("[更新检查] 已启用配置中的代理")
     except Exception:
         pass
 
@@ -185,8 +207,8 @@ def _update_already_notified(remote_version: str) -> bool:
         from config import settings
         from utils.daily_research_store import DailyResearchStore
 
-        store = DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)
-        return store.get_app_state(_NOTIFIED_STATE_KEY) == remote_version
+        with closing(DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)) as store:
+            return store.get_app_state(_NOTIFIED_STATE_KEY) == remote_version
     except Exception:
         return False
 
@@ -197,8 +219,8 @@ def _mark_update_notified(remote_version: str) -> None:
         from config import settings
         from utils.daily_research_store import DailyResearchStore
 
-        store = DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)
-        store.set_app_state(_NOTIFIED_STATE_KEY, remote_version)
+        with closing(DailyResearchStore(settings.DAILY_RESEARCH_DB_PATH)) as store:
+            store.set_app_state(_NOTIFIED_STATE_KEY, remote_version)
     except Exception:
         pass
 
@@ -212,12 +234,80 @@ def _release_from_redirect(location: str | None) -> tuple[str, str] | None:
     expected_prefix = "/yzr278892/arxiv-daily-researcher/releases/tag/"
     if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
         return None
-    if not parsed.path.startswith(expected_prefix):
+    if (
+        not parsed.path.startswith(expected_prefix)
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
         return None
     tag = unquote(parsed.path[len(expected_prefix) :]).strip()
     if not tag or "/" in tag:
         return None
     return tag.lstrip("vV"), release_url
+
+
+def _verified_release(version: object, url: object) -> tuple[str, str] | None:
+    """Accept comparable versions linked to their own GitHub Release tag."""
+    if not isinstance(version, str) or _parse_version(version) is None:
+        return None
+    if not isinstance(url, str) or len(url) > _RELEASE_STATUS_MAX_BYTES:
+        return None
+    try:
+        release = _release_from_redirect(url)
+    except ValueError:
+        return None
+    return release if release is not None and release[0] == version else None
+
+
+def read_cached_release(data_dir: Path) -> tuple[str, str] | None:
+    """Read the worker's latest verified check from the shared data volume."""
+    path = Path(data_dir) / "run" / _RELEASE_STATUS_FILENAME
+    try:
+        with path.open("rb") as handle:
+            body = handle.read(_RELEASE_STATUS_MAX_BYTES + 1)
+        if len(body) > _RELEASE_STATUS_MAX_BYTES:
+            return None
+        data = json.loads(body)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    checked_at = data.get("checked_at")
+    now = time.time()
+    if type(checked_at) is not int or not now - _RELEASE_STATUS_MAX_AGE <= checked_at <= now:
+        return None
+    return _verified_release(data.get("latest_version"), data.get("release_url"))
+
+
+def _publish_release_status(version: str, url: str, log) -> None:
+    """Replace the worker's published Release metadata in one atomic write."""
+    from config import settings
+
+    path = Path(settings.DATA_DIR) / "run" / _RELEASE_STATUS_FILENAME
+    temporary_path = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=".release_status.", suffix=".tmp", delete=False,
+        ) as handle:
+            temporary_path = Path(handle.name)
+            json.dump(
+                {"checked_at": int(time.time()), "latest_version": version, "release_url": url},
+                handle,
+            )
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+        temporary_path = None
+    except OSError as exc:
+        log(f"写入版本检查状态失败 ({type(exc).__name__})", "warning")
+    finally:
+        if temporary_path is not None:
+            with suppress(OSError):
+                temporary_path.unlink(missing_ok=True)
 
 
 def _fetch_latest_release(requests_module, log):
@@ -233,6 +323,7 @@ def _fetch_latest_release(requests_module, log):
             timeout=15,
             allow_redirects=False,
             headers={"User-Agent": "arxiv-daily-researcher-update-check"},
+            **_update_proxy_kwargs(GITHUB_LATEST_RELEASE_PAGE),
         )
         if page_response.status_code == 404:
             return None
@@ -245,7 +336,7 @@ def _fetch_latest_release(requests_module, log):
             page_response.raise_for_status()
         raise ValueError("GitHub latest-release redirect did not contain a release tag")
     except Exception as exc:
-        log(f"GitHub Release 页面检查不可用，尝试 API 回退: {exc}", "info")
+        log(f"GitHub Release 页面检查不可用 ({type(exc).__name__})，尝试 API 回退", "info")
 
     api_response = requests_module.get(
         GITHUB_API_LATEST,
@@ -254,6 +345,7 @@ def _fetch_latest_release(requests_module, log):
             "Accept": "application/vnd.github+json",
             "User-Agent": "arxiv-daily-researcher-update-check",
         },
+        **_update_proxy_kwargs(GITHUB_API_LATEST),
     )
     if api_response.status_code == 404:
         return None
@@ -290,10 +382,12 @@ def _check_version_via_api(logger=None) -> bool:
             log("未找到发布版本，跳过", "info")
             return True
         remote_version, release_url, release_body = release
-
-        if not remote_version:
-            log("无法获取远程版本号", "warning")
-            return True
+        verified = _verified_release(remote_version, release_url)
+        if verified is None:
+            log("GitHub Release 元数据校验失败", "warning")
+            return False
+        remote_version, release_url = verified
+        _publish_release_status(remote_version, release_url, log)
 
         if remote_version == local_version:
             log(f"当前版本 {local_version} 已是最新")
@@ -331,7 +425,7 @@ def _check_version_via_api(logger=None) -> bool:
         return True
 
     except Exception as e:
-        log(f"GitHub API 版本检查失败: {e}", "warning")
+        log(f"GitHub API 版本检查失败 ({type(e).__name__})", "warning")
         return False
 
 
@@ -395,8 +489,39 @@ def _send_update_notification(
         return False
 
 
+def _render_update_template(template: str, values: dict[str, str]) -> str:
+    """Single-pass placeholder substitution safe against braces inside release notes."""
+    import re
+
+    return re.sub(
+        r"\{([A-Za-z0-9_]+)\}",
+        lambda match: values[match.group(1)] if match.group(1) in values else match.group(0),
+        template,
+    )
+
+
 def _format_update_body(platform: str, vars: dict) -> str:
     """根据平台加载对应的更新通知模板。"""
+    import html as html_mod
+    from utils.safe_markdown import markdown_text
+    from utils.safe_url import safe_http_url
+
+    safe_url = safe_http_url(vars.get("release_url"), prefer_https=True) or REPO_URL
+    if platform == "telegram":
+        safe_vars = {
+            "local_version": html_mod.escape(str(vars.get("local_version", "")), quote=True),
+            "remote_version": html_mod.escape(str(vars.get("remote_version", "")), quote=True),
+            "release_url": html_mod.escape(safe_url, quote=True),
+            "release_notes": html_mod.escape(str(vars.get("release_notes", "")), quote=True),
+        }
+    else:
+        safe_vars = {
+            "local_version": markdown_text(vars.get("local_version", ""), multiline=False),
+            "remote_version": markdown_text(vars.get("remote_version", ""), multiline=False),
+            "release_url": safe_url,
+            "release_notes": markdown_text(vars.get("release_notes", ""), multiline=True),
+        }
+
     # 按平台选择模板文件
     template_map = {
         "telegram": "update_available_telegram.md",
@@ -406,42 +531,42 @@ def _format_update_body(platform: str, vars: dict) -> str:
     template = _load_template(template_name)
 
     if template:
-        try:
-            return template.format(**vars)
-        except KeyError:
-            pass
+        return _render_update_template(template, safe_vars)
 
     # 回退到硬编码格式
     return (
         f"## ArXiv Daily Researcher\n\n"
         f"**🔄 新版本可用**\n\n"
-        f"> 当前版本: `{vars['local_version']}`\n"
-        f"> 最新版本: `{vars['remote_version']}`\n\n"
-        f"[查看发布页面]({vars['release_url']})"
+        f"> 当前版本: `{safe_vars['local_version']}`\n"
+        f"> 最新版本: `{safe_vars['remote_version']}`\n\n"
+        f"[查看发布页面]({safe_url})"
     )
 
 
 def _format_update_html(vars: dict) -> str:
     """加载 Email HTML 更新通知模板。"""
     import html as html_mod
+    from utils.safe_url import safe_http_url
+
+    safe_url = safe_http_url(vars.get("release_url"), prefer_https=True) or REPO_URL
+    safe_vars = {
+        "local_version": html_mod.escape(str(vars.get("local_version", "")), quote=True),
+        "remote_version": html_mod.escape(str(vars.get("remote_version", "")), quote=True),
+        "release_url": html_mod.escape(safe_url, quote=True),
+        "release_notes": html_mod.escape(str(vars.get("release_notes", "")), quote=True),
+    }
 
     template = _load_template("update_available.html", subdir="email")
     if template:
-        try:
-            safe_vars = {k: html_mod.escape(str(v)) for k, v in vars.items()}
-            # release_url 不需要 HTML escape（用于 href 属性）
-            safe_vars["release_url"] = vars["release_url"]
-            return template.format(**safe_vars)
-        except KeyError:
-            pass
+        return _render_update_template(template, safe_vars)
 
     # 回退到基础 HTML
     return (
         f"<h2>ArXiv Daily Researcher</h2>"
         f"<p><b>🔄 新版本可用</b></p>"
-        f"<p>当前版本: <code>{html_mod.escape(vars['local_version'])}</code></p>"
-        f"<p>最新版本: <code>{html_mod.escape(vars['remote_version'])}</code></p>"
-        f'<p><a href="{html_mod.escape(vars["release_url"])}">查看发布页面</a></p>'
+        f"<p>当前版本: <code>{safe_vars['local_version']}</code></p>"
+        f"<p>最新版本: <code>{safe_vars['remote_version']}</code></p>"
+        f'<p><a href="{safe_vars["release_url"]}">查看发布页面</a></p>'
     )
 
 

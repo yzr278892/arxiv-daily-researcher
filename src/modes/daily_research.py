@@ -15,8 +15,11 @@
 """
 
 import hashlib
-from dataclasses import asdict
+from dataclasses import asdict, replace
+import json
 import logging
+import math
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -40,6 +43,8 @@ from sources import (
     SearchAgent,
     SourceScanReceiptError,
 )
+from sources.base_source import split_arxiv_version
+from sources.huggingface_papers_source import HUGGINGFACE_PAPERS_SOURCE_NAME
 from report.daily import Reporter
 from notifications import NotifierAgent, RunResult
 from utils.daily_research_store import (
@@ -47,23 +52,27 @@ from utils.daily_research_store import (
     V1_PASS_SIGNAL_STRENGTH,
 )
 from utils.llm_health import make_llm_health_recorder
-from utils.llm_resilience import is_retryable_llm_error
+from utils.llm_resilience import is_llm_auth_failure, is_retryable_llm_error
+from utils.llm_request_budget import llm_request_budget, request_budget_exhausted
 from utils.daily_research_errors import PaperStageError, paper_stage_error
+from utils.arxiv_request import ArxivRequestDeferred
 from utils.daily_research_fingerprints import (
     build_score_audit_metadata,
     build_stage_input_fingerprints,
+    stage_input_fingerprint,
 )
 from scoring_policy import (
+    compute_learned_adjustment,
+    compute_zotero_ranking_adjustment,
     optional_score_value,
     qualification_threshold_for,
     qualification_score_for,
     ranking_score_for,
     response_strategy_id,
 )
-from utils.webdav_sync import (
-    after_report_sync_maintenance_entry,
-    deliver_pending_after_report_syncs,
-)
+from utils.secret_redaction import redact_credentials
+from utils.report_publication import ReportPublication, recover_report_publications
+from utils.webdav_sync import after_report_sync_maintenance_entry
 
 logger = setup_logger("DailyResearch")
 
@@ -76,8 +85,8 @@ def _keyword_configuration_error(
     """Return a user-actionable keyword setup error, if one is known.
 
     ``all_keywords`` is ``None`` for the cheap preflight check.  Reference
-    extraction is allowed to be the only keyword source, so a missing primary
-    list is only an immediate configuration error when extraction is disabled.
+    extraction is allowed to be the only keyword source, so a missing active
+    primary list is only an immediate configuration error when that source is disabled.
     After extraction has run, an empty result gets a distinct message that
     points to the actual missing input instead of incorrectly demanding a
     manually configured primary keyword.
@@ -91,27 +100,30 @@ def _keyword_configuration_error(
         return None
     if not reference_extraction_enabled:
         return (
-            "未配置可用关键词：主要关键词为空，且参考文献关键词提取未启用。"
-            "请添加主要关键词，或启用提取并提供参考 PDF。"
+            "未配置可用关键词：手填关键词为空或未启用，且参考文献词库未启用。"
+            "请在评分设置启用已配置的关键词来源。"
         )
     if all_keywords is not None and not all_keywords:
         return (
-            "未获得可用关键词：主要关键词为空，且参考文献关键词提取未产出关键词。"
-            "请添加可读取的参考 PDF，或配置主要关键词后重试。"
+            "未获得可用关键词：手填关键词为空或未启用，且参考文献提取未产出关键词。"
+            "请检查参考 PDF，或启用已配置的手填关键词。"
         )
     return None
 
 
-def _validate_report_paths(
-    report_paths: Dict[str, Path], scored_papers_by_source: Dict[str, List[Dict[str, Any]]]
-) -> None:
-    """Ensure every enabled report artifact exists before committing history."""
+def _validate_report_output() -> None:
     if not settings.ENABLE_MARKDOWN_REPORT and not settings.ENABLE_HTML_REPORT:
         raise RuntimeError(
             "日报配置无有效输出格式：至少启用 Markdown 或 HTML 报告，"
             "否则不会写入论文交付历史"
         )
 
+
+def _validate_report_paths(
+    report_paths: Dict[str, Path], scored_papers_by_source: Dict[str, List[Dict[str, Any]]]
+) -> None:
+    """Ensure every enabled report artifact exists before committing history."""
+    _validate_report_output()
     expected_keys = set()
     for source, papers in scored_papers_by_source.items():
         if not papers:
@@ -176,18 +188,29 @@ def _exclude_sqlite_delivered_papers(
     store: DailyResearchStore, papers_by_source: Dict[str, List[PaperMetadata]]
 ) -> Dict[str, List[PaperMetadata]]:
     """Filter exact versions already committed to the SQLite delivery ledger."""
+    from sources.base_source import paper_identity
+
     filtered = {}
     for source, papers in papers_by_source.items():
-        delivered = [
-            paper for paper in papers if store.is_paper_delivered(source, paper.paper_id)
-        ]
-        if delivered:
+        store.use_existing_openalex_identities(source, papers)
+        delivered_keys = store.delivered_paper_keys(
+            source, {paper.paper_id for paper in papers}
+        )
+        retained = []
+        delivered_count = 0
+        for paper in papers:
+            canonical_id, version = paper_identity(source, paper.paper_id)
+            if (canonical_id, version if version is not None else 0) in delivered_keys:
+                delivered_count += 1
+            else:
+                retained.append(paper)
+        if delivered_count:
             logger.info(
                 "[%s] SQLite 交付记录跳过 %s 篇已完成论文（兼容历史文件恢复）",
                 source,
-                len(delivered),
+                delivered_count,
             )
-        filtered[source] = [paper for paper in papers if paper not in delivered]
+        filtered[source] = retained
     return filtered
 
 
@@ -249,6 +272,40 @@ def _load_learned_terms(store):
             continue
         bucket[term.strip()] = float(row.get("weight") or 0.0)
     return terms if any(terms.values()) else None
+
+
+def _load_zotero_ranking_terms(store):
+    """Load only the currently selected Zotero scope for ranking.
+
+    An older library selection may still exist in SQLite after the reader
+    changes folders.  Such rows must not silently affect a new selection.
+    """
+    if (
+        store is None
+        or not getattr(settings, "ZOTERO_KEYWORDS_ENABLED", True)
+        or not getattr(settings, "USE_ZOTERO_KEYWORD_LIBRARY", True)
+    ):
+        return []
+    try:
+        from utils.config_io import flatten_config_dict, read_config_json
+        from utils.zotero import validate_scope
+        from utils.zotero_keyword_library import ZoteroKeywordLibrary
+
+        selected = flatten_config_dict(read_config_json())
+        if not selected.get("zotero_library_id") or not selected.get("zotero_collection_keys"):
+            return []
+        kind, library_id, collections = validate_scope(
+            selected.get("zotero_library_kind", "user"),
+            selected.get("zotero_library_id", ""),
+            selected.get("zotero_collection_keys", []),
+        )
+        scope_key = ZoteroKeywordLibrary._scope_key(kind, library_id, collections)
+        return store.get_zotero_ranking_terms(scope_key=scope_key)
+    except Exception as exc:
+        # A preference source is optional.  A malformed selection must never
+        # make the daily paper workflow fail or leak credentials into logs.
+        logger.warning("Zotero 排序词库暂不可用：%s", type(exc).__name__)
+        return []
 
 
 def _record_v1_learning_signals(store, source, paper, score_response):
@@ -325,6 +382,8 @@ def _score_single_paper(
     learned_terms=None,
     learning_store=None,
     translate_external_tldr=True,
+    primary_keywords_override=None,
+    zotero_ranking_terms=None,
 ):
     """
     对单篇论文进行评分和翻译（供并发调用）。
@@ -339,6 +398,12 @@ def _score_single_paper(
                 abstract=paper.abstract,
                 keywords_dict=all_keywords,
                 learned_terms=learned_terms,
+                primary_keywords_override=primary_keywords_override,
+                zotero_ranking_terms=zotero_ranking_terms,
+                zotero_time_weight_half_life_days=settings.ZOTERO_TIME_WEIGHT_HALF_LIFE_DAYS,
+                zotero_ranking_dampening=settings.ZOTERO_RANKING_DAMPENING,
+                zotero_term_weight_cap=settings.ZOTERO_TERM_WEIGHT_CAP,
+                zotero_adjustment_cap=settings.ZOTERO_ADJUSTMENT_CAP,
             )
         except Exception as exc:
             raise paper_stage_error("score", exc) from exc
@@ -388,6 +453,21 @@ def _score_single_paper(
     return scored
 
 
+class _LowCostModelBlocked(RuntimeError):
+    pass
+
+
+def _call_low_cost_model(auth_failed, call, *args, **kwargs):
+    if auth_failed is not None and auth_failed.is_set():
+        raise _LowCostModelBlocked("低成本模型认证或授权失败，论文等待下次处理")
+    try:
+        return call(*args, **kwargs)
+    except Exception as exc:
+        if auth_failed is not None and is_llm_auth_failure(exc):
+            auth_failed.set()
+        raise
+
+
 def _ensure_semantic_scholar_tldr_translation(
     paper,
     score_response,
@@ -398,6 +478,7 @@ def _ensure_semantic_scholar_tldr_translation(
     store=None,
     run_id=None,
     source=None,
+    auth_failed=None,
 ):
     """Translate external English text once while retaining its provenance."""
     if not (
@@ -419,7 +500,9 @@ def _ensure_semantic_scholar_tldr_translation(
         translated = translation_cache.get(cache_key)
     if not translated:
         try:
-            translated = analysis_agent.translate_tldr(original)
+            translated = _call_low_cost_model(auth_failed, analysis_agent.translate_tldr, original)
+        except _LowCostModelBlocked:
+            return
         except Exception as exc:
             logger.warning("Semantic Scholar TL;DR 译文暂不可用 [%s]: %s", paper.paper_id, exc)
             return
@@ -446,13 +529,25 @@ def _score_or_translate_stage_error(stage: str, exc: BaseException) -> PaperStag
     return paper_stage_error(stage, exc)
 
 
-def _deep_analyze_single_paper(paper_info, analysis_agent):
+class _HighCostModelBlocked(PaperStageError):
+    def __init__(self):
+        super().__init__("analysis", "高成本模型认证或授权失败，论文等待下次处理")
+
+
+def _deep_analyze_single_paper(paper_info, analysis_agent, auth_failed=None):
+    with llm_request_budget(settings.LLM_RETRY_MAX_ATTEMPTS):
+        return _deep_analyze_with_budget(paper_info, analysis_agent, auth_failed)
+
+
+def _deep_analyze_with_budget(paper_info, analysis_agent, auth_failed=None):
     """
     对单篇论文进行深度分析（供并发调用）。
 
     返回:
         dict 或 None: {'paper_id': ..., 'analysis': ...} 或 None（失败时）
     """
+    if auth_failed is not None and auth_failed.is_set():
+        raise _HighCostModelBlocked()
     paper_meta = paper_info.get("paper_metadata")
     pdf_url = paper_meta.get_best_pdf_url() if paper_meta else paper_info.get("pdf_url")
 
@@ -475,6 +570,8 @@ def _deep_analyze_single_paper(paper_info, analysis_agent):
 
     last_error = None
     for attempt in range(1, max_attempts + 1):
+        if auth_failed is not None and auth_failed.is_set():
+            raise _HighCostModelBlocked() from last_error
         try:
             analysis = analysis_agent.deep_analyze(
                 title=paper_info["title"],
@@ -493,16 +590,20 @@ def _deep_analyze_single_paper(paper_info, analysis_agent):
             last_error = RuntimeError("深度分析未返回结果")
         except Exception as exc:
             last_error = exc
-            if not is_retryable_llm_error(exc):
+            if auth_failed is not None and is_llm_auth_failure(exc):
+                auth_failed.set()
+            if request_budget_exhausted() or not is_retryable_llm_error(exc):
                 # Auth, permission and schema errors repeat identically: the
                 # remaining attempts would only delay the same failure.
                 logger.error(
-                    "深度分析遇到不可重试错误 (%s...): %s",
+                    "深度分析停止重试（次数上限或不可重试错误，%s...）: %s",
                     str(paper_info.get("title") or "")[:30],
                     exc,
                 )
                 break
 
+        if request_budget_exhausted():
+            break
         if attempt < max_attempts:
             wait_seconds = min(
                 int(getattr(settings, "RETRY_MIN_WAIT", 2)) * (2 ** (attempt - 1)),
@@ -519,9 +620,73 @@ def _deep_analyze_single_paper(paper_info, analysis_agent):
 
     raise PaperStageError(
         "analysis",
-        f"深度分析在 {max_attempts} 次尝试后仍失败: {last_error}",
+        f"深度分析在 {attempt} 次分析尝试后仍失败: {last_error}",
         cause=last_error,
     ) from last_error
+
+
+def _refresh_learned_score(response, paper, keywords, learned_terms) -> bool:
+    """Reapply current local preferences to reusable model evidence."""
+    if response.strategy_id != LEARNED_PREFERENCE_V1:
+        return False
+    dampening = float(settings.LEARNED_WEIGHT_DAMPENING)
+    cap = float(settings.LEARNED_TERM_WEIGHT_CAP)
+    if not math.isfinite(dampening) or not 0 <= dampening <= 1:
+        raise ValueError("学习权重衰减必须在 0–1 之间")
+    if not math.isfinite(cap) or cap <= 0:
+        raise ValueError("学习单项权重上限必须大于 0")
+    learned = compute_learned_adjustment(
+        extracted_keywords=response.extracted_keywords,
+        author_names=paper.authors,
+        learned_terms=learned_terms or {},
+        configured_keywords=keywords,
+        dampening=dampening,
+        term_weight_cap=cap,
+    )
+    total = math.fsum(response.keyword_scores[key] * weight for key, weight in keywords.items())
+    total += response.author_bonus + learned["adjustment"]
+    updated = {
+        "total_score": total,
+        "ranking_score": total + response.zotero_ranking_adjustment,
+        "is_qualified": total >= response.passing_score,
+        "learned_adjustment": learned["adjustment"],
+        "learned_keywords_matched": learned["keywords"],
+        "learned_authors_matched": learned["authors"],
+        "qualification_reason": (
+            "旧版加权总分 + 学习偏好修正"
+            f"（学习项 {learned['adjustment']:+.1f}；"
+            f"关键词 {len(learned['keywords'])} 个、"
+            f"作者 {len(learned['authors'])} 个匹配，学习权重经限幅与衰减）"
+        ),
+    }
+    changed = any(getattr(response, key) != value for key, value in updated.items())
+    for key, value in updated.items():
+        setattr(response, key, value)
+    return changed
+
+
+def _refresh_zotero_score(response, paper, keywords, zotero_terms) -> bool:
+    """Apply current Zotero ranking without regenerating the model score."""
+    result = compute_zotero_ranking_adjustment(
+        extracted_keywords=response.extracted_keywords,
+        author_names=paper.authors,
+        zotero_terms=zotero_terms or [],
+        configured_keywords=keywords,
+        time_weight_half_life_days=settings.ZOTERO_TIME_WEIGHT_HALF_LIFE_DAYS,
+        dampening=settings.ZOTERO_RANKING_DAMPENING,
+        term_weight_cap=settings.ZOTERO_TERM_WEIGHT_CAP,
+        adjustment_cap=settings.ZOTERO_ADJUSTMENT_CAP,
+    )
+    updated = {
+        "ranking_score": response.total_score + result["adjustment"],
+        "zotero_ranking_adjustment": result["adjustment"],
+        "zotero_keywords_matched": result["keywords"],
+        "zotero_authors_matched": result["authors"],
+    }
+    changed = any(getattr(response, key) != value for key, value in updated.items())
+    for key, value in updated.items():
+        setattr(response, key, value)
+    return changed
 
 
 def _score_or_hydrate_paper(
@@ -535,6 +700,11 @@ def _score_or_hydrate_paper(
     store,
     learned_terms=None,
     previous_version_info=None,
+    *,
+    primary_keywords_override=None,
+    zotero_ranking_terms=None,
+    zotero_ranking_fingerprint=None,
+    auth_failed=None,
 ):
     """Reuse persisted scoring when available, otherwise score and persist."""
     existing_record = None
@@ -548,22 +718,54 @@ def _score_or_hydrate_paper(
             paper,
             all_keywords,
             getattr(analysis_agent, "deep_template", {}),
+            primary_keywords_override=primary_keywords_override,
+            zotero_ranking_fingerprint=zotero_ranking_fingerprint,
+            model_configs=getattr(analysis_agent, "model_configs", None),
         )
         store.upsert_paper_seen(run_id, source, paper, fingerprints)
         record = store.get_paper_record(source, paper.paper_id)
         hydrated = store.hydrate_scored_paper(paper, record, require_translation=False)
         if hydrated:
             scored = hydrated
+            try:
+                preference_changed = _refresh_learned_score(
+                    scored["score_response"], paper, all_keywords, learned_terms
+                )
+                preference_changed = _refresh_zotero_score(
+                    scored["score_response"], paper, all_keywords, zotero_ranking_terms
+                ) or preference_changed
+            except Exception as exc:
+                raise _score_or_translate_stage_error("score", exc) from exc
+            if preference_changed:
+                store.update_score(
+                    run_id, source, scored,
+                    score_input_fingerprint=fingerprints.get("score"),
+                    score_audit_metadata=build_score_audit_metadata(
+                        paper, all_keywords, fingerprints.get("score"),
+                        primary_keywords_override=primary_keywords_override,
+                        zotero_ranking_fingerprint=zotero_ranking_fingerprint,
+                        model_configs=getattr(analysis_agent, "model_configs", None),
+                        learned_terms=learned_terms,
+                    ),
+                )
+                _record_v1_learning_signals(store, source, paper, scored["score_response"])
             score_is_new = False
             logger.debug(f"复用已持久化评分: {paper.title[:30]}...")
         else:
             try:
-                score_response = analysis_agent.score_paper_with_keywords(
+                score_response = _call_low_cost_model(
+                    auth_failed, analysis_agent.score_paper_with_keywords,
                     title=paper.title,
                     authors=paper.authors,
                     abstract=paper.abstract,
                     keywords_dict=all_keywords,
                     learned_terms=learned_terms,
+                    primary_keywords_override=primary_keywords_override,
+                    zotero_ranking_terms=zotero_ranking_terms,
+                    zotero_time_weight_half_life_days=settings.ZOTERO_TIME_WEIGHT_HALF_LIFE_DAYS,
+                    zotero_ranking_dampening=settings.ZOTERO_RANKING_DAMPENING,
+                    zotero_term_weight_cap=settings.ZOTERO_TERM_WEIGHT_CAP,
+                    zotero_adjustment_cap=settings.ZOTERO_ADJUSTMENT_CAP,
                 )
             except Exception as exc:
                 raise _score_or_translate_stage_error("score", exc) from exc
@@ -580,6 +782,8 @@ def _score_or_hydrate_paper(
                 learned_terms=learned_terms,
                 learning_store=store,
                 translate_external_tldr=False,
+                primary_keywords_override=primary_keywords_override,
+                zotero_ranking_terms=zotero_ranking_terms,
             )
             store.update_score(
                 run_id,
@@ -590,6 +794,10 @@ def _score_or_hydrate_paper(
                     paper,
                     all_keywords,
                     fingerprints.get("score"),
+                    primary_keywords_override=primary_keywords_override,
+                    zotero_ranking_fingerprint=zotero_ranking_fingerprint,
+                    model_configs=getattr(analysis_agent, "model_configs", None),
+                    learned_terms=learned_terms,
                 ),
             )
             score_is_new = True
@@ -603,6 +811,7 @@ def _score_or_hydrate_paper(
             store=store,
             run_id=run_id,
             source=source,
+            auth_failed=auth_failed,
         )
 
         _auto_favorite_qualified_paper(
@@ -620,7 +829,7 @@ def _score_or_hydrate_paper(
                 abstract_cn = cached
             else:
                 try:
-                    abstract_cn = analysis_agent.translate_abstract(paper.abstract)
+                    abstract_cn = _call_low_cost_model(auth_failed, analysis_agent.translate_abstract, paper.abstract)
                 except Exception as exc:
                     raise _score_or_translate_stage_error("translation", exc) from exc
                 if not abstract_cn or not abstract_cn.strip():
@@ -659,6 +868,8 @@ def _score_or_hydrate_paper(
         cache_lock,
         learned_terms=learned_terms,
         learning_store=store,
+        primary_keywords_override=primary_keywords_override,
+        zotero_ranking_terms=zotero_ranking_terms,
     )
 
     _add_paper_delivery_context(
@@ -712,6 +923,8 @@ def _paper_metadata_from_backlog_payload(
     payload: Dict[str, Any], source: str
 ) -> Optional[PaperMetadata]:
     """从积压行持久化的 paper_json 重建 PaperMetadata（缺字段容错）。"""
+    if not isinstance(payload, dict):
+        return None
     try:
         published = payload.get("published_date")
         return PaperMetadata(
@@ -731,11 +944,29 @@ def _paper_metadata_from_backlog_payload(
             semantic_scholar_tldr=payload.get("semantic_scholar_tldr"),
             arxiv_id=payload.get("arxiv_id"),
             arxiv_url=payload.get("arxiv_url"),
-            canonical_id=payload.get("canonical_id"),
-            version=payload.get("version"),
+            canonical_id=payload.get("canonical_id") if source != "arxiv" else None,
+            version=payload.get("version") if source != "arxiv" else None,
         )
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def _backlog_arxiv_request_id(row: Dict[str, Any]) -> str:
+    canonical_id = row["canonical_id"]
+    version = int(row.get("version") or 0)
+    if version > 0:
+        return f"{canonical_id}v{version}"
+    paper_id = str(row.get("paper_id") or "").strip()
+    stored_canonical, stored_version = split_arxiv_version(paper_id)
+    if stored_canonical == canonical_id and stored_version is not None:
+        return paper_id
+    return canonical_id
+
+
+def _matches_arxiv_request(paper: PaperMetadata, requested_id: str) -> bool:
+    canonical_id, version = split_arxiv_version(requested_id)
+    actual_canonical, actual_version = split_arxiv_version(paper.paper_id)
+    return actual_canonical == canonical_id and (version is None or version == actual_version)
 
 
 def _load_supplement_candidates(
@@ -763,11 +994,9 @@ def _load_supplement_candidates(
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
         raise ValueError("补充报告论文上限必须是非负整数（0 表示不限）")
     # ``0`` is the documented unlimited setting for every daily-style run.
-    # Read the ordered backlog without applying the report cap here: a broken
-    # legacy row must be recorded as retryable *and then skipped* so a later,
-    # usable row can still fill this capped supplement report.
-    rows = store.claim_supplement_backlog(
-        0,
+    # Read candidates page by page until enough usable papers fill the report.
+    # A failed legacy repair can be retried and leaves room for later rows.
+    pages = store.supplement_backlog_pages(
         reasons=reasons,
         published_from=published_from,
         published_to=published_to,
@@ -776,21 +1005,17 @@ def _load_supplement_candidates(
     selected: List[Tuple[str, str, int]] = []
     failed: List[Tuple[str, str, int]] = []
     arxiv_source = None
-    # ArXiv's ID API is intentionally requested in small chunks.  Besides
-    # matching its client-side batch behavior, this lets a failed old repair
-    # yield to a later persisted scan result without fetching an unbounded
-    # legacy backlog merely to satisfy one report's cap.
-    fetch_chunk_size = 50
-    for offset in range(0, len(rows), fetch_chunk_size):
-        if limit and len(selected) >= limit:
-            break
-        batch = rows[offset : offset + fetch_chunk_size]
-        need_fetch_ids = [
-            str(row.get("paper_id") or "").strip()
-            for row in batch
-            if row["source"] == "arxiv" and not row.get("paper_json")
-            and str(row.get("paper_id") or "").strip()
-        ]
+    for page_index, batch in enumerate(pages):
+        candidates = []
+        need_fetch_ids = []
+        for row in batch:
+            source = row["source"]
+            paper = _paper_metadata_from_backlog_payload(row.get("paper_json"), source)
+            request_id = _backlog_arxiv_request_id(row) if source == "arxiv" else ""
+            if request_id and (paper is None or not _matches_arxiv_request(paper, request_id)):
+                need_fetch_ids.append(request_id)
+                paper = None
+            candidates.append((row, paper, request_id))
         fetched: Dict[str, PaperMetadata] = {}
         if need_fetch_ids:
             try:
@@ -810,7 +1035,7 @@ def _load_supplement_candidates(
                         run_id=run_id,
                         task_kind="supplement",
                         candidate_count=len(fetched),
-                        origin_key=f"supplement-id-fetch:{run_id}:{offset}",
+                        origin_key=f"supplement-id-fetch:{run_id}:{page_index}",
                     )
                 except Exception:
                     logger.debug("补充元数据补抓健康事件写入失败", exc_info=True)
@@ -827,13 +1052,19 @@ def _load_supplement_candidates(
                         run_id=run_id,
                         task_kind="supplement",
                         error_summary=exc,
-                        origin_key=f"supplement-id-fetch:{run_id}:{offset}",
+                        origin_key=f"supplement-id-fetch:{run_id}:{page_index}",
                     )
                 except Exception:
                     logger.debug("补充元数据补抓健康事件写入失败", exc_info=True)
+                if isinstance(exc, ArxivRequestDeferred):
+                    # Source-wide cooldown is different from an unavailable
+                    # individual paper. Leave the backlog retryable and retain
+                    # the original deadline for the caller.
+                    logger.warning("补充元数据来源冷却，已保留积压: %s", exc)
+                    raise
                 logger.warning("补充积压元数据补抓失败（本次跳过这些论文）: %s", exc)
 
-        for row in batch:
+        for row, paper, request_id in candidates:
             if limit and len(selected) >= limit:
                 break
             source = row["source"]
@@ -841,11 +1072,10 @@ def _load_supplement_candidates(
             version = int(row.get("version") or 0)
             identity = (source, canonical_id, version)
 
-            paper = None
-            if row.get("paper_json"):
-                paper = _paper_metadata_from_backlog_payload(row["paper_json"], source)
-            if paper is None and source == "arxiv":
-                paper = fetched.get(canonical_id)
+            if paper is None and request_id:
+                fetched_paper = fetched.get(request_id)
+                if fetched_paper and _matches_arxiv_request(fetched_paper, request_id):
+                    paper = fetched_paper
             if paper is None:
                 failed.append(identity)
                 logger.warning(
@@ -863,6 +1093,8 @@ def _load_supplement_candidates(
 
             papers_by_source.setdefault(source, []).append(paper)
             selected.append(identity)
+        if limit and len(selected) >= limit:
+            break
 
     if failed:
         store.resolve_supplement_backlog(
@@ -901,8 +1133,10 @@ def _fetch_backfill_papers(
     store: DailyResearchStore,
     run_id: str,
     target_date: date,
+    *,
+    sources: Optional[List[str]] = None,
 ) -> Dict[str, List[PaperMetadata]]:
-    """Fetch every enabled source for one past calendar day.
+    """Fetch enabled sources for one past calendar day.
 
     Backfill receipts are observational only: this path never calls
     ``prepare_scan`` and therefore cannot advance ordinary daily watermarks.
@@ -937,6 +1171,7 @@ def _fetch_backfill_papers(
             target_date,
             target_date,
             scan_receipt_callbacks=callbacks,
+            **({"sources": sources} if sources is not None else {}),
         )
     finally:
         agent.close()
@@ -1029,7 +1264,7 @@ def _reportable_scored_papers(
 
 
 def _run_result_notification_entries(
-    notifier: NotifierAgent, result: RunResult
+    notifier: NotifierAgent, result: RunResult, *, report_archive: Path | None = None
 ) -> List[Dict[str, Any]]:
     """Return one durable notification request per currently configured channel."""
     if result.success and not notifier.settings.NOTIFY_ON_SUCCESS:
@@ -1037,10 +1272,62 @@ def _run_result_notification_entries(
     if not result.success and not notifier.settings.NOTIFY_ON_FAILURE:
         return []
     payload = {"result": asdict(result)}
+    if report_archive is not None:
+        payload["report_archive"] = str(report_archive)
     return [
         {"event_type": "daily_run_result", "channel": channel, "payload": payload}
         for channel in notifier.configured_channels()
     ]
+
+
+def _finish_failed_run(
+    store: Optional[DailyResearchStore],
+    run_id: Optional[str],
+    run_kind: str,
+    notifier: Optional[NotifierAgent],
+    error: str,
+    *,
+    summary: Optional[str] = None,
+) -> RunResult:
+    """Keep the failure reason authoritative and queue one notice per channel."""
+    result = RunResult(
+        run_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        success=False,
+        error_message=summary or error,
+    )
+    entries = []
+    if run_kind == "daily" and settings.ENABLE_NOTIFICATIONS and settings.NOTIFY_ON_FAILURE:
+        try:
+            notifier = notifier or NotifierAgent()
+            notice = replace(
+                result,
+                error_message=redact_credentials(result.error_message, limit=420, hide_urls=True),
+            )
+            if store is not None and run_id is not None:
+                entries = _run_result_notification_entries(notifier, notice)
+            else:
+                # A failure opening the ledger can still be reported directly.
+                notifier.notify(notice)
+        except Exception as exc:
+            logger.warning("准备日报失败通知时出错: %s", type(exc).__name__)
+
+    if store is None or run_id is None:
+        return result
+    try:
+        store.fail_run(run_id, error, notification_entries=entries)
+    except Exception as exc:
+        if not entries:
+            raise
+        logger.warning("写入日报失败通知时出错，单独保存失败状态: %s", type(exc).__name__)
+        store.fail_run(run_id, error)
+        return result
+
+    if entries:
+        try:
+            notifier.deliver_pending_run_results(store, run_id=run_id)
+        except Exception as exc:
+            logger.warning("日报失败通知派发异常，已保留待补发记录: %s", type(exc).__name__)
+    return result
 
 
 def _build_daily_run_result(
@@ -1067,7 +1354,14 @@ def _build_daily_run_result(
         run_result.total_qualified += source_qualified
         run_result.total_analyzed += source_analyzed
 
-    run_result.report_paths = {source: str(path) for source, path in report_paths.items()}
+    # Manifest JSON is a machine-readable side artifact, not a report the
+    # notification body or email attachments should expose.  It stays in the
+    # durable ``report_paths_json`` for downstream consumers.
+    run_result.report_paths = {
+        source: str(path)
+        for source, path in report_paths.items()
+        if not str(source).endswith("_manifest")
+    }
     if settings.TOKEN_TRACKING_ENABLED:
         run_result.token_usage = token_counter.get_summary()
     return run_result
@@ -1103,9 +1397,10 @@ def _notification_issue_messages(
         issues.append(
             f"{supplement_fetch_failures} 条旧历史补充数据暂时无法获取元数据，已保留供下次重试"
         )
-    if deferred_paper_count > 0:
+    capped_paper_count = max(0, deferred_paper_count - supplement_fetch_failures)
+    if capped_paper_count > 0:
         issues.append(
-            f"受本次最多处理论文数限制，仍有 {deferred_paper_count} 篇留待后续运行"
+            f"受本次最多处理论文数限制，仍有 {capped_paper_count} 篇留待后续运行"
         )
     return issues
 
@@ -1127,6 +1422,7 @@ class DailyResearchPipeline:
         supplement_week_end: Optional[date] = None,
         report_timestamp: Optional[datetime] = None,
         paper_limit: Optional[int] = None,
+        daily_retry: Optional[dict[str, Any]] = None,
     ):
         """
         执行每日研究完整流程。
@@ -1143,6 +1439,8 @@ class DailyResearchPipeline:
         它们不改变普通补充运行的兼容行为。``paper_limit`` 仅供历史维护
         调用覆盖补充报告的每日上限。
         """
+        if daily_retry is not None and run_kind != "daily":
+            raise ValueError("仅每日研究可以自动重试")
         if run_kind == "backfill" and target_date is None:
             raise ValueError("backfill 运行必须提供 target_date")
         if run_kind != "supplement" and any(
@@ -1181,6 +1479,8 @@ class DailyResearchPipeline:
         # run fails before the scan stage creates them.
         search_agent = None
         report_delivery_committed = False
+        source_retry_pending = False
+        retry_scan_started_at = None
         try:
             print("\n" + "=" * 80)
             print("🚀 多数据源研究系统启动")
@@ -1206,23 +1506,24 @@ class DailyResearchPipeline:
             # share the daily pipeline, but they are distinct operations in
             # diagnostics and must never be presented as an ordinary daily
             # scan.
-            run_id = store.start_run(0, run_kind=run_kind)
+            if daily_retry is None:
+                run_id = store.start_run(0, run_kind=run_kind)
+                if run_kind == "daily":
+                    from utils.webui_trigger import bind_trigger_daily_run
+
+                    bind_trigger_daily_run(run_id)
+            else:
+                run_id = daily_retry["run_id"]
+                retry_scan_started_at = datetime.fromisoformat(daily_retry["scan_started_at"])
+                logger.info("继续日报 %s，第 %s 次重试", run_id, daily_retry["retry_attempt"])
             store.record_run_phase(run_id, "prepare")
+            _validate_report_output()
             logger.info(f"每日研究 SQLite 状态库已启用: {settings.DAILY_RESEARCH_DB_PATH}")
 
-            # WebDAV is non-critical post-report maintenance. Retry old
-            # uploads before the long scan without letting a remote outage
-            # affect this run's paper identity or delivery state.
             try:
-                sync_summary = deliver_pending_after_report_syncs(store, logger)
-                if sync_summary["claimed"]:
-                    logger.info(
-                        "已补发待处理 WebDAV 同步: 完成 %s，延后 %s",
-                        sync_summary["completed"],
-                        sync_summary["deferred"],
-                    )
-            except Exception as exc:
-                logger.warning("待补发 WebDAV 同步检查失败，将继续生成日报: %s", exc)
+                recover_report_publications(settings.REPORTS_DIR, store.db_path, discard_failed=True)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                logger.warning("旧日报文件尚待发布: %s", error)
 
             # Notification retries are independent from the current paper scan.
             # Do this before processing so an old failed webhook is not delayed
@@ -1264,66 +1565,75 @@ class DailyResearchPipeline:
             # ==================== 阶段2: 关键词准备 ====================
             logger.info(">>> 阶段2: 准备关键词...")
 
-            primary_keywords = getattr(settings, "PRIMARY_KEYWORDS", [])
-            reference_extraction_enabled = bool(
+            use_manual_keywords = bool(getattr(settings, "USE_MANUAL_KEYWORD_LIBRARY", True))
+            use_reference_keywords = bool(
                 getattr(settings, "ENABLE_REFERENCE_EXTRACTION", False)
+                and getattr(settings, "USE_REFERENCE_KEYWORD_LIBRARY", True)
+            )
+            primary_keywords = (
+                getattr(settings, "PRIMARY_KEYWORDS", []) if use_manual_keywords else []
             )
             keyword_error = _keyword_configuration_error(
-                None, primary_keywords, reference_extraction_enabled
+                None, primary_keywords, use_reference_keywords
             )
             if keyword_error:
                 logger.error("错误: %s", keyword_error)
-                fail_result = RunResult(
-                    run_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    success=False,
-                    error_message=keyword_error,
-                )
-                if settings.ENABLE_NOTIFICATIONS and run_kind == "daily":
-                    try:
-                        NotifierAgent().notify(fail_result)
-                    except Exception:
-                        pass
-                if store and run_id:
-                    store.fail_run(run_id, fail_result.error_message)
-                return fail_result
+                return _finish_failed_run(store, run_id, run_kind, notifier, keyword_error)
 
             keyword_agent = KeywordAgent()
             attach_health_recorder = getattr(keyword_agent, "set_health_recorder", None)
             if callable(attach_health_recorder):
                 attach_health_recorder(llm_health_recorder)
-            all_keywords = keyword_agent.get_all_keywords()
+            if use_manual_keywords and use_reference_keywords == bool(settings.ENABLE_REFERENCE_EXTRACTION):
+                all_keywords = keyword_agent.get_all_keywords()
+            else:
+                all_keywords = keyword_agent.get_all_keywords(
+                    use_manual_source=use_manual_keywords,
+                    use_reference_source=use_reference_keywords,
+                )
+
+            # The library table describes available source data, independent
+            # of whether a given source contributes to this run's score.
+            # Mirroring must not turn an optional UI view into a run failure.
+            if store and hasattr(keyword_agent, "sync_keyword_library"):
+                try:
+                    keyword_agent.sync_keyword_library(
+                        store, include_reference=bool(settings.ENABLE_REFERENCE_EXTRACTION)
+                    )
+                except Exception as exc:
+                    logger.warning("关键词库镜像暂不可用：%s", type(exc).__name__)
 
             keyword_error = _keyword_configuration_error(
-                all_keywords, primary_keywords, reference_extraction_enabled
+                all_keywords, primary_keywords, use_reference_keywords
             )
             if keyword_error:
                 logger.error("错误: %s", keyword_error)
-                fail_result = RunResult(
-                    run_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    success=False,
-                    error_message=keyword_error,
-                )
-                if settings.ENABLE_NOTIFICATIONS and run_kind == "daily":
-                    try:
-                        NotifierAgent().notify(fail_result)
-                    except Exception:
-                        pass
-                if store and run_id:
-                    store.fail_run(run_id, fail_result.error_message)
-                return fail_result
+                return _finish_failed_run(store, run_id, run_kind, notifier, keyword_error)
 
             logger.info("关键词准备完成:")
-            if bool(getattr(settings, "PRIMARY_KEYWORD_WEIGHTS_EXPLICIT", False)):
-                logger.info("  - 主要关键词: %d 个（使用独立权重）", len(settings.PRIMARY_KEYWORDS))
-            else:
-                logger.info(
-                    f"  - 主要关键词: {len(settings.PRIMARY_KEYWORDS)} 个（权重 {settings.PRIMARY_KEYWORD_WEIGHT}）"
-                )
-            if settings.ENABLE_REFERENCE_EXTRACTION:
-                ref_count = len(all_keywords) - len(settings.PRIMARY_KEYWORDS)
-                logger.info(f"  - Reference关键词: {ref_count} 个（权重 0.3-0.8）")
+            if use_manual_keywords:
+                if bool(getattr(settings, "PRIMARY_KEYWORD_WEIGHTS_EXPLICIT", False)):
+                    logger.info("  - 主要关键词: %d 个（使用独立权重）", len(primary_keywords))
+                else:
+                    logger.info(
+                        "  - 主要关键词: %d 个（权重 %.2f）",
+                        len(primary_keywords), settings.PRIMARY_KEYWORD_WEIGHT,
+                    )
+            if use_reference_keywords:
+                ref_count = len(all_keywords) - len(primary_keywords)
+                logger.info("  - Reference关键词: %d 个（权重 0.3-0.8）", ref_count)
             logger.info(f"  - 关键词总数: {len(all_keywords)} 个")
             logger.info(f"  - 总权重: {sum(all_keywords.values()):.2f}")
+
+            # In core V2, manual terms remain the core set while reference
+            # terms are auxiliary.  If manual terms are disabled or absent,
+            # the enabled reference terms form the conservative core set.
+            primary_set = set(primary_keywords)
+            effective_primary_keywords = [
+                keyword for keyword in all_keywords if keyword in primary_set
+            ]
+            if not effective_primary_keywords:
+                effective_primary_keywords = list(all_keywords)
 
             learned_terms = _load_learned_terms(store)
             if learned_terms:
@@ -1332,6 +1642,20 @@ class DailyResearchPipeline:
                     len(learned_terms["keyword"]),
                     len(learned_terms["author"]),
                 )
+
+            zotero_ranking_terms = _load_zotero_ranking_terms(store)
+            zotero_ranking_fingerprint = None
+            if zotero_ranking_terms:
+                # Compute once per run, rather than serializing a large
+                # selected library for every paper's cache key.
+                zotero_ranking_fingerprint = stage_input_fingerprint({
+                    "as_of_date": date.today().isoformat(),
+                    "terms": [
+                        [row.get("term"), row.get("term_type"), row.get("weight"), row.get("observed_at")]
+                        for row in zotero_ranking_terms
+                    ],
+                })
+                logger.info("  - Zotero 排序偏好: %d 条来源词证据", len(zotero_ranking_terms))
 
             total_weight = sum(all_keywords.values())
             if settings.normalized_score_strategy() == "core_relevance_v2":
@@ -1415,16 +1739,21 @@ class DailyResearchPipeline:
                     backfill_target_date=target_date,
                 )
                 registered_candidate_count = 0
+                continuing = pending_paper_count > 0
+                sources_to_scan = enabled_backfill_sources
                 if pending_paper_count:
                     logger.info(
                         "过去日报（%s）续跑已登记队列：待处理 %s 篇",
                         target_date.isoformat(),
                         pending_paper_count,
                     )
-                else:
-                    # First batch for this date: scan once, register every
-                    # candidate, then select the capped subset from SQLite.
-                    fetched_by_source = _fetch_backfill_papers(store, run_id, target_date)
+                    covered = store.backfill_scanned_sources(target_date)
+                    sources_to_scan = [source for source in enabled_backfill_sources if source not in covered]
+                if sources_to_scan:
+                    # Record source coverage alongside the candidates, including empty results.
+                    fetched_by_source = _fetch_backfill_papers(
+                        store, run_id, target_date, **({"sources": sources_to_scan} if continuing else {})
+                    )
                     fetched_by_source = _exclude_sqlite_delivered_papers(
                         store, fetched_by_source
                     )
@@ -1436,6 +1765,8 @@ class DailyResearchPipeline:
                         fetched_by_source,
                         queue_scope="backfill",
                         backfill_target_date=target_date,
+                        backfill_scanned_sources=sources_to_scan,
+                        replace_backfill_coverage=not continuing,
                     )
                     papers_by_source, pending_paper_count = store.select_pending_papers(
                         enabled_backfill_sources,
@@ -1479,24 +1810,49 @@ class DailyResearchPipeline:
                 # recovery checkpoint immediately before the source queries, not
                 # before construction/configuration work, so a successful scan
                 # window starts where the APIs were actually queried.
+                scan_started_at = retry_scan_started_at or datetime.now().astimezone()
+                enabled_sources = search_agent.get_enabled_sources()
+                scan_window_options = {}
+                if "arxiv" in enabled_sources:
+                    scan_window_options["arxiv_announcement_grace_days"] = max(
+                        0, int(getattr(settings, "ARXIV_ANNOUNCEMENT_LOOKBACK_GRACE_DAYS", 2))
+                    )
+                if HUGGINGFACE_PAPERS_SOURCE_NAME in enabled_sources:
+                    scan_window_options["huggingface_availability_lag_days"] = max(
+                        0, int(getattr(settings, "HUGGINGFACE_PAPERS_AVAILABILITY_LAG_DAYS", 2))
+                    )
+                    scan_window_options["huggingface_lookback_grace_days"] = max(
+                        0, int(getattr(settings, "HUGGINGFACE_PAPERS_LOOKBACK_GRACE_DAYS", 2))
+                    )
                 effective_scan_days = settings.DAILY_SCAN_WINDOW_DAYS
+                source_days = {}
                 if store and run_id:
                     # A failed run must not let its unreported papers age out of
                     # the user-configured window.  The store records a per-source
                     # checkpoint only after a complete report/no-paper scan has
                     # committed, so this recovery window is expanded precisely
                     # when a prior scan did not reach a durable terminal state.
-                    effective_scan_days = store.prepare_scan(
-                        run_id,
-                        settings.DAILY_SCAN_WINDOW_DAYS,
-                        search_agent.get_enabled_sources(),
-                    )
+                    if daily_retry is None:
+                        effective_scan_days = store.prepare_scan(
+                            run_id,
+                            settings.DAILY_SCAN_WINDOW_DAYS,
+                            enabled_sources,
+                            now=scan_started_at,
+                            window_options=scan_window_options,
+                        )
+                    else:
+                        if set(json.loads(daily_retry["scanned_sources_json"])) != set(enabled_sources):
+                            raise ValueError("日报重试时启用的数据源已变更，请重新开始每日研究")
+                        effective_scan_days = int(daily_retry["scan_days"])
+                        scan_window_options = store.retry_scan_window_options(run_id, scan_window_options)
+                    source_days = store.scan_source_days(run_id)
                     if effective_scan_days > settings.DAILY_SCAN_WINDOW_DAYS:
                         logger.warning(
-                            "日报恢复扫描窗口已扩展: 配置 %s 天 -> %s 天；"
+                            "日报恢复扫描窗口已扩展: %s；"
                             "已交付版本会由 SQLite 账本过滤，不会重复推送",
-                            settings.DAILY_SCAN_WINDOW_DAYS,
-                            effective_scan_days,
+                            ", ".join(f"{source} {days} 天" for source, days in source_days.items()
+                                      if days > settings.DAILY_SCAN_WINDOW_DAYS)
+                            or f"{effective_scan_days} 天",
                         )
 
                 try:
@@ -1508,7 +1864,7 @@ class DailyResearchPipeline:
                         # supplementary feeds/each OpenAlex journal emit a source
                         # summary. A callback failure aborts before reports or
                         # watermarks can make an incomplete scan look complete.
-                        for receipt_source in search_agent.get_enabled_sources():
+                        for receipt_source in enabled_sources:
                             scan_receipt_callbacks[receipt_source] = (
                                 lambda receipt, source=receipt_source: store.record_scan_receipt(
                                     run_id, source, receipt
@@ -1517,49 +1873,51 @@ class DailyResearchPipeline:
                     papers_by_source: Dict[str, List[PaperMetadata]] = search_agent.fetch_all_papers(
                         days=effective_scan_days,
                         scan_receipt_callbacks=scan_receipt_callbacks,
+                        scan_started_at=scan_started_at,
+                        scan_window_options=scan_window_options,
+                        split_arxiv_submitted=(
+                            daily_retry is not None and daily_retry["retry_submitted_conflicts"] >= 2
+                        ),
+                        days_by_source=source_days,
+                        defer_journal_enrichment=True,
                     )
+                except ArxivRequestDeferred as exc:
+                    if not (run_kind == "daily" and store is not None and run_id):
+                        raise
+                    from utils.daily_retry import MAX_DAILY_RETRIES, daily_retry_deadline
+
+                    retry_at = daily_retry_deadline(
+                        exc.retry_at, daily_retry["retry_attempt"] if daily_retry else 0
+                    )
+                    source_retry_pending = store.defer_daily_run(
+                        run_id, retry_at, str(exc),
+                        max_retries=MAX_DAILY_RETRIES,
+                        submitted_pagination_conflict=getattr(exc, "submitted_pagination_conflict", False),
+                    )
+                    if source_retry_pending:
+                        logger.warning(
+                            "日报 %s 待重试，%s 后自动继续：%s",
+                            run_id, datetime.fromtimestamp(retry_at).astimezone().isoformat(), exc,
+                        )
+                        raise
+                    error = f"日报重试次数已用完：{exc}"
+                    logger.error("%s", error)
+                    return _finish_failed_run(store, run_id, run_kind, notifier, error)
                 except SourceScanReceiptError as sre:
                     error_detail = str(sre)
                     logger.error("数据源扫描收据持久化失败，终止本次运行: %s", error_detail)
-                    receipt_fail_result = RunResult(
-                        run_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        success=False,
-                        error_message=f"数据源扫描收据失败: {error_detail}",
+                    return _finish_failed_run(
+                        store, run_id, run_kind, notifier, error_detail,
+                        summary=f"数据源扫描收据失败: {error_detail}",
                     )
-                    if settings.ENABLE_NOTIFICATIONS and run_kind == "daily":
-                        try:
-                            NotifierAgent().notify(receipt_fail_result)
-                            NotifierAgent().notify_error(
-                                "source_scan_receipt",
-                                "数据源扫描收据持久化失败；本次日报已终止，"
-                                "以避免将无完整扫描证据的结果标记为成功。",
-                            )
-                        except Exception as ne:
-                            logger.warning("发送扫描收据错误通知失败: %s", ne)
-                    if store and run_id:
-                        store.fail_run(run_id, error_detail)
-                    return receipt_fail_result
                 except ArxivFetchError as afe:
                     # ArXiv 抓取彻底失败（多次重试后仍无法获取任何论文）
                     error_detail = str(afe)
                     logger.error(f"ArXiv 抓取失败，终止本次运行: {error_detail}")
-                    fetch_fail_result = RunResult(
-                        run_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        success=False,
-                        error_message=f"ArXiv 抓取失败: {error_detail}",
+                    return _finish_failed_run(
+                        store, run_id, run_kind, notifier, error_detail,
+                        summary=f"ArXiv 抓取失败: {error_detail}",
                     )
-                    if settings.ENABLE_NOTIFICATIONS and run_kind == "daily":
-                        try:
-                            NotifierAgent().notify(fetch_fail_result)
-                            NotifierAgent().notify_error(
-                                "arxiv_fetch",
-                                f"ArXiv 论文抓取失败\n\n错误详情：{error_detail}\n\n建议检查网络连接及 ArXiv 服务状态。",
-                            )
-                        except Exception as ne:
-                            logger.warning(f"发送错误通知失败: {ne}")
-                    if store and run_id:
-                        store.fail_run(run_id, error_detail)
-                    return fetch_fail_result
                 except HuggingFacePapersFetchError as hfe:
                     # The optional source is still fail-closed once enabled: an
                     # incomplete curated feed must not be reported as an empty
@@ -1567,25 +1925,10 @@ class DailyResearchPipeline:
                     # recovery window before the next run.
                     error_detail = str(hfe)
                     logger.error("Hugging Face Papers 抓取失败，终止本次运行: %s", error_detail)
-                    fetch_fail_result = RunResult(
-                        run_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        success=False,
-                        error_message=f"Hugging Face Papers 抓取失败: {error_detail}",
+                    return _finish_failed_run(
+                        store, run_id, run_kind, notifier, error_detail,
+                        summary=f"Hugging Face Papers 抓取失败: {error_detail}",
                     )
-                    if settings.ENABLE_NOTIFICATIONS and run_kind == "daily":
-                        try:
-                            NotifierAgent().notify(fetch_fail_result)
-                            NotifierAgent().notify_error(
-                                "huggingface_papers_fetch",
-                                "Hugging Face Papers 抓取失败\n\n"
-                                f"错误详情：{error_detail}\n\n"
-                                "已终止本次日报，以避免产生不完整的数据源结果。",
-                            )
-                        except Exception as ne:
-                            logger.warning("发送错误通知失败: %s", ne)
-                    if store and run_id:
-                        store.fail_run(run_id, error_detail)
-                    return fetch_fail_result
                 except OpenAlexFetchError as oae:
                     # Enabled journals are part of the requested daily scope.  A
                     # malformed entry, failed page, or partial journal list must
@@ -1594,25 +1937,10 @@ class DailyResearchPipeline:
                     # the source watermark unchanged for a full retry next run.
                     error_detail = str(oae)
                     logger.error("OpenAlex 期刊抓取失败，终止本次运行: %s", error_detail)
-                    fetch_fail_result = RunResult(
-                        run_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        success=False,
-                        error_message=f"OpenAlex 期刊抓取失败: {error_detail}",
+                    return _finish_failed_run(
+                        store, run_id, run_kind, notifier, error_detail,
+                        summary=f"OpenAlex 期刊抓取失败: {error_detail}",
                     )
-                    if settings.ENABLE_NOTIFICATIONS and run_kind == "daily":
-                        try:
-                            NotifierAgent().notify(fetch_fail_result)
-                            NotifierAgent().notify_error(
-                                "openalex_fetch",
-                                "OpenAlex 期刊论文抓取失败\n\n"
-                                f"错误详情：{error_detail}\n\n"
-                                "已终止本次日报，以避免产生不完整的期刊数据源结果。",
-                            )
-                        except Exception as ne:
-                            logger.warning("发送错误通知失败: %s", ne)
-                    if store and run_id:
-                        store.fail_run(run_id, error_detail)
-                    return fetch_fail_result
 
                 # SQLite is the only authoritative delivery ledger. Filter exact
                 # source/version deliveries before registering new queue entries.
@@ -1629,11 +1957,22 @@ class DailyResearchPipeline:
                     search_agent.get_enabled_sources(),
                     int(getattr(settings, "DAILY_MAX_PAPERS_PER_RUN", 0)),
                 )
+                selected_journals = [paper for source, papers in papers_by_source.items()
+                                     if source not in {"arxiv", HUGGINGFACE_PAPERS_SOURCE_NAME} for paper in papers]
+                if selected_journals:
+                    search_agent.enrich_selected_journal_papers(selected_journals)
                 total_papers_count = sum(len(papers) for papers in papers_by_source.values())
                 deferred_paper_count = pending_paper_count - total_papers_count
 
             if total_papers_count == 0:
-                if run_kind == "supplement":
+                metadata_failed = run_kind == "supplement" and supplement_fetch_failures > 0
+                metadata_error = (
+                    f"补充元数据获取失败：{supplement_fetch_failures} 条积压已保留供后续重试"
+                    if metadata_failed else None
+                )
+                if metadata_failed:
+                    logger.warning(metadata_error)
+                elif run_kind == "supplement":
                     logger.info("补充积压中没有可处理的论文。")
                     print("\n补充积压中没有可处理的论文，程序退出。")
                 else:
@@ -1641,7 +1980,8 @@ class DailyResearchPipeline:
                     print("\n未找到新的或待恢复的论文，程序退出。")
                 no_papers_result = RunResult(
                     run_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    success=True,
+                    success=not metadata_failed,
+                    error_message=metadata_error,
                     deferred_paper_count=deferred_paper_count,
                     issues=_notification_issue_messages(
                         [],
@@ -1652,15 +1992,24 @@ class DailyResearchPipeline:
                     ),
                 )
                 if store and run_id:
-                    store.complete_run(run_id, {})
-                    # The scan/checkpoint commit is complete before the
-                    # optional status notification. A provider failure must
-                    # never turn an already completed no-paper run back into
-                    # a failed run or reopen its recovery window.
+                    if metadata_failed:
+                        store.fail_run(run_id, metadata_error)
+                        return no_papers_result
+                    entries = []
+                    if settings.ENABLE_NOTIFICATIONS and run_kind == "daily" and settings.NOTIFY_ON_SUCCESS:
+                        try:
+                            notifier = notifier or NotifierAgent()
+                            entries = _run_result_notification_entries(notifier, no_papers_result)
+                        except Exception as exc:
+                            logger.warning("准备无新论文通知时出错: %s", type(exc).__name__)
+                    store.complete_run(run_id, {}, notification_entries=entries)
                     report_delivery_committed = True
-                if settings.ENABLE_NOTIFICATIONS and run_kind == "daily":
-                    # No-paper runs do not have a report delivery to recover;
-                    # retain the legacy best-effort behaviour for this status-only notice.
+                    if entries:
+                        try:
+                            notifier.deliver_pending_run_results(store, run_id=run_id)
+                        except Exception as exc:
+                            logger.warning("无新论文通知已保留待补发: %s", type(exc).__name__)
+                elif settings.ENABLE_NOTIFICATIONS and run_kind == "daily":
                     try:
                         (notifier or NotifierAgent()).notify(no_papers_result)
                     except Exception as exc:
@@ -1694,7 +2043,31 @@ class DailyResearchPipeline:
             translation_cache = {}
             cache_lock = threading.Lock()
             stage_errors = []
+            auth_failed = threading.Event()
             logger.debug("翻译缓存已启用")
+
+            def score_paper(source, paper):
+                previous = (
+                    search_agent.get_previous_processed_version(paper.paper_id, source)
+                    if store is None and search_agent is not None else None
+                )
+                return _score_or_hydrate_paper(
+                    run_id, source, paper, analysis_agent, all_keywords, translation_cache,
+                    cache_lock, store, learned_terms, previous,
+                    primary_keywords_override=effective_primary_keywords,
+                    zotero_ranking_terms=zotero_ranking_terms,
+                    zotero_ranking_fingerprint=zotero_ranking_fingerprint,
+                    auth_failed=auth_failed,
+                )
+
+            def record_failure(source, paper, error):
+                # A skipped request stays pending without consuming a paper retry.
+                if not isinstance(error.__cause__, _LowCostModelBlocked):
+                    logger.warning("论文评分/翻译本次失败，已保留供下次重试 (%s...): %s", paper.title[:30], error)
+                    if store:
+                        stage = error.stage if isinstance(error, PaperStageError) else "score"
+                        store.update_error(run_id, source, paper.paper_id, str(error), stage=stage)
+                stage_errors.append((source, paper.paper_id, str(error)))
 
             for source, papers in papers_by_source.items():
                 if not papers:
@@ -1702,98 +2075,34 @@ class DailyResearchPipeline:
 
                 logger.info(f"  评分数据源 [{source}]: {len(papers)} 篇论文")
                 scored_papers = []
-
-                if settings.ENABLE_CONCURRENCY and len(papers) > 1:
-                    logger.info(f"    使用并发模式 (workers={settings.CONCURRENCY_WORKERS})")
-                    with tqdm(
-                        total=len(papers), desc=f"📊 [{source}] 评分", unit="篇", ncols=100
-                    ) as pbar:
-                        with ThreadPoolExecutor(
-                            max_workers=settings.CONCURRENCY_WORKERS
-                        ) as executor:
-                            futures = {
-                                executor.submit(
-                                    _score_or_hydrate_paper,
-                                    run_id,
-                                    source,
-                                    paper,
-                                    analysis_agent,
-                                    all_keywords,
-                                    translation_cache,
-                                    cache_lock,
-                                    store,
-                                    learned_terms,
-                                    (
-                                        None
-                                        if store or search_agent is None
-                                        else search_agent.get_previous_processed_version(
-                                            paper.paper_id, source
-                                        )
-                                    ),
-                                ): paper
-                                for paper in papers
-                            }
+                with tqdm(total=len(papers), desc=f"📊 [{source}] 评分", unit="篇", ncols=100) as pbar:
+                    if settings.ENABLE_CONCURRENCY and len(papers) > 1:
+                        logger.info("    使用并发模式 (workers=%s)", settings.CONCURRENCY_WORKERS)
+                        executor = ThreadPoolExecutor(max_workers=settings.CONCURRENCY_WORKERS)
+                        interrupted = False
+                        try:
+                            futures = {executor.submit(score_paper, source, paper): paper for paper in papers}
                             for future in as_completed(futures):
                                 try:
-                                    result = future.result()
-                                    scored_papers.append(result)
-                                except Exception as e:
-                                    paper = futures[future]
-                                    logger.warning(
-                                        "论文评分/翻译本次失败，已保留供下次重试 (%s...): %s",
-                                        paper.title[:30],
-                                        e,
-                                    )
-                                    if store:
-                                        stage = e.stage if isinstance(e, PaperStageError) else "score"
-                                        store.update_error(
-                                            run_id, source, paper.paper_id, str(e), stage=stage
-                                        )
-                                    stage_errors.append((source, paper.paper_id, str(e)))
+                                    scored_papers.append(future.result())
+                                except Exception as exc:
+                                    record_failure(source, futures[future], exc)
                                 pbar.update(1)
-                else:
-                    with tqdm(
-                        total=len(papers), desc=f"📊 [{source}] 评分", unit="篇", ncols=100
-                    ) as pbar:
+                        except KeyboardInterrupt:
+                            interrupted = True
+                            executor.shutdown(wait=False, cancel_futures=True)
+                            raise
+                        finally:
+                            if not interrupted:
+                                executor.shutdown(wait=True)
+                    else:
                         for idx, paper in enumerate(papers, 1):
                             pbar.set_description(f"📊 [{source}] [{idx}/{len(papers)}]")
                             pbar.set_postfix_str(f"{paper.title[:35]}...")
-
                             try:
-                                result = _score_or_hydrate_paper(
-                                    run_id,
-                                    source,
-                                    paper,
-                                    analysis_agent,
-                                    all_keywords,
-                                    translation_cache,
-                                    cache_lock,
-                                    store,
-                                    learned_terms,
-                                    (
-                                        None
-                                        if store or search_agent is None
-                                        else search_agent.get_previous_processed_version(
-                                            paper.paper_id, source
-                                        )
-                                    ),
-                                )
-                            except Exception as e:
-                                logger.warning(
-                                    "论文评分/翻译本次失败，已保留供下次重试 (%s...): %s",
-                                    paper.title[:30],
-                                    e,
-                                )
-                                if store:
-                                    stage = e.stage if isinstance(e, PaperStageError) else "score"
-                                    store.update_error(
-                                        run_id, source, paper.paper_id, str(e), stage=stage
-                                    )
-                                stage_errors.append((source, paper.paper_id, str(e)))
-                                pbar.update(1)
-                                continue
-
-                            scored_papers.append(result)
+                                scored_papers.append(score_paper(source, paper))
+                            except Exception as exc:
+                                record_failure(source, paper, exc)
                             pbar.update(1)
 
                 scored_papers_by_source[source] = scored_papers
@@ -1816,6 +2125,17 @@ class DailyResearchPipeline:
             store.record_run_phase(run_id, "analyze")
             analyses_by_source: Dict[str, List[Dict[str, Any]]] = {}
             analysis_errors = []
+            analysis_auth_failed = threading.Event()
+
+            def record_analysis_error(source, paper_info, error):
+                if not isinstance(error, _HighCostModelBlocked):
+                    logger.warning(
+                        "深度分析本次失败，已保留供下次重试 (%s...): %s", paper_info["title"][:30], error,
+                    )
+                    if store:
+                        stage = error.stage if isinstance(error, PaperStageError) else "analysis"
+                        store.update_error(run_id, source, paper_info["paper_id"], str(error), stage=stage)
+                analysis_errors.append((source, paper_info["paper_id"], str(error)))
 
             if not settings.DAILY_ENABLE_DEEP_ANALYSIS:
                 logger.info(
@@ -1878,12 +2198,14 @@ class DailyResearchPipeline:
                             unit="篇",
                             ncols=100,
                         ) as pbar:
-                            with ThreadPoolExecutor(
+                            executor = ThreadPoolExecutor(
                                 max_workers=settings.CONCURRENCY_WORKERS
-                            ) as executor:
+                            )
+                            interrupted = False
+                            try:
                                 futures = {
                                     executor.submit(
-                                        _deep_analyze_single_paper, paper_info, analysis_agent
+                                        _deep_analyze_single_paper, paper_info, analysis_agent, analysis_auth_failed
                                     ): paper_info
                                     for paper_info in papers_to_analyze
                                 }
@@ -1929,26 +2251,16 @@ class DailyResearchPipeline:
                                             )
                                             pbar.write(f"  ✗ 失败: {paper_info['title'][:55]}...")
                                     except Exception as e:
-                                        logger.warning(
-                                            "深度分析本次失败，已保留供下次重试 (%s...): %s",
-                                            paper_info["title"][:30],
-                                            e,
-                                        )
-                                        if store:
-                                            store.update_error(
-                                                run_id,
-                                                source,
-                                                paper_info["paper_id"],
-                                                str(e),
-                                                stage=(
-                                                    e.stage if isinstance(e, PaperStageError) else "analysis"
-                                                ),
-                                            )
-                                        analysis_errors.append(
-                                            (source, paper_info["paper_id"], str(e))
-                                        )
+                                        record_analysis_error(source, paper_info, e)
                                         pbar.write(f"  ✗ 异常: {paper_info['title'][:55]}...")
                                     pbar.update(1)
+                            except KeyboardInterrupt:
+                                interrupted = True
+                                executor.shutdown(wait=False, cancel_futures=True)
+                                raise
+                            finally:
+                                if not interrupted:
+                                    executor.shutdown(wait=True)
                     else:
                         with tqdm(
                             total=len(papers_to_analyze),
@@ -1961,7 +2273,7 @@ class DailyResearchPipeline:
                                 pbar.set_postfix_str(f"{paper_info['title'][:35]}...")
 
                                 try:
-                                    result = _deep_analyze_single_paper(paper_info, analysis_agent)
+                                    result = _deep_analyze_single_paper(paper_info, analysis_agent, analysis_auth_failed)
                                     qualified_papers_with_analysis.append(
                                         {"paper_id": result["paper_id"], "analysis": result["analysis"]}
                                     )
@@ -1983,22 +2295,7 @@ class DailyResearchPipeline:
                                     else:
                                         pbar.write(f"  ✓ 完成: {result['title'][:55]}...")
                                 except Exception as e:
-                                    logger.warning(
-                                        "深度分析本次失败，已保留供下次重试 (%s...): %s",
-                                        paper_info["title"][:30],
-                                        e,
-                                    )
-                                    if store:
-                                        store.update_error(
-                                            run_id,
-                                            source,
-                                            paper_info["paper_id"],
-                                            str(e),
-                                            stage=(
-                                                e.stage if isinstance(e, PaperStageError) else "analysis"
-                                            ),
-                                        )
-                                    analysis_errors.append((source, paper_info["paper_id"], str(e)))
+                                    record_analysis_error(source, paper_info, e)
                                     pbar.write(f"  ✗ 失败: {paper_info['title'][:55]}...")
 
                                 pbar.update(1)
@@ -2041,10 +2338,15 @@ class DailyResearchPipeline:
             # 历史遗漏补充报告会显式传入该自然周周日 + 实际运行时刻，因而
             # 报告查看页按历史周排序，同时同周多批可由微秒时间戳安全区分。
             effective_report_timestamp = report_timestamp or datetime.now()
+            if retry_scan_started_at is not None:
+                effective_report_timestamp = datetime.combine(
+                    retry_scan_started_at.astimezone().date(), effective_report_timestamp.time()
+                )
             if run_kind == "backfill":
                 effective_report_timestamp = datetime.combine(
                     target_date, datetime.now().time()
                 )
+            publication = ReportPublication(settings.REPORTS_DIR, run_id)
             report_paths = reporter.generate_reports_by_source(
                 scored_papers_by_source=reportable_papers_by_source,
                 keywords_dict=all_keywords,
@@ -2052,8 +2354,11 @@ class DailyResearchPipeline:
                 token_usage=token_counter.get_summary() if settings.TOKEN_TRACKING_ENABLED else None,
                 report_kind="supplement" if run_kind == "supplement" else "daily",
                 report_timestamp=effective_report_timestamp,
+                run_id=run_id,
+                run_mode=run_kind,
+                publication=publication,
             )
-            _validate_report_paths(report_paths, reportable_papers_by_source)
+            _validate_report_paths(publication.staged_paths(report_paths), reportable_papers_by_source)
 
             # Commit the critical daily-delivery state before optional keyword
             # trend post-processing.  A later interruption therefore cannot turn
@@ -2099,7 +2404,9 @@ class DailyResearchPipeline:
                 if settings.ENABLE_NOTIFICATIONS and run_kind == "daily":
                     try:
                         notifier = notifier or NotifierAgent()
-                        notification_entries = _run_result_notification_entries(notifier, run_result)
+                        notification_entries = _run_result_notification_entries(
+                            notifier, run_result, report_archive=publication.archive
+                        )
                     except Exception as exc:
                         # A malformed/temporarily unavailable notifier must not
                         # reopen already analyzed papers.  A normal provider
@@ -2115,6 +2422,13 @@ class DailyResearchPipeline:
                     report_at=effective_report_timestamp,
                 )
                 report_delivery_committed = True
+                try:
+                    publication.publish(report_paths)
+                except OSError as error:
+                    logger.error("日报已提交，文件等待恢复发布: %s", error)
+                    run_result.issues.append("日报文件等待恢复发布。")
+                if maintenance_entry is not None:
+                    logger.info("报告后 WebDAV 同步已排队")
 
                 if run_kind == "supplement" and supplement_identities:
                     # Only the papers included in the committed report are
@@ -2159,20 +2473,6 @@ class DailyResearchPipeline:
                             "补充运行保留 %s 条未完成积压，下一次读取旧历史会重试",
                             retained,
                         )
-
-                # Report delivery has already committed.  A WebDAV failure now
-                # only reschedules its own outbox row and can never make this
-                # paper version appear as new on a later day.
-                try:
-                    sync_summary = deliver_pending_after_report_syncs(store, logger)
-                    if sync_summary["claimed"]:
-                        logger.info(
-                            "报告后 WebDAV 同步: 完成 %s，待补发 %s",
-                            sync_summary["completed"],
-                            sync_summary["deferred"],
-                        )
-                except Exception as exc:
-                    logger.error("报告后 WebDAV 同步调度异常，已保留待补发状态: %s", exc)
 
             # ==================== 关键词趋势处理（已拆出主流程） ====================
             # 关键词标准化/趋势报告改由 cron 在每天 0 点静默执行
@@ -2266,26 +2566,16 @@ class DailyResearchPipeline:
                 error_message="用户中断程序执行",
             )
         except Exception as e:
+            if source_retry_pending:
+                raise
             logger.error(f"程序执行出错: {e}", exc_info=True)
             print(f"\n❌ 程序执行失败: {e}")
             print("详细错误信息已记录到日志文件")
-            if store and run_id and not report_delivery_committed:
-                store.fail_run(run_id, str(e))
-            import traceback
-
-            traceback.print_exc()
-
-            if settings.ENABLE_NOTIFICATIONS and run_kind == "daily":
+            if not report_delivery_committed:
                 try:
-                    fail_result = RunResult(
-                        run_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        success=False,
-                        error_message=str(e),
-                    )
-                    NotifierAgent().notify(fail_result)
-                except Exception:
-                    pass
-
+                    _finish_failed_run(store, run_id, run_kind, notifier, str(e))
+                except Exception as state_error:
+                    logger.error("无法保存日报失败状态: %s", type(state_error).__name__)
             raise
         finally:
             # 无论成功、失败还是中断都关闭数据源会话；一次运行会打开多个
@@ -2313,26 +2603,27 @@ class DailyResearchPipeline:
                 except Exception:
                     logger.debug("Token 用量记录失败", exc_info=True)
 
-            # 运行收尾后按配置做一次压缩数据库备份；SQLite 是队列与偏好
-            # 数据的唯一真相源，备份失败不影响运行结果本身。
-            try:
-                from utils.backup import run_scheduled_backup
+            if not source_retry_pending:
+                # 运行收尾后按配置做一次压缩数据库备份；SQLite 是队列与偏好
+                # 数据的唯一真相源，备份失败不影响运行结果本身。
+                try:
+                    from utils.backup import run_scheduled_backup
 
-                backup_result = run_scheduled_backup(logger=logger)
-                if backup_result and backup_result.get("created"):
-                    if backup_result.get("uploaded"):
-                        upload_note = "，已上传 WebDAV"
-                    elif backup_result.get("skipped_reason") == "already_on_remote":
-                        upload_note = "，WebDAV 已有同名副本，跳过上传"
-                    elif backup_result.get("skipped_reason"):
-                        upload_note = "，WebDAV 增量跳过（内容未变化）"
-                    else:
-                        upload_note = ""
-                    logger.info(
-                        "数据库备份完成: %s（%d 字节%s）",
-                        backup_result.get("name"),
-                        backup_result.get("size_bytes", 0),
-                        upload_note,
-                    )
-            except Exception:
-                logger.warning("运行后数据库备份失败", exc_info=True)
+                    backup_result = run_scheduled_backup(logger=logger)
+                    if backup_result and backup_result.get("created"):
+                        if backup_result.get("uploaded"):
+                            upload_note = "，已上传 WebDAV"
+                        elif backup_result.get("skipped_reason") == "already_on_remote":
+                            upload_note = "，WebDAV 已有同名副本，跳过上传"
+                        elif backup_result.get("skipped_reason"):
+                            upload_note = "，WebDAV 增量跳过（内容未变化）"
+                        else:
+                            upload_note = ""
+                        logger.info(
+                            "数据库备份完成: %s（%d 字节%s）",
+                            backup_result.get("name"),
+                            backup_result.get("size_bytes", 0),
+                            upload_note,
+                        )
+                except Exception:
+                    logger.warning("运行后数据库备份失败", exc_info=True)

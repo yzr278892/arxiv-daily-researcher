@@ -50,7 +50,7 @@ def _journal_paper(pid: str, published: datetime) -> PaperMetadata:
 class _Agent:
     deep_template = {}
 
-    def score_paper_with_keywords(self, title, authors, abstract, keywords_dict, learned_terms=None):
+    def score_paper_with_keywords(self, title, authors, abstract, keywords_dict, learned_terms=None, **_kwargs):
         from agents.analysis_agent import WeightedScoreResponse
 
         return WeightedScoreResponse(
@@ -197,12 +197,6 @@ class BackfillPipelineTests(unittest.TestCase):
                 stack.enter_context(patch("modes.daily_research.Reporter", _Reporter))
                 stack.enter_context(
                     patch(
-                        "modes.daily_research.deliver_pending_after_report_syncs",
-                        return_value={"claimed": 0},
-                    )
-                )
-                stack.enter_context(
-                    patch(
                         "modes.daily_research.after_report_sync_maintenance_entry",
                         return_value=None,
                     )
@@ -210,7 +204,7 @@ class BackfillPipelineTests(unittest.TestCase):
                 fetch_between = stack.enter_context(
                     patch(
                         "modes.daily_research.SearchAgent.fetch_papers_between",
-                        return_value=scanned,
+                        side_effect=[scanned, {}],
                     )
                 )
                 stack.enter_context(
@@ -219,24 +213,27 @@ class BackfillPipelineTests(unittest.TestCase):
                 result = DailyResearchPipeline().run(
                     run_kind="backfill", target_date=target
                 )
-                second_result = DailyResearchPipeline().run(
-                    run_kind="backfill", target_date=target
-                )
+                with patch.object(settings, "ENABLED_SOURCES", ["arxiv", "prl", "pra"]):
+                    second_result = DailyResearchPipeline().run(
+                        run_kind="backfill", target_date=target
+                    )
 
             self.assertTrue(result.success)
-            # 上限 2：跨来源候选共 3 篇，第二批从 SQLite 续跑且不重复抓取。
+            # 第二批从 SQLite 续跑，并且只扫描刚启用的期刊。
             self.assertEqual(result.total_papers_fetched, 2)
             self.assertEqual(result.deferred_paper_count, 1)
             self.assertTrue(second_result.success)
             self.assertEqual(second_result.total_papers_fetched, 1)
             self.assertEqual(second_result.deferred_paper_count, 0)
-            self.assertEqual(fetch_between.call_count, 1)
+            self.assertEqual(fetch_between.call_count, 2)
+            self.assertEqual(fetch_between.call_args.kwargs["sources"], ["pra"])
             self.assertEqual(len(reporter_calls), 2)
             for reporter_call in reporter_calls:
                 self.assertEqual(reporter_call["report_timestamp"].date(), target)
                 self.assertEqual(reporter_call["report_kind"], "daily")
 
             store = DailyResearchStore(db_path)
+            self.assertEqual(store.backfill_scanned_sources(target), {"arxiv", "prl", "pra"})
             self.assertTrue(store.is_paper_delivered_strict("arxiv", "2601.1v1"))
             self.assertTrue(store.is_paper_delivered_strict("arxiv", "2601.2v1"))
             self.assertTrue(

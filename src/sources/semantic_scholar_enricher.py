@@ -7,11 +7,13 @@ Semantic Scholar 数据增强器
 import logging
 import threading
 import time
+from urllib.parse import quote
 import requests
 from typing import Callable, Dict, List, Optional
 from tenacity import retry, stop_after_attempt, wait_exponential, before_sleep_log
 
 from .base_source import normalize_arxiv_identifier
+from utils.request_identity import PROJECT_USER_AGENT
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +60,7 @@ class SemanticScholarEnricher:
             if api_key
             else self.ANONYMOUS_MIN_REQUEST_INTERVAL_SECONDS
         )
-        self.session.headers.update({
-            "User-Agent": "ArxivDailyResearcher/2.0 (https://github.com/yzr278892/arxiv-daily-researcher; yzr278892@gmail.com)"
-        })
+        self.session.headers["User-Agent"] = PROJECT_USER_AGENT
 
         if api_key:
             self.session.headers.update({
@@ -215,7 +215,7 @@ class SemanticScholarEnricher:
                 return None
 
             # 构建请求 URL
-            url = f"{self.API_BASE_URL}/paper/DOI:{clean_doi}"
+            url = f"{self.API_BASE_URL}/paper/DOI:{quote(clean_doi, safe='/')}"
             params = {
                 "fields": "tldr"
             }
@@ -275,7 +275,7 @@ class SemanticScholarEnricher:
                 logger.debug("Semantic Scholar 跳过无效 DOI 元数据查询")
                 return None
 
-            url = f"{self.API_BASE_URL}/paper/DOI:{clean_doi}"
+            url = f"{self.API_BASE_URL}/paper/DOI:{quote(clean_doi, safe='/')}"
             params = {"fields": self.PAPER_INFO_FIELDS}
 
             response = self._api_get(url, params)
@@ -412,7 +412,7 @@ class SemanticScholarEnricher:
             if not clean_doi:
                 return None
 
-            url = f"{self.API_BASE_URL}/paper/DOI:{clean_doi}"
+            url = f"{self.API_BASE_URL}/paper/DOI:{quote(clean_doi, safe='/')}"
             params = {
                 "fields": "externalIds"
             }

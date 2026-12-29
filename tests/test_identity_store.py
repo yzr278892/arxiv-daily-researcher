@@ -325,6 +325,30 @@ class IdentityStoreTests(unittest.TestCase):
                 checkpoint_time.isoformat(),
             )
 
+    def test_first_scan_window_survives_failures_and_migration_until_success(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "daily.db"
+            store = DailyResearchStore(path)
+            start = datetime(2026, 8, 1, tzinfo=timezone.utc)
+            first = store.start_run(0)
+            self.assertEqual(store.prepare_scan(first, 3, ["prl"], now=start), 3)
+            store.recover_interrupted_runs()
+            # Simulate upgrading a database with the original scan plan only.
+            with store._connect() as conn:
+                conn.execute("DROP TABLE daily_initial_scan_windows")
+                conn.execute("DELETE FROM schema_migrations WHERE migration = 'initial_scan_windows'")
+            store = DailyResearchStore(path)
+            retry = store.start_run(0)
+            self.assertEqual(store.prepare_scan(retry, 1, ["prl"], now=start + timedelta(days=4)), 7)
+            store.fail_run(retry, "source failed")
+            recovery = store.start_run(0)
+            recovered_at = start + timedelta(days=6)
+            self.assertEqual(store.prepare_scan(recovery, 2, ["prl"], now=recovered_at), 9)
+            store.record_scan_receipt(recovery, "prl", _source_receipt("prl"))
+            store.complete_run(recovery)
+            following = store.start_run(0)
+            self.assertEqual(store.prepare_scan(following, 2, ["prl"], now=recovered_at + timedelta(days=1)), 2)
+
     def test_checkpoint_requires_successful_receipt_for_every_planned_source(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             store = DailyResearchStore(Path(temp_dir) / "daily.db")
@@ -368,6 +392,8 @@ class IdentityStoreTests(unittest.TestCase):
                 ),
                 10,
             )
+            self.assertEqual(store.scan_source_days(next_run), {"arxiv": 10, "prl": 3})
+            self.assertEqual(DailyResearchStore(store.db_path).scan_source_days(next_run), {"arxiv": 10, "prl": 3})
 
     def test_run_state_transitions_are_one_way(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -600,28 +626,51 @@ class IdentityStoreTests(unittest.TestCase):
                 DailyResearchStore(fresh)
             self.assertEqual(migration.call_count, 1)
 
-    def test_entity_coverage_probe_is_cached_until_a_paper_is_inserted(self):
+    def test_stage_state_backfill_repairs_partial_upgrade_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "daily.db"
+            store = DailyResearchStore(database)
+            with store._connect() as conn:
+                # Emulate an upgrade that added the columns before inferring
+                # states from the stored outputs.
+                conn.execute("DELETE FROM schema_migrations WHERE migration = 'stage_state'")
+                conn.execute(
+                    """
+                    INSERT INTO daily_papers(
+                        source, paper_id, first_seen_at, last_seen_at, paper_json,
+                        score_json, abstract_cn, analysis_json
+                    ) VALUES ('arxiv', '2608.00001v1', '', '', '{}', '{}', '摘要', '{}')
+                    """
+                )
+
+            record = DailyResearchStore(database).get_paper_record("arxiv", "2608.00001v1")
+            self.assertEqual(
+                [record[key] for key in ("score_status", "translation_status", "analysis_status")],
+                ["succeeded", "succeeded", "succeeded"],
+            )
+
+            with patch.object(DailyResearchStore, "_migrate_stage_state") as migration:
+                DailyResearchStore(database)
+            migration.assert_not_called()
+
+    def test_entity_coverage_probes_use_the_entity_index_after_an_unrelated_commit(self):
         """Archive reads must not rescan ``daily_papers`` for entity gaps."""
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = Path(temp_dir) / "daily.db"
             store = DailyResearchStore(db_path)
             store._ensure_paper_entity_coverage()
-            self.assertTrue(store._entity_coverage_valid)
-
-            with patch.object(
-                DailyResearchStore, "_migrate_paper_entities"
-            ) as migration:
-                # A confirmed-aligned ledger short-circuits the whole-table probe.
+            with sqlite3.connect(db_path) as external:
+                external.execute("INSERT INTO app_state VALUES ('fixture', '1', 'now')")
+            statements = []
+            conn = store._connect()
+            conn.set_trace_callback(statements.append)
+            try:
                 store._ensure_paper_entity_coverage()
-                self.assertEqual(migration.call_count, 0)
-
-            # Inserting a paper row invalidates the cached answer so a row that
-            # arrives without an entity is still detected.
-            run_id = store.start_run(0)
-            store.register_paper_candidates(run_id, {"arxiv": [_paper("2501.70001v1")]})
-            self.assertFalse(store._entity_coverage_valid)
-            store._ensure_paper_entity_coverage()
-            self.assertTrue(store._entity_coverage_valid)
+            finally:
+                conn.set_trace_callback(None)
+            self.assertEqual(len(statements), 1)
+            plan = " ".join(row["detail"] for row in conn.execute("EXPLAIN QUERY PLAN " + statements[0]))
+            self.assertIn("SEARCH daily_papers USING COVERING INDEX idx_daily_papers_entity", plan)
 
     def test_entity_coverage_notices_a_commit_from_another_connection(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -646,24 +695,26 @@ class IdentityStoreTests(unittest.TestCase):
             class _ConcurrentInsertProbe:
                 def __init__(self, connection):
                     self.connection = connection
-                    self.calls = 0
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return self.connection.__exit__(*exc)
 
                 def execute(self, statement):
-                    self.calls += 1
-                    if self.calls == 2:
-                        with sqlite3.connect(db_path) as external:
-                            external.execute(
-                                "INSERT INTO daily_papers(source, paper_id, first_seen_at, "
-                                "last_seen_at, paper_json) VALUES (?, ?, ?, ?, ?)",
-                                ("arxiv", "2501.70002v1", "2026-01-01", "2026-01-01", "{}"),
-                            )
-                    return self.connection.execute(statement)
+                    cursor = self.connection.execute(statement)
+                    with sqlite3.connect(db_path) as external:
+                        external.execute(
+                            "INSERT INTO daily_papers(source, paper_id, first_seen_at, "
+                            "last_seen_at, paper_json) VALUES (?, ?, ?, ?, ?)",
+                            ("arxiv", "2501.70002v1", "2026-01-01", "2026-01-01", "{}"),
+                        )
+                    return cursor
 
-            store._coverage_connection = _ConcurrentInsertProbe(store._coverage_connection)
-            store._entity_coverage_valid = False
-            store._ensure_paper_entity_coverage()
+            with patch.object(store, "_connect", return_value=_ConcurrentInsertProbe(store._connect())):
+                store._ensure_paper_entity_coverage()
 
-            self.assertFalse(store._entity_coverage_valid)
             self.assertIsNotNone(store.get_paper_entity("arxiv", "2501.70002v1"))
 
     def test_reused_connection_reopens_after_database_file_is_replaced(self):
@@ -954,16 +1005,18 @@ class IdentityStoreTests(unittest.TestCase):
             record = store.get_paper_record("arxiv", paper.paper_id)
             self.assertEqual(record["score_status"], "succeeded")
             self.assertEqual(record["translation_status"], "pending")
-            self.assertEqual(record["analysis_status"], "pending")
+            self.assertEqual(record["analysis_status"], "succeeded")
             self.assertIsNotNone(record["score_json"])
             self.assertIsNone(record["abstract_cn"])
-            self.assertIsNone(record["analysis_json"])
+            self.assertEqual(json.loads(record["analysis_json"]), {"summary": "analysis"})
 
+            store.update_translation(retry_run, "arxiv", paper.paper_id, "更新的中文摘要", "translation-new")
             changed_analysis = {"score": "score-stable", "translation": "translation-new", "analysis": "analysis-new"}
             store.upsert_paper_seen(retry_run, "arxiv", paper, changed_analysis)
             record = store.get_paper_record("arxiv", paper.paper_id)
             self.assertEqual(record["score_status"], "succeeded")
-            self.assertEqual(record["translation_status"], "pending")
+            self.assertEqual(record["translation_status"], "succeeded")
+            self.assertEqual(record["abstract_cn"], "更新的中文摘要")
             self.assertEqual(record["analysis_status"], "pending")
             self.assertIsNone(record["analysis_json"])
 
@@ -1162,6 +1215,25 @@ class IdentityStoreTests(unittest.TestCase):
 
             filtered = _exclude_sqlite_delivered_papers(store, {"arxiv": [paper]})
             self.assertEqual(filtered, {"arxiv": []})
+
+            from sources.base_source import paper_identity
+            canonical_id, version = paper_identity("arxiv", paper.paper_id)
+            self.assertEqual(
+                store.delivered_paper_keys("arxiv", [paper.paper_id, "2501.99999v1"]),
+                {(canonical_id, version)},
+            )
+            statements = []
+            with store._connect() as conn:
+                conn.set_trace_callback(statements.append)
+                store.delivered_paper_keys(
+                    "arxiv", [f"2501.{index:05d}v1" for index in range(600)]
+                )
+                conn.set_trace_callback(None)
+            select_count = sum(
+                statement.lstrip().upper().startswith("SELECT")
+                for statement in statements
+            )
+            self.assertEqual(select_count, 4, "600 candidates must use two chunked ledger and fallback queries, not 600 lookups")
 
     def test_cross_source_arxiv_mirror_keeps_each_source_record(self):
         arxiv = _paper("2501.12345v2")

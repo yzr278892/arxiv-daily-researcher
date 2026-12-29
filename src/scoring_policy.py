@@ -11,7 +11,8 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 
 LEGACY_WEIGHTED_KEYWORD_V1 = "legacy_weighted_keyword_v1"
@@ -107,6 +108,124 @@ def compute_learned_adjustment(
 
     return {
         "adjustment": math.fsum(contributions.values()),
+        "keywords": matched_keywords,
+        "authors": matched_authors,
+        "contributions": contributions,
+    }
+
+
+def compute_zotero_ranking_adjustment(
+    *,
+    extracted_keywords: Sequence[str],
+    author_names: Sequence[str],
+    zotero_terms: Sequence[Mapping[str, Any]],
+    configured_keywords: Iterable[str],
+    time_weight_half_life_days: float = 365.0,
+    dampening: float = 0.25,
+    term_weight_cap: float = 2.0,
+    adjustment_cap: float = 2.0,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Compute a bounded Zotero adjustment for ranking only.
+
+    ``zotero_terms`` are source-aware library rows.  Their aggregate weight is
+    optionally decayed by the age of the source paper.  Configured scoring
+    keywords are skipped to prevent one concept from receiving both its direct
+    score and a learned ranking nudge.  This helper has no qualification input
+    or output, so callers cannot use the adjustment to change a pass decision.
+    """
+    try:
+        dampening_value = float(dampening)
+        term_cap_value = float(term_weight_cap)
+        adjustment_cap_value = float(adjustment_cap)
+        half_life = float(time_weight_half_life_days)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Zotero 排序权重配置必须是有限数字。") from exc
+    if isinstance(dampening, bool) or not math.isfinite(dampening_value) or not 0 <= dampening_value <= 1:
+        raise ValueError("Zotero 排序衰减必须在 0–1 之间。")
+    if isinstance(term_weight_cap, bool) or not math.isfinite(term_cap_value) or term_cap_value <= 0:
+        raise ValueError("Zotero 单项权重上限必须大于 0。")
+    if isinstance(adjustment_cap, bool) or not math.isfinite(adjustment_cap_value) or adjustment_cap_value <= 0:
+        raise ValueError("Zotero 排序调整上限必须大于 0。")
+    if isinstance(time_weight_half_life_days, bool) or not math.isfinite(half_life) or half_life < 0:
+        raise ValueError("Zotero 时间权重半衰期不能为负数。")
+    dampening = dampening_value
+    term_weight_cap = term_cap_value
+    adjustment_cap = adjustment_cap_value
+
+    configured_keys = {
+        normalized_term_key(term)
+        for term in configured_keywords
+        if isinstance(term, str) and term.strip()
+    }
+    keyword_keys = {
+        normalized_term_key(term)
+        for term in extracted_keywords
+        if isinstance(term, str) and term.strip()
+    }
+    author_keys = {
+        normalized_term_key(term)
+        for term in author_names
+        if isinstance(term, str) and term.strip()
+    }
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    else:
+        current = current.astimezone(timezone.utc)
+
+    contributions: Dict[str, float] = {}
+    matched_keywords: list[str] = []
+    matched_authors: list[str] = []
+    weighted_terms: Dict[tuple[str, str], tuple[str, float]] = {}
+    for entry in zotero_terms:
+        if not isinstance(entry, Mapping):
+            continue
+        term = entry.get("term")
+        term_type = entry.get("term_type", "keyword")
+        key = normalized_term_key(term)
+        if not key or term_type not in {"keyword", "author"}:
+            continue
+        if term_type == "keyword":
+            if key not in keyword_keys or key in configured_keys:
+                continue
+        elif key not in author_keys:
+            continue
+        identity = (key, str(term_type))
+
+        raw_weight = finite_score_or_none(entry.get("weight"))
+        if raw_weight is None or raw_weight == 0:
+            continue
+        age_factor = 1.0
+        observed_at = entry.get("observed_at")
+        if half_life > 0 and isinstance(observed_at, str) and observed_at.strip():
+            try:
+                observed = datetime.fromisoformat(observed_at.strip().replace("Z", "+00:00"))
+                if observed.tzinfo is None:
+                    observed = observed.replace(tzinfo=timezone.utc)
+                age_days = max(0.0, (current - observed.astimezone(timezone.utc)).total_seconds() / 86400.0)
+                age_factor = 0.5 ** (age_days / half_life)
+            except (TypeError, ValueError, OverflowError):
+                # Missing/legacy dates do not get an invented age penalty.
+                age_factor = 1.0
+        previous_term, previous_weight = weighted_terms.get(identity, (str(term), 0.0))
+        weighted_terms[identity] = (previous_term, previous_weight + raw_weight * age_factor)
+
+    for (_key, term_type), (term, raw_weight) in weighted_terms.items():
+        weighted = max(-term_weight_cap, min(term_weight_cap, raw_weight))
+        contribution = weighted * dampening
+        if not contribution:
+            continue
+        contributions[f"{term_type}:{term}"] = contribution
+        if term_type == "keyword":
+            matched_keywords.append(term)
+        else:
+            matched_authors.append(term)
+
+    total = math.fsum(contributions.values())
+    total = max(-adjustment_cap, min(adjustment_cap, total))
+    return {
+        "adjustment": total,
         "keywords": matched_keywords,
         "authors": matched_authors,
         "contributions": contributions,

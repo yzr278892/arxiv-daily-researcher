@@ -1,3 +1,4 @@
+import fcntl
 import io
 import multiprocessing
 import os
@@ -76,6 +77,31 @@ class RunLockSafetyTests(unittest.TestCase):
                 pass
 
         self.assertEqual(calls, [{}])
+
+    def test_worker_restart_gate_covers_a_custom_state_directory(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            restart_gate = root / "control" / ".worker-restart.gate"
+            restart_gate.parent.mkdir()
+            restart_gate.touch()
+
+            with patch.object(run_lock_module, "WORKER_RESTART_ACTIVITY_GATE", restart_gate):
+                # A task can still be using a previous state directory after
+                # the operator saves a new data_dir in portable configuration.
+                with run_lock_module.database_restore_activity_gate(data_dir=root / "old-state"):
+                    with restart_gate.open("r+") as watcher:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(watcher, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                with restart_gate.open("r+") as watcher:
+                    fcntl.flock(watcher, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with self.assertRaises(run_lock_module.DatabaseRestoreBusyError):
+                        with run_lock_module.database_restore_activity_gate(
+                            data_dir=root / "new-state", exclusive=True, nonblocking=True
+                        ):
+                            self.fail("the restart gate must prevent new activity from starting")
+                with run_lock_module.database_restore_activity_gate(data_dir=root / "new-state"):
+                    pass
 
     def test_stale_diagnostic_file_does_not_block_or_get_deleted(self):
         with tempfile.TemporaryDirectory() as temp_dir:

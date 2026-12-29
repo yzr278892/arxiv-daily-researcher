@@ -5,16 +5,23 @@ WebDAV 同步模块
 不常驻运行，只在需要同步时临时调用。
 """
 
+import errno
+import hashlib
+import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import tempfile
 import time
 import unicodedata
-from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import datetime
+import uuid
+from bisect import bisect_right
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
@@ -28,12 +35,14 @@ except ImportError:  # pragma: no cover - exercised only on non-POSIX platforms
 import requests
 from requests.auth import HTTPBasicAuth
 
+from utils.report_publication import REPORT_STAGING_DIRECTORY, recover_report_publications
 from utils.safe_url import safe_configured_http_url
 
 logger = logging.getLogger(__name__)
 
 
 DEFAULT_WEBDAV_REQUEST_TIMEOUT_SECONDS = 30
+_AUTOMATIC_VERIFY_INTERVAL = 60 * 60
 # Remote WebDAV endpoints are user-configured, but a compromised server or an
 # incorrectly pointed endpoint must not turn a restore into unbounded local
 # disk consumption.  The values are deliberately generous for normal history
@@ -43,6 +52,7 @@ MAX_WEBDAV_FILE_DOWNLOAD_BYTES = 512 * 1024 * 1024
 MAX_WEBDAV_TOTAL_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 MAX_WEBDAV_DIRECTORY_DEPTH = 32
 MAX_WEBDAV_DIRECTORY_ENTRIES = 100_000
+MAX_WEBDAV_MANIFEST_BYTES = 32 * 1024 * 1024
 _WEBDAV_NAMESPACE = "DAV:"
 _WINDOWS_RESERVED_FILENAMES = {
     "CON",
@@ -62,6 +72,148 @@ class _WebDAVDirectoryEntry:
     name: str
     is_collection: bool
     content_length: Optional[int]
+
+
+@dataclass(frozen=True)
+class _LocalStoragePaths:
+    data_dir: Path
+    database: Path
+    reports_dir: Path
+
+    def resolved(self) -> "_LocalStoragePaths":
+        return _LocalStoragePaths(
+            self.data_dir.resolve(), self.database.resolve(), self.reports_dir.resolve(),
+        )
+
+
+_CONFIG_ARTIFACT = "configs/config.json"
+_DATABASE_ARTIFACT = "data/daily_research/daily_research.db"
+_KEYWORDS_ARTIFACT = "data/keywords/"
+_REPORTS_ARTIFACT = "data/reports/"
+_SNAPSHOT_ROOT = ".adr-snapshots"
+_SNAPSHOT_MANIFEST = f"{_SNAPSHOT_ROOT}/current.json"
+_BACKUP_ARTIFACTS = {_CONFIG_ARTIFACT, _DATABASE_ARTIFACT, _KEYWORDS_ARTIFACT, _REPORTS_ARTIFACT}
+_OBJECT_DIGEST = re.compile(r"[a-f0-9]{64}")
+_STRONG_ETAG = re.compile(r'"[\x21\x23-\x7e]*"')
+
+
+@dataclass(frozen=True)
+class _SnapshotFile:
+    path: str
+    size: int
+    sha256: str
+
+
+class _WebDAVFileMissing(RuntimeError):
+    pass
+
+
+class _SnapshotChanged(RuntimeError):
+    pass
+
+
+class _SnapshotTooLarge(RuntimeError):
+    code = "backup_too_large"
+
+
+class _SnapshotObjectUnavailable(RuntimeError):
+    code = "backup_object_unavailable"
+
+
+class _SnapshotLockUnavailable(RuntimeError):
+    code = "backup_lock_unavailable"
+
+
+class _SnapshotChecksumError(RuntimeError):
+    def __init__(self, digest: str):
+        self.digest = digest
+        super().__init__("WebDAV 快照内容校验失败")
+
+
+class _WebDAVDirectoryError(RuntimeError):
+    def __init__(self, path: str, status: int):
+        self.status = status
+        super().__init__(f"WebDAV PROPFIND 目录枚举失败 {path!r}: HTTP {status}")
+
+
+class _RestoreTransaction:
+    """Install staged files and retain prior copies until the restore commits."""
+
+    def __init__(self, cleanup: ExitStack):
+        self.cleanup = cleanup
+        self.rollback = ExitStack()
+        self.destinations: set[Path] = set()
+
+    def ensure_directory(self, target: Path) -> None:
+        if target.is_symlink():
+            raise ValueError("WebDAV 恢复目录不能是符号链接")
+        if target.is_dir():
+            return
+        self.ensure_directory(target.parent)
+        target.mkdir()
+        self.rollback.callback(target.rmdir)
+
+    def _reserve_destination(self, target: Path) -> bool:
+        if target in self.destinations:
+            raise ValueError("WebDAV 恢复目标重叠或指向符号链接")
+        self.destinations.add(target)
+        try:
+            mode = target.lstat().st_mode
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(mode):
+            raise ValueError("WebDAV 恢复目标重叠或指向符号链接")
+        if not stat.S_ISREG(mode):
+            raise ValueError("WebDAV 恢复目标不是普通文件")
+        return True
+
+    def _rollback_path(self, target: Path) -> Path:
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent, prefix=".webdav-rollback-", delete=False
+        ) as handle:
+            previous = Path(handle.name)
+        self.cleanup.callback(previous.unlink, missing_ok=True)
+        return previous
+
+    def _save_destination(self, target: Path) -> Optional[Path]:
+        if not self._reserve_destination(target):
+            return None
+        previous = self._rollback_path(target)
+        shutil.copy2(target, previous)
+        return previous
+
+    def install(self, source: Path, target: Path) -> None:
+        self.ensure_directory(target.parent)
+        previous = self._save_destination(target)
+        try:
+            os.replace(source, target)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            with tempfile.NamedTemporaryFile(
+                dir=target.parent, prefix=".webdav-install-", delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+            try:
+                shutil.copyfile(source, temporary)
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+        if previous is None:
+            self.rollback.callback(target.unlink, missing_ok=True)
+        else:
+            self.rollback.callback(os.replace, previous, target)
+
+    def remove(self, target: Path) -> None:
+        if not self._reserve_destination(target):
+            return
+        previous = self._rollback_path(target)
+        try:
+            os.replace(target, previous)
+        except FileNotFoundError:
+            # SQLite can remove a sidecar when its last connection closes.
+            return
+        self.rollback.callback(os.replace, previous, target)
 
 
 def _decode_webdav_path_segment(segment: str) -> str:
@@ -214,14 +366,13 @@ def _cron_value(
     return value
 
 
-def _cron_field_matches(
+def _cron_field_values(
     expression: str,
-    value: int,
     minimum: int,
     maximum: int,
     names: Optional[Dict[str, int]] = None,
-) -> bool:
-    """Return whether one standard cron field matches ``value``.
+) -> set[int]:
+    """Expand one standard cron field into its possible values.
 
     A field is small (at most 60 possible values), so expanding ranges is both
     clearer and less error-prone than relying on fragile arithmetic shortcuts.
@@ -264,9 +415,13 @@ def _cron_field_matches(
 
     # In a crontab Sunday may be written as either 0 or 7.  Preserve both
     # spellings without making ranges such as 0-7 behave strangely.
-    return value in matched_values or (
-        minimum == 0 and maximum == 7 and value == 0 and 7 in matched_values
-    )
+    if minimum == 0 and maximum == 7 and 7 in matched_values:
+        matched_values.add(0)
+    return matched_values
+
+
+def _cron_field_matches(expression, value, minimum, maximum, names=None) -> bool:
+    return value in _cron_field_values(expression, minimum, maximum, names)
 
 
 def cron_schedule_matches(schedule: str, now: Optional[datetime] = None) -> bool:
@@ -285,6 +440,10 @@ def cron_schedule_matches(schedule: str, now: Optional[datetime] = None) -> bool
         return False
     if not _cron_field_matches(hour, current.hour, 0, 23):
         return False
+    return _cron_date_matches(day_of_month, month, day_of_week, current)
+
+
+def _cron_date_matches(day_of_month: str, month: str, day_of_week: str, current: datetime) -> bool:
     if not _cron_field_matches(month, current.month, 1, 12, _CRON_MONTH_NAMES):
         return False
 
@@ -303,6 +462,32 @@ def cron_schedule_matches(schedule: str, now: Optional[datetime] = None) -> bool
     if dow_is_wildcard:
         return dom_matches
     return dom_matches or dow_matches
+
+
+def latest_cron_schedule_match(schedule: str, start: datetime, until: datetime) -> Optional[datetime]:
+    """Find the latest missed local minute without walking every minute."""
+    if until < start:
+        return None
+    minute, hour, day_of_month, month, day_of_week = _parse_cron_schedule(schedule)
+    minutes = _cron_field_values(minute, 0, 59)
+    clock = sorted(
+        hour_value * 60 + minute_value
+        for hour_value in _cron_field_values(hour, 0, 23)
+        for minute_value in minutes
+    )
+    midnight = until.replace(hour=0, minute=0, second=0, microsecond=0)
+    first_day = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    upper = until.hour * 60 + until.minute
+    while True:
+        if _cron_date_matches(day_of_month, month, day_of_week, midnight):
+            position = bisect_right(clock, upper)
+            if position:
+                candidate = midnight + timedelta(minutes=clock[position - 1])
+                return candidate if candidate >= start else None
+        if midnight == first_day:
+            return None
+        midnight -= timedelta(days=1)
+        upper = 1439
 
 
 def _parse_cron_schedule(schedule: str) -> tuple[str, str, str, str, str]:
@@ -350,6 +535,7 @@ class WebDAVSync:
         password: str,
         remote_path: str = "/arxiv-daily-researcher/",
         proxy_url: str = "",
+        no_proxy: str = "",
     ):
         try:
             from webdav3.client import Client
@@ -381,54 +567,49 @@ class WebDAVSync:
         # 用于直接 HTTP 请求的 session（绕过 webdavclient3 的 HEAD check）
         self._http = requests.Session()
         if proxy_url:
-            proxy_mapping = {"http": proxy_url, "https": proxy_url}
-            self._http.proxies.update(proxy_mapping)
-            # webdavclient3 owns a separate requests.Session for PUT/GET/MKCOL.
-            # Its advertised ``proxy_hostname`` option is ignored by the
-            # supported 3.x client, so set the real session proxy explicitly.
-            client_session = getattr(self.client, "session", None)
-            if client_session is None or not hasattr(client_session, "proxies"):
-                raise RuntimeError("WebDAV 客户端不支持配置网络代理")
-            client_session.proxies.update(proxy_mapping)
+            from utils.llm_proxy import requests_proxy_kwargs
+
+            proxy_mapping = requests_proxy_kwargs(
+                hostname, proxy_url=proxy_url, no_proxy=no_proxy
+            ).get("proxies") or {}
+            if proxy_mapping:
+                self._http.proxies.update(proxy_mapping)
+                # webdavclient3 owns a separate requests.Session for PUT/GET/MKCOL.
+                # Its advertised ``proxy_hostname`` option is ignored by the
+                # supported 3.x client, so set the real session proxy explicitly.
+                client_session = getattr(self.client, "session", None)
+                if client_session is None or not hasattr(client_session, "proxies"):
+                    raise RuntimeError("WebDAV 客户端不支持配置网络代理")
+                client_session.proxies.update(proxy_mapping)
         self._http.auth = HTTPBasicAuth(username, password)
         self._base_url = hostname
+        self._username = username
 
-    def _data_dir(self) -> Path:
-        """Return the configured data directory when the worker config is available.
+    def _local_storage_paths(
+        self, data_dir: Optional[Path] = None, *, config_path: Optional[Path] = None
+    ) -> _LocalStoragePaths:
+        """Resolve storage using current settings or a validated staged config."""
+        from utils.config_io import legacy_config_path, read_config_json, runtime_config_path
+        from utils.runtime_settings import load_runtime_settings, load_storage_settings
 
-        The intentionally thin WebUI image does not ship ``config.py``.  It can
-        still synchronize the standard mounted ``/app/data`` directory through
-        the fallback, while the worker honors a custom ``paths.data_dir``.
-        """
-        try:
-            from config import settings
+        if config_path is not None:
+            read_config_json(config_path)
+            settings = load_runtime_settings(self._project_root, config_path)
+        else:
+            runtime_path = runtime_config_path(self._project_root)
+            live = runtime_path if runtime_path.exists() else legacy_config_path(self._project_root)
+            settings = load_storage_settings(self._project_root, read_config_json(live))
 
-            return Path(settings.DATA_DIR)
-        except (ImportError, ModuleNotFoundError):
-            return self._project_root / "data"
+        configured_data_dir = settings.DATA_DIR
+        database = settings.DAILY_RESEARCH_DB_PATH
+        reports_dir = settings.REPORTS_DIR
 
-    @staticmethod
-    def _daily_research_database_path(data_dir: Path) -> Path:
-        """Return the authoritative SQLite history path for WebDAV sync.
-
-        ``data/history`` is v3.2 import input only.  Normal synchronization
-        must therefore use the configured SQLite ledger, including installs
-        that deliberately keep that database outside the default data tree.
-        The thin config-panel image has no worker settings module, so it falls
-        back to the conventional mounted location there.
-        """
-        try:
-            from config import settings
-
-            configured_data_dir = Path(settings.DATA_DIR)
-            # Helpers/tests may explicitly operate on an alternate data tree;
-            # never let that call unexpectedly snapshot or restore the live
-            # configured database merely because ``config`` is importable.
-            if Path(data_dir).resolve() == configured_data_dir.resolve():
-                return Path(settings.DAILY_RESEARCH_DB_PATH)
-        except (AttributeError, ImportError, ModuleNotFoundError):
-            pass
-        return Path(data_dir) / "daily_research" / "daily_research.db"
+        # Explicit alternate data trees retain their own database and reports.
+        if data_dir is not None and data_dir.resolve() != configured_data_dir.resolve():
+            return _LocalStoragePaths(
+                data_dir, data_dir / "daily_research" / "daily_research.db", data_dir / "reports"
+            )
+        return _LocalStoragePaths(configured_data_dir, database, reports_dir)
 
     def _remote(self, rel_path: str) -> str:
         """将相对路径拼接到 remote_root 下，返回完整远程路径。"""
@@ -493,12 +674,16 @@ class WebDAVSync:
         resolved = urlsplit(resolved_url)
         base = urlsplit(self._base_url)
         try:
+            resolved_scheme = resolved.scheme.casefold()
+            base_scheme = base.scheme.casefold()
+            resolved_port = resolved.port or (443 if resolved_scheme == "https" else 80)
+            base_port = base.port or (443 if base_scheme == "https" else 80)
             same_origin = (
-                resolved.scheme.casefold() == base.scheme.casefold()
+                resolved_scheme == base_scheme
                 and resolved.hostname is not None
                 and base.hostname is not None
                 and resolved.hostname.casefold() == base.hostname.casefold()
-                and resolved.port == base.port
+                and resolved_port == base_port
             )
         except ValueError as exc:
             raise ValueError(f"WebDAV PROPFIND 返回了无效 href: {href!r}") from exc
@@ -578,9 +763,7 @@ class WebDAVSync:
                 stream=True,
             )
             if response.status_code != 207:
-                raise RuntimeError(
-                    f"WebDAV PROPFIND 目录枚举失败 {normalized_dir!r}: HTTP {response.status_code}"
-                )
+                raise _WebDAVDirectoryError(normalized_dir, response.status_code)
             chunks: List[bytes] = []
             total_bytes = 0
             for chunk in response.iter_content(chunk_size=64 * 1024):
@@ -588,8 +771,8 @@ class WebDAVSync:
                     continue
                 total_bytes += len(chunk)
                 if total_bytes > MAX_WEBDAV_PROPFIND_RESPONSE_BYTES:
-                    raise RuntimeError(
-                        f"WebDAV PROPFIND 响应超过 {MAX_WEBDAV_PROPFIND_RESPONSE_BYTES} 字节限制"
+                    raise _WebDAVDirectoryError(
+                        normalized_dir, 413,
                     )
                 chunks.append(chunk)
             try:
@@ -631,9 +814,7 @@ class WebDAVSync:
                     )
                 )
                 if len(entries) > MAX_WEBDAV_DIRECTORY_ENTRIES:
-                    raise RuntimeError(
-                        f"WebDAV 目录条目超过 {MAX_WEBDAV_DIRECTORY_ENTRIES} 项限制"
-                    )
+                    raise _WebDAVDirectoryError(normalized_dir, 413)
             if not self_entry_seen:
                 raise RuntimeError("WebDAV PROPFIND 响应缺少目标目录自身条目")
             return entries
@@ -660,6 +841,7 @@ class WebDAVSync:
         *,
         maximum_bytes: int,
         declared_length: Optional[int] = None,
+        response_headers: Optional[dict[str, str]] = None,
     ) -> int:
         """Download one known remote file through the bounded HTTP session.
 
@@ -680,14 +862,18 @@ class WebDAVSync:
             response = self._http.request(
                 "GET",
                 self._url(remote_file),
+                headers={"Accept-Encoding": "identity"},
                 timeout=DEFAULT_WEBDAV_REQUEST_TIMEOUT_SECONDS,
                 allow_redirects=False,
                 stream=True,
             )
-            if not 200 <= response.status_code < 300:
+            if response.status_code == 404:
+                raise _WebDAVFileMissing(f"WebDAV 远程文件不存在: {remote_file!r}")
+            if response.status_code != 200:
                 raise RuntimeError(
                     f"WebDAV 文件下载失败 {remote_file!r}: HTTP {response.status_code}"
                 )
+            header_length = None
             raw_header_length = response.headers.get("Content-Length")
             if raw_header_length:
                 try:
@@ -716,10 +902,18 @@ class WebDAVSync:
                             f"WebDAV 文件 {remote_file!r} 下载后超过 {maximum_bytes} 字节限制"
                         )
                     handle.write(chunk)
+            if (
+                header_length is not None
+                and response.headers.get("Content-Encoding", "identity").lower() == "identity"
+                and total_bytes != header_length
+            ):
+                raise RuntimeError(f"WebDAV 文件 {remote_file!r} 长度与 Content-Length 声明不一致")
             if declared_length is not None and total_bytes != declared_length:
                 raise RuntimeError(
                     f"WebDAV 文件 {remote_file!r} 长度与 PROPFIND 声明不一致"
                 )
+            if response_headers is not None:
+                response_headers.update(response.headers)
             return total_bytes
         finally:
             if response is not None:
@@ -817,27 +1011,26 @@ class WebDAVSync:
         return downloaded_bytes
 
     def _check_remote(self, remote_path: str) -> bool:
-        """
-        使用 PROPFIND (Depth 0) 检查远程资源是否存在。
-
-        坚果云等服务器不支持 HEAD，但完整支持 PROPFIND。
-        """
-        url = self._url(remote_path)
+        """Return false for a missing resource and propagate other probe failures."""
         try:
-            resp = self._http.request(
+            response = self._http.request(
                 "PROPFIND",
-                url,
+                self._url(remote_path),
                 headers={"Depth": "0"},
                 timeout=DEFAULT_WEBDAV_REQUEST_TIMEOUT_SECONDS,
                 allow_redirects=False,
+                stream=True,
             )
-            try:
-                return resp.status_code == 207
-            finally:
-                resp.close()
-        except Exception as e:
-            logger.debug(f"PROPFIND 检查失败 {url}: {e}")
-            return False
+        except requests.RequestException as exc:
+            raise RuntimeError(f"WebDAV PROPFIND 请求失败: {type(exc).__name__}") from exc
+        try:
+            if response.status_code == 404:
+                return False
+            if response.status_code != 207:
+                raise RuntimeError(f"WebDAV PROPFIND 失败: HTTP {response.status_code}")
+            return True
+        finally:
+            response.close()
 
     def test_connection(self) -> bool:
         """测试 WebDAV 连接是否正常，并验证对目标目录的访问权限。"""
@@ -899,6 +1092,8 @@ class WebDAVSync:
         include_reports: bool = False,
         include_history: bool = True,
         include_keywords: bool = True,
+        *,
+        paths: Optional[_LocalStoragePaths] = None,
     ) -> Dict[str, bool]:
         """
         上传数据文件到 WebDAV。
@@ -913,7 +1108,7 @@ class WebDAVSync:
             Dict[str, bool]: 各目录上传结果
         """
         results = {}
-        data_dir = self._data_dir()
+        paths = paths or self._local_storage_paths()
 
         # ``data/history`` contains only v3.2 JSON import input.  It is never
         # a runtime history authority after the SQLite migration, so WebDAV
@@ -922,10 +1117,10 @@ class WebDAVSync:
         # means the authoritative SQLite history below.
 
         # 上传 keywords 目录
-        keywords_dir = data_dir / "keywords"
+        keywords_dir = paths.data_dir / "keywords"
         if include_keywords and keywords_dir.exists() and any(keywords_dir.iterdir()):
             results["data/keywords/"] = self._upload_directory(
-                keywords_dir, self._remote("data/keywords") + "/"
+                keywords_dir, self._remote(_KEYWORDS_ARTIFACT), paths.data_dir
             )
         elif include_keywords:
             logger.info("data/keywords/ 为空或不存在，跳过")
@@ -933,15 +1128,15 @@ class WebDAVSync:
 
         if include_history:
             results["data/daily_research/daily_research.db"] = (
-                self._upload_daily_research_snapshot(data_dir)
+                self._upload_daily_research_snapshot(paths.database)
             )
 
         # 可选：上传报告
         if include_reports:
-            reports_dir = data_dir / "reports"
+            reports_dir = paths.reports_dir
             if reports_dir.exists() and any(reports_dir.iterdir()):
                 results["data/reports/"] = self._upload_directory(
-                    reports_dir, self._remote("data/reports") + "/"
+                    reports_dir, self._remote(_REPORTS_ARTIFACT), paths.data_dir
                 )
             else:
                 results["data/reports/"] = True
@@ -949,70 +1144,9 @@ class WebDAVSync:
         return results
 
     def download_configs(self) -> Dict[str, bool]:
-        """
-        从 WebDAV 下载配置文件恢复到本地。
-
-        返回:
-            Dict[str, bool]: 各文件下载结果
-        """
-        results = {}
-        from utils.config_io import ensure_runtime_config_path
-
-        try:
-            config_path = ensure_runtime_config_path(self._project_root)
-        except RuntimeError as exc:
-            logger.error("准备运行配置恢复失败: %s", exc)
-            return {"configs/config.json": False}
-        remote_file = self._remote("configs/config.json")
-
-        try:
-            if self._check_remote(remote_file):
-                config_path.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(
-                    dir=config_path.parent,
-                    prefix=f".{config_path.name}.",
-                    suffix=".download",
-                    delete=False,
-                ) as handle:
-                    temporary_path = Path(handle.name)
-                try:
-                    self._download_remote_file_to_path(
-                        remote_file,
-                        temporary_path,
-                        maximum_bytes=MAX_WEBDAV_FILE_DOWNLOAD_BYTES,
-                    )
-                    with temporary_path.open("r", encoding="utf-8") as handle:
-                        # Reject an interrupted/HTML error response before it
-                        # can replace the live configuration.  Parsing alone
-                        # is insufficient: a portable config cannot redirect
-                        # the local worker's filesystem paths outside /app.
-                        import json5
-                        from utils.config_io import validate_config_document
-
-                        validate_config_document(json5.load(handle))
-                    content = temporary_path.read_text(encoding="utf-8")
-                    from utils.config_io import _atomic_write_text
-
-                    _atomic_write_text(
-                        config_path,
-                        content,
-                        mode=0o644,
-                        preserve_existing_mode=True,
-                    )
-                    temporary_path = None
-                finally:
-                    if temporary_path is not None:
-                        temporary_path.unlink(missing_ok=True)
-                results["configs/config.json"] = True
-                logger.info("已下载 configs/config.json")
-            else:
-                results["configs/config.json"] = False
-                logger.warning("远程 configs/config.json 不存在")
-        except Exception as e:
-            results["configs/config.json"] = False
-            logger.error(f"下载 configs/config.json 失败: {e}")
-
-        return results
+        """Read the legacy config path paired with upload_configs."""
+        details = self._restore_selected([_CONFIG_ARTIFACT], legacy_backup=True)
+        return {_CONFIG_ARTIFACT: details[_CONFIG_ARTIFACT]["status"] == "restored"}
 
     def download_data(
         self,
@@ -1020,47 +1154,726 @@ class WebDAVSync:
         include_history: bool = True,
         include_keywords: bool = True,
     ) -> Dict[str, bool]:
-        """
-        从 WebDAV 下载数据文件到本地。
+        """Read legacy data paths paired with upload_data."""
+        selected = self._selected_artifacts(False, include_history, include_keywords, include_reports)
+        details = self._restore_selected(selected, legacy_backup=True)
+        return {name: result["status"] in {"restored", "missing"} for name, result in details.items()}
 
-        逐项受控下载，不会删除本地已有文件。
-
-        不使用第三方客户端的 ``pull()``：远端 WebDAV 服务返回的目录项
-        必须先经过路径、深度、数量和大小校验，才会映射到本地目录。
-
-        返回:
-            Dict[str, bool]: 各目录下载结果
-        """
-        results = {}
-        data_dir = self._data_dir()
-
-        dirs_to_download = []
-        if include_keywords:
-            dirs_to_download.append("keywords")
-        if include_reports:
-            dirs_to_download.append("reports")
-
-        for subdir in dirs_to_download:
-            remote_dir = self._remote(f"data/{subdir}") + "/"
-            local_dir = data_dir / subdir
-            try:
-                if self._check_remote(remote_dir.rstrip("/")):
-                    downloaded_bytes = self._download_directory_safely(remote_dir.rstrip("/"), local_dir)
-                    results[f"data/{subdir}/"] = True
-                    logger.info(f"已下载 data/{subdir}/ ({downloaded_bytes} 字节)")
-                else:
-                    logger.info(f"远程 data/{subdir}/ 不存在，跳过")
-                    results[f"data/{subdir}/"] = True  # 远程不存在不算失败
-            except Exception as e:
-                results[f"data/{subdir}/"] = False
-                logger.error(f"下载 data/{subdir}/ 失败: {e}")
-
-        if include_history:
-            results["data/daily_research/daily_research.db"] = (
-                self._download_daily_research_snapshot(data_dir)
+    @staticmethod
+    def _selected_artifacts(
+        include_configs: bool, include_history: bool, include_keywords: bool, include_reports: bool
+    ) -> List[str]:
+        return [
+            name for name, selected in (
+                (_CONFIG_ARTIFACT, include_configs),
+                (_KEYWORDS_ARTIFACT, include_keywords),
+                (_REPORTS_ARTIFACT, include_reports),
+                (_DATABASE_ARTIFACT, include_history),
             )
+            if selected
+        ]
 
-        return results
+    @classmethod
+    def _manifest_path_parts(cls, relative: str) -> tuple[str, ...]:
+        parts = tuple(relative.split("/"))
+        if (
+            len(parts) > MAX_WEBDAV_DIRECTORY_DEPTH + 1
+            or parts[0] == REPORT_STAGING_DIRECTORY
+            or any(cls._safe_download_filename(part) != part for part in parts)
+        ):
+            raise ValueError("WebDAV 快照中包含不安全的文件路径")
+        return parts
+
+    @staticmethod
+    def _snapshot_path_key(parts: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(unicodedata.normalize("NFC", part).casefold() for part in parts)
+
+    @classmethod
+    def _parse_snapshot_manifest(cls, value: object) -> dict[str, list[_SnapshotFile]]:
+        if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
+            raise ValueError("WebDAV 快照清单版本无法识别")
+        artifacts = value.get("artifacts")
+        if not isinstance(artifacts, dict) or artifacts.keys() - _BACKUP_ARTIFACTS:
+            raise ValueError("WebDAV 快照清单中的备份项目无效")
+        manifest = {}
+        total_entries = 0
+        sizes = {}
+        for name, members in artifacts.items():
+            if not isinstance(members, list) or (not name.endswith("/") and len(members) > 1):
+                raise ValueError("WebDAV 快照清单中的单项备份无效")
+            files = set()
+            directories = {}
+            entries = []
+            total_entries += len(members)
+            if total_entries > MAX_WEBDAV_DIRECTORY_ENTRIES:
+                raise ValueError("WebDAV 快照条目数超过恢复限制")
+            for item in members:
+                if not isinstance(item, dict):
+                    raise ValueError("WebDAV 快照文件记录无效")
+                path, size, digest = item.get("path"), item.get("size"), item.get("sha256")
+                if (
+                    not isinstance(path, str)
+                    or type(size) is not int or size < 0
+                    or not isinstance(digest, str) or not _OBJECT_DIGEST.fullmatch(digest)
+                ):
+                    raise ValueError("WebDAV 快照文件路径、长度或校验值无效")
+                if sizes.setdefault(digest, size) != size:
+                    raise ValueError("WebDAV 快照中相同对象的文件长度不一致")
+                if name.endswith("/"):
+                    parts = cls._manifest_path_parts(path)
+                    canonical = cls._snapshot_path_key(parts)
+                    if canonical in files or canonical in directories or any(
+                        canonical[:depth] in files for depth in range(1, len(parts))
+                    ):
+                        raise ValueError("WebDAV 快照文件路径冲突")
+                    files.add(canonical)
+                    for depth in range(1, len(parts)):
+                        prefix = parts[:depth]
+                        if directories.setdefault(canonical[:depth], prefix) != prefix:
+                            raise ValueError("WebDAV 快照目录名称冲突")
+                elif path:
+                    raise ValueError("WebDAV 快照中单项备份的文件路径无效")
+                entries.append(_SnapshotFile(path, size, digest))
+            manifest[name] = entries
+        return manifest
+
+    def _read_snapshot_manifest(
+        self, directory: Path,
+    ) -> tuple[dict[str, list[_SnapshotFile]] | None, str | None]:
+        staged = directory / "snapshot-manifest.json"
+        headers: dict[str, str] = {}
+        try:
+            self._download_remote_file_to_path(
+                self._remote(_SNAPSHOT_MANIFEST), staged, maximum_bytes=MAX_WEBDAV_MANIFEST_BYTES,
+                response_headers=headers,
+            )
+        except _WebDAVFileMissing:
+            return None, None
+        etag = next((value for name, value in headers.items() if name.lower() == "etag"), "")
+        return self._parse_snapshot_manifest(json.loads(staged.read_bytes())), (
+            etag if _STRONG_ETAG.fullmatch(etag) else None
+        )
+
+    @staticmethod
+    def _validate_snapshot_size(artifacts: dict[str, list[_SnapshotFile]]) -> None:
+        total = 0
+        for entries in artifacts.values():
+            for item in entries:
+                if item.size > MAX_WEBDAV_FILE_DOWNLOAD_BYTES:
+                    raise _SnapshotTooLarge("WebDAV 快照超过单文件恢复限制")
+                total += item.size
+                if total > MAX_WEBDAV_TOTAL_DOWNLOAD_BYTES:
+                    raise _SnapshotTooLarge("WebDAV 快照超过恢复总量限制")
+
+    @staticmethod
+    def _object_path(digest: str) -> str:
+        return f"{_SNAPSHOT_ROOT}/files/{digest[0]}/{digest}"
+
+    def _download_snapshot_artifact(
+        self, name: str, entries: list[_SnapshotFile], destination: Path, remaining_bytes: int,
+    ) -> int:
+        is_directory = name.endswith("/")
+        if is_directory:
+            destination.mkdir()
+        downloaded = 0
+        for item in entries:
+            local = destination
+            if is_directory:
+                local = destination.joinpath(*self._manifest_path_parts(item.path))
+                local.parent.mkdir(parents=True, exist_ok=True)
+            size = self._download_remote_file_to_path(
+                self._remote(self._object_path(item.sha256)), local,
+                maximum_bytes=min(MAX_WEBDAV_FILE_DOWNLOAD_BYTES, remaining_bytes - downloaded),
+                declared_length=item.size,
+            )
+            with local.open("rb") as handle:
+                if hashlib.file_digest(handle, "sha256").hexdigest() != item.sha256:
+                    raise _SnapshotChecksumError(item.sha256)
+            downloaded += size
+        return downloaded
+
+    def _snapshot_sources(
+        self, selected: list[str], paths: _LocalStoragePaths, directory: Path,
+        config: Path | None,
+    ) -> dict[str, list[tuple[str, Path]]]:
+        def on_walk_error(error):
+            raise error
+
+        database = None
+        if _DATABASE_ARTIFACT in selected and paths.database.exists():
+            if not paths.database.is_file():
+                raise ValueError("SQLite 历史库路径不是文件")
+            database = directory / "history.sqlite"
+            self._write_sqlite_backup(paths.database, database)
+        if _REPORTS_ARTIFACT in selected:
+            # Publish reports committed in the SQLite snapshot before taking
+            # the archive inventory. Later daily runs cannot add a reference
+            # to a file that was absent from this backup's report inventory.
+            recover_report_publications(paths.reports_dir, database or paths.database)
+
+        index_file = paths.data_dir / "run" / ".webdav-archive-uploads.sqlite3"
+        sources: dict[str, list[tuple[str, Path]]] = {}
+        for name in selected:
+            files = sources[name] = []
+            if name == _CONFIG_ARTIFACT:
+                if config is not None:
+                    files.append(("", config))
+            elif name == _DATABASE_ARTIFACT:
+                if database is not None:
+                    files.append(("", database))
+            else:
+                local = paths.reports_dir if name == _REPORTS_ARTIFACT else paths.data_dir / "keywords"
+                if not local.exists():
+                    continue
+                if not local.is_dir():
+                    raise ValueError(f"WebDAV 项目 {name} 的本地路径不是目录")
+                for root, dirs, filenames in os.walk(local, onerror=on_walk_error):
+                    folder = Path(root)
+                    if folder == local and REPORT_STAGING_DIRECTORY in dirs:
+                        dirs.remove(REPORT_STAGING_DIRECTORY)
+                    for filename in sorted(filenames):
+                        path = folder / filename
+                        if path.parent == index_file.parent and path.name.startswith(index_file.name):
+                            continue
+                        if not path.is_symlink() and path.is_file():
+                            relative = path.relative_to(local).as_posix()
+                            self._manifest_path_parts(relative)
+                            files.append((relative, path))
+                files.sort()
+        return sources
+
+    def _snapshot_inventory(
+        self, state_dir: Path, sources: dict[str, list[tuple[str, Path]]],
+    ) -> tuple[dict[str, list[_SnapshotFile]], dict[str, tuple[Path, str]]]:
+        index_path = state_dir / "run" / ".webdav-archive-uploads.sqlite3"
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest: dict[str, list[_SnapshotFile]] = {}
+        objects: dict[str, tuple[Path, str]] = {}
+        with closing(sqlite3.connect(index_path, timeout=30)) as index:
+            index.execute("""
+                CREATE TABLE IF NOT EXISTS snapshot_file_hashes (
+                    path TEXT PRIMARY KEY, signature TEXT NOT NULL, sha256 TEXT NOT NULL
+                )
+            """)
+            cached = {
+                path: (signature, digest) for path, signature, digest in index.execute(
+                    "SELECT path, signature, sha256 FROM snapshot_file_hashes"
+                )
+            }
+            updated = []
+            for name, files in sources.items():
+                members = manifest[name] = []
+                for relative, path in files:
+                    metadata = path.stat()
+                    if metadata.st_size > MAX_WEBDAV_FILE_DOWNLOAD_BYTES:
+                        raise _SnapshotTooLarge("WebDAV 快照超过单文件恢复限制")
+                    signature = self._upload_file_signature(metadata)
+                    previous = cached.get(str(path)) if name.endswith("/") else None
+                    if previous and previous[0] == signature:
+                        digest = previous[1]
+                    else:
+                        with path.open("rb") as handle:
+                            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                        if self._upload_file_signature(path.stat()) != signature:
+                            raise RuntimeError("WebDAV 快照生成期间本地文件发生变化，请重试")
+                        if name.endswith("/"):
+                            updated.append((str(path), signature, digest))
+                    objects[digest] = (path, signature)
+                    members.append(_SnapshotFile(relative, metadata.st_size, digest))
+            with index:
+                index.executemany(
+                    "INSERT OR REPLACE INTO snapshot_file_hashes(path, signature, sha256) VALUES (?, ?, ?)",
+                    updated,
+                )
+        return manifest, objects
+
+    @contextmanager
+    def _snapshot_repair_index(self, data_dir: Path):
+        index_path = data_dir / "run" / ".webdav-archive-uploads.sqlite3"
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(index_path, timeout=30)) as index, index:
+            index.execute("""
+                CREATE TABLE IF NOT EXISTS snapshot_objects_to_repair (
+                    target TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY (target, digest)
+                )
+            """)
+            index.execute("""
+                CREATE TABLE IF NOT EXISTS snapshot_verifications (
+                    target TEXT PRIMARY KEY, revision TEXT NOT NULL, verified_at REAL NOT NULL
+                )
+            """)
+            yield index
+
+    def _record_snapshot_checksum_failure(self, data_dir: Path, digest: str) -> None:
+        try:
+            with self._snapshot_repair_index(data_dir) as index:
+                index.execute(
+                    "INSERT OR IGNORE INTO snapshot_objects_to_repair(target, digest) VALUES (?, ?)",
+                    (self._snapshot_target_key(), digest),
+                )
+        except (OSError, sqlite3.Error):
+            logger.warning("无法保存 WebDAV 对象的重新上传标记")
+
+    def _publish_snapshot_file(
+        self, remote: str, local: Path, signature: str, *,
+        overwrite: bool = True, destination_etag: str | None = None,
+        destination_lock: str | None = None,
+    ) -> None:
+        # A failed PUT writes only the candidate. MOVE replaces a single DAV
+        # resource after its complete contents are confirmed by the server.
+        pending = remote.rpartition("/")[0] + f"/.upload-{uuid.uuid4().hex}.part"
+        destination = self._url(remote)
+        headers = {"Destination": destination, "Overwrite": "T" if overwrite else "F"}
+        if destination_lock:
+            headers["If"] = f"<{destination}> ({destination_lock})"
+        elif destination_etag:
+            # A tagged If condition applies to the destination, which is
+            # the manifest the writer read and merged before publishing.
+            headers["If"] = f"<{destination}> ([{destination_etag}])"
+        try:
+            self._put_archive_file(pending, local)
+            if self._upload_file_signature(local.stat()) != signature:
+                raise RuntimeError("WebDAV 上传期间本地文件发生变化，请重试")
+            with closing(self._http.request(
+                "MOVE", self._url(pending), headers=headers,
+                timeout=DEFAULT_WEBDAV_REQUEST_TIMEOUT_SECONDS, allow_redirects=False, stream=True,
+            )) as response:
+                if response.status_code in {412, 423} and (destination_etag or destination_lock or not overwrite):
+                    raise _SnapshotChanged("WebDAV 备份在上传期间由其他客户端更新，请重试")
+                if response.status_code not in {201, 204}:
+                    raise RuntimeError(f"WebDAV 快照提交失败: HTTP {response.status_code}")
+        except Exception:
+            try:
+                with closing(self._http.request(
+                    "DELETE", self._url(pending), timeout=DEFAULT_WEBDAV_REQUEST_TIMEOUT_SECONDS,
+                    allow_redirects=False, stream=True,
+                )):
+                    pass
+            except requests.RequestException:
+                pass
+            raise
+
+    @contextmanager
+    def _lock_snapshot_manifest(self, remote: str):
+        """Protect manifest replacement on DAV servers that omit a strong ETag."""
+        url = self._url(remote)
+        body = (b'<lockinfo xmlns="DAV:"><lockscope><exclusive/></lockscope>'
+                b'<locktype><write/></locktype></lockinfo>')
+        options = {"timeout": DEFAULT_WEBDAV_REQUEST_TIMEOUT_SECONDS, "allow_redirects": False, "stream": True}
+        with closing(self._http.request(
+            "LOCK", url, data=body,
+            headers={"Depth": "0", "Timeout": "Second-120", "Content-Type": "application/xml; charset=utf-8"},
+            **options,
+        )) as response:
+            if response.status_code in {409, 423}:
+                raise _SnapshotChanged("其他客户端正在更新 WebDAV 清单，请重试")
+            if response.status_code not in {200, 201}:
+                raise _SnapshotLockUnavailable("WebDAV 更新现有备份需要服务器支持强 ETag 或 LOCK")
+            token = next((value for name, value in response.headers.items() if name.lower() == "lock-token"), "")
+            if not re.fullmatch(r"<[\x21-\x3b\x3d\x3f-\x7e]+>", token):
+                raise _SnapshotLockUnavailable("WebDAV 未返回有效的清单锁令牌")
+        try:
+            yield token
+        finally:
+            try:
+                with closing(self._http.request("UNLOCK", url, headers={"Lock-Token": token}, **options)) as response:
+                    if response.status_code != 204:
+                        logger.warning("WebDAV 清单锁释放失败，等待锁到期")
+            except requests.RequestException:
+                logger.warning("WebDAV 清单锁释放失败，等待锁到期")
+
+    def _upload_snapshot_objects(
+        self, objects: dict[str, tuple[Path, str]], required: dict[str, int],
+        repair: set[str],
+    ) -> set[str]:
+        groups: dict[str, list[tuple[str, str, int]]] = {}
+        for digest, size in required.items():
+            remote = self._remote(self._object_path(digest))
+            parent = remote.rpartition("/")[0]
+            groups.setdefault(parent, []).append((remote, digest, size))
+        confirmed: set[str] = set()
+        pending: list[tuple[str, str, Path, str]] = []
+        for parent, files in groups.items():
+            try:
+                existing = {
+                    entry.remote_path: entry.content_length
+                    for entry in self._list_remote_directory(parent) if not entry.is_collection
+                }
+                confirmed.add(parent)
+            except _WebDAVDirectoryError as error:
+                if error.status in {405, 413, 501}:
+                    existing = {remote: None for remote, *_ in files if self._check_remote(remote)}
+                elif error.status == 404:
+                    existing = {}
+                else:
+                    raise
+            for remote, digest, size in files:
+                if digest not in repair and remote in existing and existing[remote] in {None, size}:
+                    continue
+                if digest not in objects:
+                    raise _SnapshotObjectUnavailable("WebDAV 快照的远程对象丢失或损坏，且本地没有副本")
+                local, signature = objects[digest]
+                pending.append((remote, digest, local, signature))
+
+        for remote, _, local, signature in pending:
+            parent = remote.rpartition("/")[0]
+            if not self._ensure_remote_dir(parent, confirmed=confirmed):
+                raise RuntimeError("无法创建 WebDAV 快照目录")
+            self._publish_snapshot_file(remote, local, signature)
+        return {digest for _, digest, _, _ in pending if digest in repair}
+
+    def backup_mirror_target(self) -> str:
+        return hashlib.sha256(f"{self._snapshot_target_key()}\0{self._username}".encode()).hexdigest()
+
+    def publish_backup_archive(self, remote: str, local: Path) -> bool:
+        """Publish a whole archive, returning False if the name is already used."""
+        try:
+            self._publish_snapshot_file(remote, local, self._upload_file_signature(local.stat()), overwrite=False)
+        except _SnapshotChanged:
+            return False
+        return True
+
+    def _upload_snapshot_artifacts(
+        self, selected: list[str], *, automatic: bool = False,
+    ) -> dict[str, bool]:
+        if not selected:
+            return {}
+        from utils.config_io import ensure_runtime_config_path, runtime_config_path, settings_write_lock
+
+        with ExitStack() as locks:
+            directory = Path(locks.enter_context(tempfile.TemporaryDirectory(prefix="webdav-upload-")))
+            config = None
+            if _CONFIG_ARTIFACT in selected:
+                config = directory / "config.json"
+                config_path = runtime_config_path(self._project_root)
+                settings_lock = settings_write_lock(config_path) if fcntl is not None else nullcontext()
+                with settings_lock:
+                    source = ensure_runtime_config_path(self._project_root)
+                    if not source.is_file():
+                        raise FileNotFoundError("runtime/config.json 不存在")
+                    shutil.copyfile(source, config)
+                paths = self._local_storage_paths(config_path=config)
+            else:
+                paths = self._local_storage_paths()
+            if fcntl is not None:
+                from utils.run_lock import database_restore_activity_gate
+
+                locks.enter_context(database_restore_activity_gate(nonblocking=True, data_dir=paths.data_dir))
+            sources = self._snapshot_sources(selected, paths, directory, config)
+            current, objects = self._snapshot_inventory(paths.data_dir, sources)
+            target = self._snapshot_target_key()
+            verification_target = self.backup_mirror_target()
+            with self._snapshot_repair_index(paths.data_dir) as index:
+                repair = {
+                    digest for digest, in index.execute(
+                        "SELECT digest FROM snapshot_objects_to_repair WHERE target = ?", (target,)
+                    )
+                }
+                verification = index.execute(
+                    "SELECT revision, verified_at FROM snapshot_verifications WHERE target = ?", (verification_target,),
+                ).fetchone() if automatic else None
+            path = directory / "publish-manifest.json"
+            for attempt in range(3):
+                previous, etag = self._read_snapshot_manifest(directory)
+                manifest = self._merge_snapshot_artifacts(previous or {}, current)
+                self._validate_snapshot_size({name: manifest[name] for name in selected})
+                document = {
+                    "version": 1,
+                    "artifacts": {name: [asdict(item) for item in files] for name, files in manifest.items()},
+                }
+                self._parse_snapshot_manifest(document)
+                encoded = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if len(encoded) > MAX_WEBDAV_MANIFEST_BYTES:
+                    raise ValueError("WebDAV 快照清单超过恢复限制")
+                unchanged = previous == manifest
+                revision = f"{etag or ''}:{hashlib.sha256(encoded).hexdigest()}"
+                if (unchanged and not repair and verification is not None and verification[0] == revision
+                        and 0 <= time.time() - verification[1] < _AUTOMATIC_VERIFY_INTERVAL):
+                    break
+                required = {item.sha256: item.size for files in manifest.values() for item in files}
+                repaired = self._upload_snapshot_objects(objects, required, repair)
+                if repaired:
+                    with self._snapshot_repair_index(paths.data_dir) as index:
+                        index.executemany(
+                            "DELETE FROM snapshot_objects_to_repair WHERE target = ? AND digest = ?",
+                            ((target, digest) for digest in repaired),
+                        )
+                    repair -= repaired
+                if not self._ensure_remote_dir(self._remote(_SNAPSHOT_ROOT)):
+                    raise RuntimeError("无法创建 WebDAV 快照目录")
+                if unchanged:
+                    if automatic:
+                        with self._snapshot_repair_index(paths.data_dir) as index:
+                            index.execute("""
+                                INSERT INTO snapshot_verifications(target, revision, verified_at) VALUES (?, ?, ?)
+                                ON CONFLICT(target) DO UPDATE SET revision = excluded.revision, verified_at = excluded.verified_at
+                            """, (verification_target, revision, time.time()))
+                    break
+                path.write_bytes(encoded)
+                try:
+                    remote = self._remote(_SNAPSHOT_MANIFEST)
+                    signature = self._upload_file_signature(path.stat())
+                    if previous is not None and etag is None:
+                        with self._lock_snapshot_manifest(remote) as token:
+                            # Re-read after acquiring the lock. A writer may
+                            # have published a new manifest during object upload.
+                            locked_previous, _ = self._read_snapshot_manifest(directory)
+                            if locked_previous != previous:
+                                raise _SnapshotChanged("WebDAV 清单在等待锁时已更新，请重试")
+                            self._publish_snapshot_file(remote, path, signature, destination_lock=token)
+                    else:
+                        self._publish_snapshot_file(
+                            remote, path, signature, overwrite=previous is not None, destination_etag=etag,
+                        )
+                except _SnapshotChanged:
+                    if attempt == 2:
+                        raise
+                else:
+                    break
+        return dict.fromkeys(selected, True)
+
+    @classmethod
+    def _merge_snapshot_artifacts(
+        cls, previous: dict[str, list[_SnapshotFile]], current: dict[str, list[_SnapshotFile]],
+    ) -> dict[str, list[_SnapshotFile]]:
+        merged = {**previous, **current}
+        for name, entries in current.items():
+            if name not in previous:
+                continue
+            if name == _DATABASE_ARTIFACT and not entries:
+                merged[name] = previous[name]
+            elif name.endswith("/"):
+                # Keep remote copies of locally removed archive files.
+                files = set()
+                directories = {}
+                for item in entries:
+                    parts = tuple(item.path.split("/"))
+                    key = cls._snapshot_path_key(parts)
+                    files.add(key)
+                    for depth in range(1, len(parts)):
+                        directories[key[:depth]] = parts[:depth]
+
+                retained = []
+                for item in previous[name]:
+                    parts = tuple(item.path.split("/"))
+                    key = cls._snapshot_path_key(parts)
+                    if key in directories or any(key[:depth] in files for depth in range(1, len(parts) + 1)):
+                        continue
+                    # A directory renamed only by case still keeps old files
+                    # under the current spelling of the shared prefix.
+                    for depth in range(1, len(parts)):
+                        prefix = directories.get(key[:depth])
+                        if prefix is not None:
+                            parts = prefix + parts[depth:]
+                    retained.append(_SnapshotFile("/".join(parts), item.size, item.sha256))
+                merged[name] = sorted(retained + entries, key=lambda item: item.path)
+        return merged
+
+    def _restore_selected(
+        self, selected: List[str], *, current_paths: Optional[_LocalStoragePaths] = None,
+        legacy_backup: bool = False,
+    ) -> Dict[str, Dict[str, str]]:
+        """Stage every selected artifact before replacing any local content."""
+        from utils.config_io import runtime_config_path, settings_snapshot_lock, settings_write_lock
+
+        details = {name: {"status": "not_applied"} for name in selected}
+        if not selected:
+            return details
+        target_config = runtime_config_path(self._project_root)
+        env_path = self._project_root / ".env"
+        with settings_snapshot_lock(target_config, env_path=env_path):
+            generation = self._restore_settings_generation(target_config, env_path)
+            original_paths = current_paths or self._local_storage_paths()
+            original_locations = original_paths.resolved()
+        restore_locations = original_locations
+        staged: Dict[str, Path] = {}
+
+        with tempfile.TemporaryDirectory(prefix="webdav-restore-") as staging:
+            directory = Path(staging)
+            try:
+                manifest, _ = (None, None) if legacy_backup else self._read_snapshot_manifest(directory)
+                if manifest is not None:
+                    self._validate_snapshot_size({name: manifest.get(name, []) for name in selected})
+            except Exception as exc:
+                return self._restore_failed(details, selected[0], exc)
+            remaining_bytes = MAX_WEBDAV_TOTAL_DOWNLOAD_BYTES
+            for name in selected:
+                try:
+                    remote = self._remote(name)
+                    if manifest is None:
+                        available = self._check_remote(remote)
+                    else:
+                        available = name in manifest and (name.endswith("/") or bool(manifest[name]))
+                    if not available:
+                        logger.info("WebDAV 远程项目不存在: %s", name)
+                        details[name] = {"status": "missing"}
+                        if name == _CONFIG_ARTIFACT:
+                            return details
+                        continue
+
+                    local = directory / Path(name).name
+                    if manifest is not None:
+                        size = self._download_snapshot_artifact(name, manifest[name], local, remaining_bytes)
+                    elif name.endswith("/"):
+                        size = self._download_directory_safely(
+                            remote, local, maximum_total_bytes=remaining_bytes
+                        )
+                        if name == _REPORTS_ARTIFACT:
+                            reserved = local / REPORT_STAGING_DIRECTORY
+                            if reserved.exists():
+                                raise ValueError("报告备份包含保留的暂存目录")
+                    else:
+                        size = self._download_remote_file_to_path(
+                            remote, local, maximum_bytes=min(MAX_WEBDAV_FILE_DOWNLOAD_BYTES, remaining_bytes)
+                        )
+                    remaining_bytes -= size
+                    if name == _CONFIG_ARTIFACT:
+                        restore_locations = self._local_storage_paths(config_path=local).resolved()
+                    elif name == _DATABASE_ARTIFACT:
+                        self._validate_sqlite_database(local)
+                    staged[name] = local
+                    logger.info("WebDAV 已下载并校验: %s (%s 字节)", name, size)
+                except Exception as exc:
+                    if isinstance(exc, _SnapshotChecksumError):
+                        self._record_snapshot_checksum_failure(original_locations.data_dir, exc.digest)
+                    return self._restore_failed(details, name, exc)
+
+            if not staged:
+                return details
+
+            with settings_write_lock(target_config, env_path=env_path):
+                try:
+                    if self._restore_settings_generation(target_config, env_path) != generation:
+                        raise RuntimeError("本地配置在下载期间发生变化，请重新恢复")
+                    current = current_paths or self._local_storage_paths()
+                    if current.resolved() != original_locations:
+                        raise RuntimeError("本地存储位置在下载期间发生变化，请重新恢复")
+                    paths = current
+                    if _CONFIG_ARTIFACT in staged:
+                        paths = self._local_storage_paths(config_path=staged[_CONFIG_ARTIFACT])
+                        if paths.resolved() != restore_locations:
+                            raise RuntimeError("恢复目标在下载期间发生变化，请重新恢复")
+                except Exception as exc:
+                    return self._restore_failed(details, next(iter(staged)), exc)
+
+                # These gates are nonblocking. A worker that took its activity
+                # gate before reading settings can finish after this request
+                # releases the settings lock on refusal.
+                with ExitStack() as locks:
+                    for data_dir in sorted({original_locations.data_dir, restore_locations.data_dir}):
+                        locks.enter_context(self._daily_research_restore_lock(data_dir))
+                    return self._publish_restore(details, staged, paths, original_paths, target_config)
+
+    def _restore_settings_generation(self, target_config: Path, env_path: Path):
+        from utils.config_io import legacy_config_path
+
+        runtime = self._config_stamp(target_config)
+        legacy = self._config_stamp(legacy_config_path(self._project_root)) if runtime is None else None
+        return runtime, legacy, self._config_stamp(env_path)
+
+    @staticmethod
+    def _config_stamp(path: Path) -> Optional[tuple[int, int, int, int, int]]:
+        try:
+            state = path.stat()
+        except FileNotFoundError:
+            return None
+        return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
+
+    @staticmethod
+    def _restore_failed(
+        details: Dict[str, Dict[str, str]], name: str, exc: Exception
+    ) -> Dict[str, Dict[str, str]]:
+        message = type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)
+        logger.error("WebDAV 恢复失败 (%s): %s", name, message)
+        details[name] = {"status": "failed", "error": message}
+        if isinstance(exc, _SnapshotTooLarge):
+            details[name]["error_code"] = "backup_too_large"
+        return details
+
+    def _publish_restore(
+        self, details: Dict[str, Dict[str, str]], staged: Dict[str, Path],
+        paths: _LocalStoragePaths, original_paths: _LocalStoragePaths, target_config: Path,
+    ) -> Dict[str, Dict[str, str]]:
+        from utils.config_io import _atomic_write_text, rollback_settings_on_error
+        from utils.run_lock import DATABASE_RESTORE_ACTIVITY_GATE
+
+        targets = {
+            _KEYWORDS_ARTIFACT: paths.data_dir / "keywords",
+            _REPORTS_ARTIFACT: paths.reports_dir,
+            _DATABASE_ARTIFACT: paths.database,
+        }
+        # Configuration is published once its new paths contain the restored data.
+        with ExitStack() as cleanup:
+            transaction = _RestoreTransaction(cleanup)
+            transaction.destinations.update({
+                target_config.resolve(),
+                target_config.parent.resolve() / ".settings-write.lock",
+                paths.data_dir.resolve() / "run" / DATABASE_RESTORE_ACTIVITY_GATE,
+                original_paths.data_dir.resolve() / "run" / DATABASE_RESTORE_ACTIVITY_GATE,
+            })
+            try:
+                for name, source in staged.items():
+                    if name.endswith("/"):
+                        self._merge_restored_directory(source, targets[name], transaction)
+                    elif name == _DATABASE_ARTIFACT:
+                        self._install_daily_research_snapshot(source, paths.database, transaction)
+
+                if _CONFIG_ARTIFACT in staged:
+                    name = _CONFIG_ARTIFACT
+                    content = staged[name].read_text(encoding="utf-8")
+                    with rollback_settings_on_error(target_config):
+                        _atomic_write_text(target_config, content, mode=0o644, preserve_existing_mode=True)
+            except Exception as exc:
+                try:
+                    transaction.rollback.close()
+                except Exception as rollback_error:
+                    # Retain recovery copies if their targets cannot be restored.
+                    cleanup.pop_all()
+                    logger.error("WebDAV 本地恢复回滚失败: %s", rollback_error)
+                    exc = RuntimeError(f"{exc}；WebDAV 本地回滚未完成，请检查恢复日志")
+                return self._restore_failed(details, name, exc)
+
+        for name in staged:
+            details[name] = {"status": "restored"}
+        return details
+
+    def _merge_restored_directory(
+        self, source: Path, target: Path, transaction: _RestoreTransaction
+    ) -> None:
+        """Merge staged files while preserving unrelated local archives."""
+        transaction.ensure_directory(target)
+        for item in source.iterdir():
+            destination = self._safe_download_destination(target, item.name)
+            if item.is_dir():
+                self._merge_restored_directory(item, destination, transaction)
+            else:
+                transaction.install(item, destination)
+
+    def _snapshot_target_key(self) -> str:
+        # Use the final DAV target so equivalent base path/remote root splits
+        # share a lock, across manual overrides and scheduled uploads alike.
+        target = urlsplit(self._base_url)
+        port = target.port or (443 if target.scheme == "https" else 80)
+        remote_path = "/".join(
+            part for part in (normalize_webdav_remote_path(target.path), self.remote_root) if part
+        )
+        return hashlib.sha256(
+            f"{target.scheme} {target.hostname} {port} /{remote_path}".encode()
+        ).hexdigest()
+
+    @contextmanager
+    def _upload_target_lock(self):
+        """Serialize snapshot creation and publication across local containers."""
+        if fcntl is None:  # Native Windows cannot run the POSIX worker.
+            yield
+            return
+        from utils.config_io import runtime_config_path
+
+        lock_dir = runtime_config_path(self._project_root).parent / ".webdav-upload-locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with (lock_dir / self._snapshot_target_key()).open("a+b") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            yield
 
     def sync_all(
         self,
@@ -1069,6 +1882,9 @@ class WebDAVSync:
         include_configs: bool = True,
         include_history: bool = True,
         include_keywords: bool = True,
+        *,
+        legacy_backup: bool = False,
+        automatic: bool = False,
     ) -> Dict:
         """
         执行完整同步。
@@ -1085,27 +1901,27 @@ class WebDAVSync:
         """
         start = time.time()
         results = {}
+        error_code = None
 
         if direction == "upload":
-            if include_configs:
-                results.update(self.upload_configs())
-            results.update(
-                self.upload_data(
-                    include_reports=include_reports,
-                    include_history=include_history,
-                    include_keywords=include_keywords,
-                )
+            selected = self._selected_artifacts(
+                include_configs, include_history, include_keywords, include_reports
             )
+            with self._upload_target_lock():
+                try:
+                    results = self._upload_snapshot_artifacts(selected, automatic=automatic)
+                except Exception as exc:
+                    error = type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)
+                    logger.error("WebDAV 快照未提交: %s", error)
+                    results = dict.fromkeys(selected, False)
+                    if isinstance(exc, (_SnapshotTooLarge, _SnapshotObjectUnavailable, _SnapshotLockUnavailable)):
+                        error_code = exc.code
         elif direction == "download":
-            if include_configs:
-                results.update(self.download_configs())
-            results.update(
-                self.download_data(
-                    include_reports=include_reports,
-                    include_history=include_history,
-                    include_keywords=include_keywords,
-                )
+            selected = self._selected_artifacts(
+                include_configs, include_history, include_keywords, include_reports
             )
+            details = self._restore_selected(selected, legacy_backup=legacy_backup)
+            results = {name: result["status"] == "restored" for name, result in details.items()}
         else:
             raise ValueError(f"不支持的 WebDAV 同步方向: {direction}")
 
@@ -1122,13 +1938,28 @@ class WebDAVSync:
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
 
+        if direction == "download":
+            summary["details"] = details
+            if any(result.get("error_code") == "backup_too_large" for result in details.values()):
+                error_code = "backup_too_large"
+            summary["ok"] = all(
+                result["status"] == "restored" or (
+                    result["status"] == "missing" and name != _CONFIG_ARTIFACT
+                )
+                for name, result in details.items()
+            )
+        else:
+            summary["ok"] = success_count == total_count
+        if error_code:
+            summary["error_code"] = error_code
+
         logger.info(
             f"WebDAV {direction} 完成: {success_count}/{total_count} 成功，"
             f"耗时 {elapsed:.1f}s"
         )
         return summary
 
-    def _upload_daily_research_snapshot(self, data_dir: Path) -> bool:
+    def _upload_daily_research_snapshot(self, database_path: Path) -> bool:
         """Upload a consistent SQLite backup instead of copying WAL files.
 
         The daily delivery ledger contains the canonical version de-duplication,
@@ -1136,7 +1967,6 @@ class WebDAVSync:
         directly can produce an unusable restore, so SQLite's backup API writes
         a point-in-time standalone snapshot first.
         """
-        database_path = self._daily_research_database_path(data_dir)
         if not database_path.exists():
             logger.info("SQLite 新历史数据库不存在，跳过 WebDAV 同步: %s", database_path)
             return True
@@ -1199,13 +2029,19 @@ class WebDAVSync:
 
     @staticmethod
     def _validate_sqlite_database(database_path: Path) -> None:
-        """Raise when a downloaded SQLite snapshot is incomplete or corrupt."""
-        uri = f"file:{database_path}?mode=ro"
-        with sqlite3.connect(uri, uri=True) as conn:
+        """Validate the daily ledger before accepting a downloaded snapshot."""
+        from utils.backup import _validate_research_schema
+
+        uri = f"{database_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
             result = conn.execute("PRAGMA quick_check").fetchone()
-        if result is None or result[0] != "ok":
-            detail = result[0] if result else "no quick_check result"
-            raise RuntimeError(f"SQLite 完整性校验失败: {detail}")
+            if result is None or result[0] != "ok":
+                detail = result[0] if result else "no quick_check result"
+                raise RuntimeError(f"SQLite 完整性校验失败: {detail}")
+            _validate_research_schema(conn)
+        finally:
+            conn.close()
 
     @staticmethod
     def _write_sqlite_backup(source_path: Path, target_path: Path) -> None:
@@ -1239,66 +2075,28 @@ class WebDAVSync:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
 
-    def _download_daily_research_snapshot(self, data_dir: Path) -> bool:
-        """Safely restore the durable daily ledger from a WebDAV snapshot.
+    def _install_daily_research_snapshot(
+        self, staged: Path, database: Path, transaction: _RestoreTransaction
+    ) -> None:
+        """Keep a consistent copy of the prior ledger and discard its old WAL."""
+        database = database.parent.resolve() / database.name
+        if database.is_symlink():
+            raise ValueError("WebDAV SQLite 恢复目标不能是符号链接")
+        if database.exists():
+            backup = database.with_name(database.name + ".before_webdav_restore")
+            previous = staged.with_suffix(".before_webdav_restore")
+            self._write_sqlite_backup(database, previous)
+            transaction.install(previous, backup)
 
-        The snapshot is downloaded to a temporary file, checked by SQLite, and
-        atomically installed only while the worker activity gate is free. The prior
-        local database is preserved as ``*.before_webdav_restore`` so a manual
-        recovery cannot silently discard the newer local state.
-        """
-        remote_file = self._remote("data/daily_research/daily_research.db")
-        database_path = self._daily_research_database_path(data_dir)
-        backup_path = database_path.with_name(database_path.name + ".before_webdav_restore")
-        temporary_path = None
-        try:
-            if not self._check_remote(remote_file):
-                logger.info("远程 daily_research SQLite 快照不存在，跳过")
-                return True
+        # Remove these before publishing the new main file so they cannot be
+        # replayed against a different ledger. Rollback restores them as well.
+        for suffix in ("-wal", "-shm"):
+            transaction.remove(database.with_name(database.name + suffix))
+        transaction.install(staged, database)
 
-            with self._daily_research_restore_lock(data_dir):
-                database_path.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(
-                    dir=database_path.parent,
-                    prefix=".daily_research.download.",
-                    suffix=".sqlite",
-                    delete=False,
-                ) as handle:
-                    temporary_path = Path(handle.name)
-
-                self._download_remote_file_to_path(
-                    remote_file,
-                    temporary_path,
-                    maximum_bytes=MAX_WEBDAV_FILE_DOWNLOAD_BYTES,
-                )
-                self._validate_sqlite_database(temporary_path)
-
-                if database_path.exists():
-                    self._write_sqlite_backup(database_path, backup_path)
-                os.replace(temporary_path, database_path)
-                temporary_path = None
-
-                # A WAL belonging to the old database can otherwise be replayed
-                # against the restored main database on its next open.
-                for sidecar in (
-                    database_path.with_name(database_path.name + "-wal"),
-                    database_path.with_name(database_path.name + "-shm"),
-                ):
-                    sidecar.unlink(missing_ok=True)
-
-            logger.info("已安全恢复 daily_research SQLite 快照")
-            return True
-        except Exception as exc:
-            logger.error("恢复 daily_research SQLite 快照失败: %s", exc)
-            return False
-        finally:
-            if temporary_path is not None:
-                try:
-                    temporary_path.unlink(missing_ok=True)
-                except OSError:
-                    logger.warning("无法清理 SQLite 下载临时文件: %s", temporary_path)
-
-    def _ensure_remote_dir(self, remote_dir: str) -> bool:
+    def _ensure_remote_dir(
+        self, remote_dir: str, *, confirmed: Optional[set[str]] = None
+    ) -> bool:
         """Ensure a validated remote directory exists and confirm every level.
 
         The previous best-effort implementation swallowed all ``mkdir``
@@ -1308,52 +2106,163 @@ class WebDAVSync:
         it exists.
         """
         normalized = normalize_webdav_remote_path(remote_dir)
+        known = confirmed if confirmed is not None else set()
         if not normalized:
             return self._check_remote("")
-        parts = normalized.split("/")
+        if normalized in known:
+            return True
         current = ""
-        for part in parts:
+        for part in normalized.split("/"):
             current = f"{current}/{part}" if current else part
-            if self._check_remote(current):
+            if current in known:
                 continue
-            try:
-                self.client.mkdir(current + "/")
-            except Exception as exc:
-                # A concurrent creation is the only non-fatal failure path.
-                if not self._check_remote(current):
-                    logger.warning("创建 WebDAV 远程目录失败 %s: %s", current, exc)
-                    return False
             if not self._check_remote(current):
-                logger.warning("WebDAV 远程目录创建后仍不可确认: %s", current)
-                return False
-            logger.debug(f"已创建远程目录: {current}/")
+                try:
+                    self.client.mkdir(current + "/")
+                except Exception as exc:
+                    # A concurrent writer may have created the directory.
+                    logger.debug("创建 WebDAV 远程目录时遇到错误 %s: %s", current, exc)
+                if not self._check_remote(current):
+                    logger.warning("WebDAV 远程目录创建后仍不可确认: %s", current)
+                    return False
+            known.add(current)
         return True
 
-    def _upload_directory(self, local_dir: Path, remote_dir: str) -> bool:
-        """逐文件上传本地目录到远程（不使用 upload_directory 避免删除远程已有文件）。"""
+    @staticmethod
+    def _upload_file_signature(stat: os.stat_result) -> str:
+        return f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+
+    def _put_archive_file(self, remote_file: str, local_file: Path) -> None:
+        """Send one file and record success only after WebDAV confirms the write."""
+        with local_file.open("rb") as handle:
+            response = self._http.request(
+                "PUT",
+                self._url(remote_file),
+                data=handle if os.fstat(handle.fileno()).st_size else b"",
+                timeout=DEFAULT_WEBDAV_REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False,
+                stream=True,
+            )
+            with closing(response):
+                if response.status_code not in {200, 201, 204}:
+                    raise RuntimeError(f"WebDAV 文件上传失败 {remote_file!r}: HTTP {response.status_code}")
+
+    def _upload_directory(self, local_dir: Path, remote_dir: str, data_dir: Path) -> bool:
+        """Send new or changed files, keeping the remote archive and repairing missing copies."""
         try:
-            if not self._ensure_remote_dir(remote_dir):
-                raise RuntimeError("无法创建 WebDAV 目标目录")
-            file_count = 0
+            remote_dir = normalize_webdav_remote_path(remote_dir)
+            state_path = data_dir / "run" / ".webdav-archive-uploads.sqlite3"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            archive = hashlib.sha256(
+                "\0".join((self._base_url, self._username, remote_dir)).encode("utf-8")
+            ).hexdigest()
+
+            directories: dict[str, list[tuple[Path, str]]] = {}
+            paths = set()
             for item in local_dir.rglob("*"):
+                if item.relative_to(local_dir).parts[0] == REPORT_STAGING_DIRECTORY:
+                    continue
+                if item.parent == state_path.parent and item.name.startswith(state_path.name):
+                    continue
                 if item.is_file():
-                    relative = item.relative_to(local_dir)
-                    # 统一使用 / 分隔符
-                    rel_posix = str(relative).replace("\\", "/")
-                    remote_file = f"{remote_dir.rstrip('/')}/{rel_posix}"
-                    # 确保父目录存在
-                    parent_parts = rel_posix.rsplit("/", 1)
-                    if len(parent_parts) > 1:
-                        parent_remote = f"{remote_dir.rstrip('/')}/{parent_parts[0]}/"
-                        if not self._ensure_remote_dir(parent_remote):
-                            raise RuntimeError(f"无法创建 WebDAV 目标目录: {parent_remote}")
-                    self.client.upload_file(remote_file, str(item))
-                    file_count += 1
-            logger.info(f"已上传目录 {local_dir.name}/ ({file_count} 个文件)")
+                    relative = item.relative_to(local_dir).as_posix()
+                    remote = normalize_webdav_remote_path(f"{remote_dir}/{relative}")
+                    if remote in paths:
+                        raise ValueError("多个本地文件对应同一个 WebDAV 路径")
+                    paths.add(remote)
+                    parent = remote.rpartition("/")[0]
+                    directories.setdefault(parent, []).append((item, remote))
+            if not directories:
+                return self._ensure_remote_dir(remote_dir)
+
+            with closing(sqlite3.connect(state_path, timeout=30)) as index:
+                index.execute("""
+                    CREATE TABLE IF NOT EXISTS uploaded_files (
+                        archive TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        signature TEXT NOT NULL,
+                        PRIMARY KEY (archive, path)
+                    )
+                """)
+                # Only one sync can update this index at a time. Recheck
+                # successful uploads after waiting for another sync to finish.
+                index.execute("BEGIN IMMEDIATE")
+                try:
+                    uploaded = dict(index.execute(
+                        "SELECT path, signature FROM uploaded_files WHERE archive = ?", (archive,)
+                    ))
+                    count = self._upload_directory_files(index, archive, directories, uploaded)
+                finally:
+                    # Preserve confirmed PUTs when a later transfer in the
+                    # same directory failed and will be retried.
+                    index.commit()
+
+            logger.info("WebDAV 目录 %s/ 已同步（上传 %s 个文件）", local_dir.name, count)
             return True
-        except Exception as e:
-            logger.error(f"上传目录 {local_dir.name}/ 失败: {e}")
+        except Exception as exc:
+            error = type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)
+            logger.error("上传目录 %s/ 失败: %s", local_dir.name, error)
             return False
+
+    def _upload_directory_files(
+        self,
+        index: sqlite3.Connection,
+        archive: str,
+        directories: dict[str, list[tuple[Path, str]]],
+        uploaded: dict[str, str],
+    ) -> int:
+        confirmed: set[str] = set()
+        count = 0
+        for parent, files in directories.items():
+            local_files = [(local, remote, local.stat()) for local, remote in files]
+            unchanged = {
+                remote for _, remote, stat in local_files
+                if uploaded.get(remote) == self._upload_file_signature(stat)
+            }
+            remote_files: dict[str, Optional[int]] = {}
+            if unchanged:
+                try:
+                    entries = self._list_remote_directory(parent)
+                    remote_files = {
+                        item.remote_path: item.content_length for item in entries if not item.is_collection
+                    }
+                    confirmed.add(parent)
+                except _WebDAVDirectoryError as exc:
+                    if exc.status in {405, 501}:
+                        # Some providers can probe a file but cannot list collections.
+                        remote_files = {remote: None for remote in unchanged if self._check_remote(remote)}
+                    elif exc.status != 404:
+                        raise
+
+            if not self._ensure_remote_dir(parent, confirmed=confirmed):
+                raise RuntimeError(f"无法创建 WebDAV 目标目录: {parent}")
+            for local, remote, stat in local_files:
+                signature = self._upload_file_signature(stat)
+                if (
+                    remote in unchanged and remote in remote_files
+                    and remote_files[remote] in {None, stat.st_size}
+                ):
+                    continue
+                if remote in uploaded:
+                    # A failed replacement can leave an incomplete new remote file.
+                    index.execute(
+                        "DELETE FROM uploaded_files WHERE archive = ? AND path = ?", (archive, remote)
+                    )
+                self._put_archive_file(remote, local)
+                if self._upload_file_signature(local.stat()) != signature:
+                    raise RuntimeError(f"上传期间本地文件发生变化: {remote}")
+                index.execute(
+                    "INSERT OR REPLACE INTO uploaded_files(archive, path, signature) VALUES (?, ?, ?)",
+                    (archive, remote, signature),
+                )
+                count += 1
+
+        existing = {remote for files in directories.values() for _, remote in files}
+        index.executemany(
+            "DELETE FROM uploaded_files WHERE archive = ? AND path = ?",
+            ((archive, remote) for remote in uploaded.keys() - existing),
+        )
+        return count
 
 
 def create_sync_client(
@@ -1400,12 +2309,15 @@ def create_sync_client(
         if proxy_config:
             proxy_url = proxy_config.get("https") or proxy_config.get("http") or ""
 
+        no_proxy = str(getattr(settings, "PROXY_NO_PROXY", "") or "").strip()
+        extra = {"no_proxy": no_proxy} if proxy_url and no_proxy else {}
         return WebDAVSync(
             url=url,
             username=username,
             password=password,
             remote_path=remote_path,
             proxy_url=proxy_url,
+            **extra,
         )
     except Exception as e:
         logger.error(f"创建 WebDAV 客户端失败: {e}")
@@ -1439,10 +2351,7 @@ def sync_after_report(logger_instance=None) -> Optional[Dict[str, Any]]:
 def _sync_with_current_settings(logger_instance=None, *, reason: str) -> Dict[str, Any]:
     """Upload the selected WebDAV scope and fail on a partial result.
 
-    This common path deliberately does not decide *when* to run.  The daily
-    report hook, the scheduled cron hook and manual UI sync all have different
-    delivery semantics, while a partial remote copy is an error for each of
-    them.
+    The WebDAV scheduler can use this path for both automatic upload modes.
     """
     from config import settings
 
@@ -1462,6 +2371,7 @@ def _sync_with_current_settings(logger_instance=None, *, reason: str) -> Dict[st
         include_configs=include_configs,
         include_history=include_history,
         include_keywords=include_keywords,
+        automatic=True,
     )
     failed = [path for path, succeeded in result["results"].items() if not succeeded]
     if failed:
@@ -1507,47 +2417,3 @@ def enqueue_after_report_sync(store, run_id: str) -> bool:
     if entry is None:
         return False
     return store.enqueue_maintenance_task(entry["task_key"], entry["payload"])
-
-
-def deliver_pending_after_report_syncs(store, logger_instance=None, limit: int = 10) -> Dict[str, int]:
-    """Run due WebDAV upload tasks without affecting daily paper delivery state."""
-    from config import settings
-
-    log = logger_instance or logger
-    # A task was created only when this mode was enabled.  If the user later
-    # disables WebDAV or switches modes, leave it pending rather than treating
-    # an intentional no-op as a successful upload.
-    if not getattr(settings, "WEBDAV_ENABLED", False) or getattr(
-        settings, "WEBDAV_SYNC_MODE", "manual"
-    ) != "after_report":
-        return {"claimed": 0, "completed": 0, "deferred": 0}
-
-    rows = store.claim_due_maintenance_tasks(prefix="webdav_after_report:", limit=limit)
-    summary = {"claimed": len(rows), "completed": 0, "deferred": 0}
-    max_attempts = max(1, int(getattr(settings, "RETRY_MAX_ATTEMPTS", 3)))
-    min_wait = max(1, int(getattr(settings, "RETRY_MIN_WAIT", 2)))
-    max_wait = max(min_wait, int(getattr(settings, "RETRY_MAX_WAIT", 30)))
-
-    for row in rows:
-        task_key = row["task_key"]
-        try:
-            sync_after_report(log)
-        except Exception as exc:
-            # Keep retrying across future daily invocations.  The per-attempt
-            # delay is capped, so a transient outage never strands the report
-            # indefinitely or blocks the next paper scan.
-            retry_exponent = min(max(0, row["attempt_count"] - 1), max_attempts - 1)
-            retry_after = min(min_wait * (2**retry_exponent), max_wait)
-            store.reschedule_maintenance_task(task_key, str(exc), retry_after)
-            log.error(
-                "[WebDAV] 同步任务失败，已保留待补发 (%s, %ss 后重试): %s",
-                task_key,
-                retry_after,
-                exc,
-            )
-            summary["deferred"] += 1
-        else:
-            store.mark_maintenance_task_completed(task_key)
-            summary["completed"] += 1
-
-    return summary

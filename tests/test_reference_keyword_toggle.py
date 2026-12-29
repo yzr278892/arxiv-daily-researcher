@@ -34,6 +34,39 @@ class ReferenceKeywordToggleTests(unittest.TestCase):
             result = agent.get_all_keywords()
         self.assertEqual(result, {"sensing": 1.0, "metrology": 0.3})
 
+    def test_call_scoped_source_toggles_do_not_mutate_global_settings(self):
+        agent = KeywordAgent.__new__(KeywordAgent)
+        with patch.object(settings, "ENABLE_REFERENCE_EXTRACTION", False), patch.object(
+            type(settings), "get_merged_keywords", return_value={"manual": 1.0}
+        ), patch.object(
+            agent, "generate_weighted_keywords", return_value={"reference": 0.5}
+        ) as extract:
+            result = agent.get_all_keywords(
+                use_manual_source=False,
+                use_reference_source=True,
+            )
+            self.assertFalse(settings.ENABLE_REFERENCE_EXTRACTION)
+
+        self.assertEqual(result, {"reference": 0.5})
+        extract.assert_called_once_with(force_enabled=True)
+
+    def test_manual_and_reference_sources_can_both_be_disabled_per_call(self):
+        agent = KeywordAgent.__new__(KeywordAgent)
+        with patch.object(settings, "ENABLE_REFERENCE_EXTRACTION", True), patch.object(
+            type(settings), "get_merged_keywords", return_value={"manual": 1.0}
+        ), patch.object(
+            agent,
+            "generate_weighted_keywords",
+            side_effect=AssertionError("disabled source must not be read"),
+        ):
+            result = agent.get_all_keywords(
+                use_manual_source=False,
+                use_reference_source=False,
+            )
+            self.assertTrue(settings.ENABLE_REFERENCE_EXTRACTION)
+
+        self.assertEqual(result, {})
+
 
 if __name__ == "__main__":
     unittest.main()

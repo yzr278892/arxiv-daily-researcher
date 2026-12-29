@@ -12,6 +12,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from utils.daily_research_store import DailyResearchStore
+
 logger = logging.getLogger(__name__)
 
 # 单次查询的时间窗口：按月分块，避免超大区间的深层分页。
@@ -22,27 +24,42 @@ SCAN_CHUNK_DAYS = 31
 BACKLOG_WRITE_BATCH_SIZE = 250
 
 
-def _known_source_identities_for_batch(
+def _source_identity_state_for_batch(
     store: Any, source: str, identities: List[Tuple[str, int]]
-) -> Set[Tuple[str, int]]:
-    """Use indexed ledger lookups without loading the entire archive into RAM."""
+) -> Tuple[Set[Tuple[str, int]], Set[Tuple[str, int]]]:
+    """Return known identities and queued omissions that need a date."""
     if not identities:
-        return set()
+        return set(), set()
     unique = list(dict.fromkeys(identities))
     placeholders = ", ".join("(?, ?)" for _ in unique)
     values: list[Any] = [source]
     for canonical_id, version in unique:
         values.extend((canonical_id, version))
     known: Set[Tuple[str, int]] = set()
+    undated: Set[Tuple[str, int]] = set()
+    identity_filter = f"WHERE source = ? AND (canonical_id, version) IN ({placeholders})"
     with store._connect() as conn:
-        for table in ("daily_papers", "paper_deliveries", "supplement_backlog"):
+        for table in ("daily_papers", "paper_deliveries"):
             rows = conn.execute(
-                f"SELECT canonical_id, version FROM {table} "
-                f"WHERE source = ? AND (canonical_id, version) IN ({placeholders})",
+                f"SELECT canonical_id, version FROM {table} {identity_filter}",
                 values,
             )
             known.update((row["canonical_id"], int(row["version"] or 0)) for row in rows)
-    return known
+        rows = conn.execute(
+            f"SELECT canonical_id, version, status, reason, published_day "
+            f"FROM supplement_backlog {identity_filter}",
+            values,
+        )
+        for row in rows:
+            identity = (row["canonical_id"], int(row["version"] or 0))
+            known.add(identity)
+            if (
+                row["reason"] == "missed_scan"
+                and row["status"] in {"pending", "failed"}
+                and row["published_day"] is None
+            ):
+                undated.add(identity)
+    return known, undated
 
 
 def _known_source_identities(store: Any, source: str) -> Set[Tuple[str, int]]:
@@ -85,7 +102,7 @@ def scan_source_range(
     idle_check: Optional[Callable[[], None]] = None,
     progress_callback: Optional[Callable[..., None]] = None,
 ) -> Dict[str, Any]:
-    """Scan one source's imported report-time range and queue unknown papers.
+    """Queue unknown papers and fill missing dates from refreshed metadata.
 
     ``fetch_between(date_from, date_to)`` returns metadata for the inclusive
     interval. The caller supplies the provider-specific implementation so the
@@ -214,17 +231,26 @@ def scan_source_range(
                     ((getattr(paper, "canonical_id", None) or paper.paper_id).strip(),
                      int(getattr(paper, "version", None) or 0))
                 )
-            known = _known_source_identities_for_batch(
+            known, undated = _source_identity_state_for_batch(
                 store, normalized_source, batch_identities
             )
             batch_seen: Set[Tuple[str, int]] = set()
             for paper, identity in zip(batch, batch_identities):
-                if identity in known or identity in pending_identities or identity in batch_seen:
+                if identity in pending_identities or identity in batch_seen:
+                    continue
+                if identity in known and identity not in undated:
+                    continue
+                payload = paper.to_dict()
+                if (
+                    identity in undated
+                    and DailyResearchStore._published_date_from_payload(payload) is None
+                ):
                     continue
                 batch_seen.add(identity)
                 pending_identities.add(identity)
-                chunk_missed += 1
-                summary["missed_found"] += 1
+                if identity not in known:
+                    chunk_missed += 1
+                    summary["missed_found"] += 1
                 pending_backlog.append(
                     {
                         "source": normalized_source,
@@ -233,7 +259,7 @@ def scan_source_range(
                         "paper_id": paper.paper_id,
                         "reason": "missed_scan",
                         "detail": f"时间段扫描发现（{chunk_start}~{chunk_end} 提交）",
-                        "paper_json": paper.to_dict(),
+                        "paper_json": payload,
                     }
                 )
                 if len(pending_backlog) >= BACKLOG_WRITE_BATCH_SIZE:

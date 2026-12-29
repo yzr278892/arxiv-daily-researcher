@@ -11,11 +11,18 @@ from __future__ import annotations
 import argparse
 import codecs
 from collections import deque
+from contextlib import contextmanager, closing
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows native fallback
+    fcntl = None
+import hashlib
 import io
 import json
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -24,12 +31,23 @@ import time
 import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, TYPE_CHECKING
 
+from utils.history_maintenance import (
+    HISTORY_MAINTENANCE_MODE,
+    HISTORY_MAINTENANCE_PARTIAL_EXIT_CODE,
+    history_maintenance_window_is_open,
+    normalize_history_maintenance_task,
+    resolve_history_maintenance_schedule,
+)
+
+if TYPE_CHECKING:
+    from utils.daily_research_store import DailyResearchStore
 
 TRIGGER_SCHEMA_VERSION = 1
 TRIGGER_DIRECTORY_NAME = "webui_triggers"
 TRIGGER_STATUS_DIRECTORY_NAME = "status"
+PAPER_RESCORE_MODE = "paper_rescore"
 # Trigger requests and status receipts are operational audit records rather
 # than a second long-term history database. Keep enough recent evidence for
 # the WebUI/task diagnosis while bounding the shared-volume metadata.
@@ -37,6 +55,9 @@ TRIGGER_STATUS_RETENTION_DAYS = 30
 TRIGGER_STATUS_MAX_RECORDS = 200
 RESTART_REQUEST_DONE_RETENTION_DAYS = 30
 RESTART_REQUEST_DONE_MAX_RECORDS = 50
+_STOP_REQUEST_SCHEMA_VERSION = 2
+_STOP_REQUEST_RETENTION_DAYS = 1
+_STOP_REQUEST_NAME_RE = re.compile(r"^stop_(?:[0-9a-f]{32}|[0-9]+)\.json$")
 _STATUS_RECORD_NAME_RE = re.compile(r"^(?:[0-9a-f]{32}|rejected_[0-9a-f]{32})\.json$")
 _RESTART_DONE_NAME_RE = re.compile(
     r"^restart_worker\.request\.done-\d{8}T\d{6}(?:\d{1,9})?(?:-\d+)?$"
@@ -47,6 +68,9 @@ _STATUS_OUTPUT_TAIL_LINES = 120
 # sequence buffered in memory until the next newline.
 _OUTPUT_CHUNK_CHARS = 4096
 _STATUS_SUMMARY_MAX_CHARS = 420
+_TERMINAL_TRIGGER_STATES = frozenset({
+    "succeeded", "completed", "failed", "interrupted", "deferred", "partial", "rejected", "skipped_busy",
+})
 _URL_RE = re.compile(r"\bhttps?://[^\s<>()\[\]{}\"']+", re.IGNORECASE)
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
 _SECRET_ASSIGNMENT_RE = re.compile(
@@ -73,8 +97,13 @@ _MODE_STAGE_LABELS = {
     "legacy_import": "旧历史导入",
     "history_data_repair": "历史数据补全",
     "history_omission_scan": "历史遗漏扫描",
+    "history_url_repair": "历史报告链接修复",
+    "history_html_template_convert": "HTML 报告模板转换",
+    HISTORY_MAINTENANCE_MODE: "历史维护任务",
     "supplement_run": "补充报告",
     "backfill_run": "过去日报补跑",
+    "zotero_keyword_sync": "Zotero 关键词同步",
+    PAPER_RESCORE_MODE: "论文重评",
 }
 SUPPORTED_MODES = frozenset(
     {
@@ -83,31 +112,63 @@ SUPPORTED_MODES = frozenset(
         "legacy_import",
         "history_data_repair",
         "history_omission_scan",
+        "history_url_repair",
+        "history_html_template_convert",
+        HISTORY_MAINTENANCE_MODE,
         "supplement_run",
         "backfill_run",
+        "zotero_keyword_sync",
     }
 )
+_WORKER_TRIGGER_MODES = SUPPORTED_MODES | {PAPER_RESCORE_MODE}
 HISTORY_MAINTENANCE_MODES = frozenset(
-    {"legacy_import", "history_data_repair", "history_omission_scan"}
+    {
+        "legacy_import",
+        "history_data_repair",
+        "history_omission_scan",
+        "history_url_repair",
+        "history_html_template_convert",
+        HISTORY_MAINTENANCE_MODE,
+    }
 )
-NORMAL_TRIGGER_MODES = SUPPORTED_MODES - HISTORY_MAINTENANCE_MODES
+# Zotero extraction is low-priority background work. It shares the LLM and
+# SQLite store with research, so the watcher only dispatches it after normal
+# queued work has drained and all visible worker locks are idle.
+IDLE_BACKGROUND_MODES = frozenset({"zotero_keyword_sync"})
+NORMAL_TRIGGER_MODES = _WORKER_TRIGGER_MODES - HISTORY_MAINTENANCE_MODES - IDLE_BACKGROUND_MODES
 # 面板触发的后台作业：不接受任何参数。
 _NO_ARGS_MODES = frozenset(
-    {"daily_research", "history_data_repair", "history_omission_scan", "supplement_run"}
+    {
+        "daily_research",
+        "history_data_repair",
+        "history_omission_scan",
+        "history_url_repair",
+        "supplement_run",
+        "zotero_keyword_sync",
+    }
 )
 # 最早可补跑的日期（arXiv 上线年份）。
 _BACKFILL_EARLIEST = date(1991, 1, 1)
-_CATEGORY_RE = re.compile(r"^[A-Za-z0-9.-]{1,64}$")
+_CATEGORY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,63}")
 _MAX_REQUEST_BYTES = 32 * 1024
 _MAX_KEYWORDS = 32
 _MAX_KEYWORD_LENGTH = 500
 _MAX_CATEGORIES = 64
 _MAX_RESULTS = 5000
 _MAX_ANALYSIS_PROMPT = 8000
+_PAPER_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+_PAPER_REVISION_RE = re.compile(r"^(?:score-)?[0-9a-f]{64}$")
+_REQUEST_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
+_DAILY_RUN_ID_RE = re.compile(r"^[0-9]{8}_[0-9]{6}_[0-9]{6}$")
+_TRIGGER_CLAIM_ENV = "ADR_WEBUI_TRIGGER_CLAIM"
 
 
 class TriggerValidationError(ValueError):
     """Raised when a WebUI trigger request is not safe to execute."""
+
+
+class TriggerIdempotencyConflict(TriggerValidationError):
+    """A retained submission used the same request ID for different arguments."""
 
 
 def trigger_directory(data_dir: Path) -> Path:
@@ -220,10 +281,139 @@ def rotate_restart_request_markers(
 
 def run_trigger_maintenance(data_dir: Path) -> Dict[str, list[str]]:
     """Run all bounded trigger-file maintenance actions for an app data dir."""
+    _rotate_zotero_submission_aliases(trigger_directory(data_dir))
     return {
         "status_removed": rotate_trigger_statuses(data_dir),
         "restart_markers_removed": rotate_restart_request_markers(data_dir),
+        "stop_requests_removed": _rotate_stop_requests(data_dir),
     }
+
+
+def _remove_legacy_trend_commands(data_dir: Path) -> None:
+    """Scrub retained receipts before the Worker starts accepting tasks."""
+    for path in trigger_status_directory(data_dir).glob("*.json"):
+        if not _STATUS_RECORD_NAME_RE.fullmatch(path.name):
+            continue
+        try:
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if (
+            not isinstance(receipt, dict) or receipt.get("mode") != "trend_research"
+            or "command" not in receipt
+        ):
+            continue
+        try:
+            original = path.stat()
+            del receipt["command"]
+            _atomic_write_json(path, receipt)
+            os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            print(f"[webui-trigger] Could not scrub a trend receipt: {type(error).__name__}", file=sys.stderr)
+
+
+def _retain_history_receipt_metadata(data_dir: Path, store: DailyResearchStore) -> None:
+    """Keep existing history retry links and timestamps before rotating receipts."""
+    receipts = {}
+    for path in trigger_status_directory(data_dir).glob("*.json"):
+        if not re.fullmatch(r"[0-9a-f]{32}", path.stem):
+            continue
+        try:
+            receipt = _read_trigger_document(path)
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(receipt, dict) and receipt.get("mode") == HISTORY_MAINTENANCE_MODE
+            and receipt.get("request_id") == path.stem
+        ):
+            receipts[path.stem] = receipt
+
+    for request_id, progress in store.history_maintenance_progress(list(receipts)).items():
+        if not isinstance(progress, dict):
+            continue
+        receipt = receipts[request_id]
+        metadata = {}
+        if isinstance(receipt.get("created_at"), str) and receipt["created_at"]:
+            metadata["created_at"] = receipt["created_at"]
+        retry_of = receipt.get("retry_of")
+        if isinstance(retry_of, str) and re.fullmatch(r"[0-9a-f]{32}", retry_of):
+            metadata["retry_of"] = retry_of
+        state = progress.get("state")
+        if (
+            isinstance(state, str) and state in _TERMINAL_TRIGGER_STATES and receipt.get("state") == state
+            and isinstance(receipt.get("updated_at"), str) and receipt["updated_at"]
+        ):
+            metadata["completed_at"] = receipt["updated_at"]
+        missing = {key: value for key, value in metadata.items() if not progress.get(key)}
+        if missing:
+            store.save_history_maintenance_progress(request_id, {**progress, **missing})
+
+
+def recover_worker_state(
+    data_dir: Path, state_dir: Path, db_path: Path, *, reports_dir: Path | None = None,
+    wait_for_activity: bool = False,
+) -> tuple[int, int]:
+    """Reconcile abandoned runs and hand-offs before the watcher or cron starts."""
+    from utils.daily_research_store import DailyResearchStore
+    from utils.run_lock import database_restore_activity_gate
+
+    with database_restore_activity_gate(exclusive=True, nonblocking=not wait_for_activity, data_dir=state_dir):
+        interrupted = 0
+        if db_path.is_file():
+            with closing(DailyResearchStore(db_path)) as store:
+                interrupted = store.recover_interrupted_runs()
+                store.recover_interrupted_backfill_jobs()
+                _retain_history_receipt_metadata(data_dir, store)
+            if reports_dir is not None:
+                from utils.report_publication import recover_report_publications
+
+                try:
+                    recover_report_publications(reports_dir, db_path, discard_failed=True)
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    print(f"[webui-trigger] Report publication is pending: {error}", file=sys.stderr)
+        requeued = 0
+        queue_dir = trigger_directory(data_dir)
+        for path in sorted(queue_dir.glob("*.running")):
+            try:
+                document = _read_trigger_document(path)
+                request = validate_trigger_payload(document)
+            except ValueError:
+                request = None
+            except FileNotFoundError:
+                continue
+            if request is not None and _reconcile_trigger_claim(path, data_dir, request, document):
+                continue
+            pending = path.with_suffix(".json")
+            if request is None:
+                if not pending.exists():
+                    path.rename(pending)
+                    requeued += 1
+            else:
+                # A producer searches .json before .running. Hold its guard
+                # while making the reverse move so it cannot miss both files.
+                with trigger_enqueue_guard(data_dir, request["mode"]):
+                    if not pending.exists():
+                        path.rename(pending)
+                        requeued += 1
+        _remove_legacy_trend_commands(data_dir)
+        return interrupted, requeued
+
+
+def _has_terminal_receipt(data_dir: Path, request: Mapping[str, Any]) -> bool:
+    path = trigger_status_directory(data_dir) / f"{request['request_id']}.json"
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return False
+    return (
+        isinstance(receipt, dict)
+        and receipt.get("request_id") == request["request_id"]
+        and receipt.get("mode") == request["mode"]
+        and isinstance(receipt.get("state"), str)
+        and receipt["state"] in _TERMINAL_TRIGGER_STATES
+    )
 
 
 def sanitize_task_error_summary(value: Any, *, max_chars: int = _STATUS_SUMMARY_MAX_CHARS) -> str:
@@ -445,7 +635,7 @@ def validate_trigger_payload(payload: Mapping[str, Any]) -> Dict[str, Any]:
         raise TriggerValidationError("unsupported trigger schema version")
 
     mode = payload.get("mode")
-    if mode not in SUPPORTED_MODES:
+    if not isinstance(mode, str) or mode not in _WORKER_TRIGGER_MODES:
         raise TriggerValidationError(f"unsupported trigger mode: {mode!r}")
 
     args = payload.get("args", {})
@@ -465,10 +655,39 @@ def validate_trigger_payload(payload: Mapping[str, Any]) -> Dict[str, Any]:
     retry_of = payload.get("retry_of")
     if retry_of not in (None, ""):
         normalized["retry_of"] = _validate_request_id(retry_of)
+    if fingerprint := payload.get("request_fingerprint"):
+        if not isinstance(fingerprint, str) or not _REQUEST_FINGERPRINT_RE.fullmatch(fingerprint):
+            raise TriggerValidationError("trigger request fingerprint is invalid")
+        normalized["request_fingerprint"] = fingerprint
+
+    if mode == PAPER_RESCORE_MODE:
+        if set(args) != {"source", "paper_id", "expected_revision"}:
+            raise TriggerValidationError("paper_rescore requires one exact paper and its revision")
+        source = args["source"]
+        paper_id = args["paper_id"]
+        revision = args["expected_revision"]
+        if not isinstance(source, str) or not _PAPER_SOURCE_RE.fullmatch(source):
+            raise TriggerValidationError("paper_rescore source is invalid")
+        if (
+            not isinstance(paper_id, str) or not 1 <= len(paper_id) <= 512
+            or paper_id != paper_id.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in paper_id)
+        ):
+            raise TriggerValidationError("paper_rescore paper_id is invalid")
+        if not isinstance(revision, str) or not _PAPER_REVISION_RE.fullmatch(revision):
+            raise TriggerValidationError("paper_rescore expected_revision is invalid")
+        normalized["args"] = dict(args)
+        return normalized
 
     if mode in _NO_ARGS_MODES:
         if args:
             raise TriggerValidationError(f"{mode} does not accept trigger arguments")
+        return normalized
+
+    if mode == HISTORY_MAINTENANCE_MODE:
+        try:
+            normalized["args"] = normalize_history_maintenance_task(args)
+        except ValueError as exc:
+            raise TriggerValidationError(str(exc)) from exc
         return normalized
 
     if mode == "legacy_import":
@@ -487,11 +706,30 @@ def validate_trigger_payload(payload: Mapping[str, Any]) -> Dict[str, Any]:
         normalized["args"] = {"full_repair": enabled}
         return normalized
 
+    if mode == "history_html_template_convert":
+        unexpected = set(args).difference({"target_version"})
+        if unexpected:
+            raise TriggerValidationError(
+                "history_html_template_convert contains unsupported arguments"
+            )
+        target_version = str(args.get("target_version", "v2") or "").strip().lower()
+        if target_version not in {"v1", "v2"}:
+            raise TriggerValidationError(
+                "history_html_template_convert.target_version must be 'v1' or 'v2'"
+            )
+        normalized["args"] = {"target_version": target_version}
+        return normalized
+
     if mode == "backfill_run":
-        allowed = {"target_date", "date_from", "date_to"}
+        allowed = {"target_date", "date_from", "date_to", "resume_pending"}
         unexpected = set(args).difference(allowed)
         if unexpected:
             raise TriggerValidationError("backfill_run contains unsupported arguments")
+        if "resume_pending" in args:
+            if args["resume_pending"] is not True or len(args) != 1:
+                raise TriggerValidationError("resume_pending must be true and cannot include dates")
+            normalized["args"] = {"resume_pending": True}
+            return normalized
 
         target_date = args.get("target_date")
         date_from = args.get("date_from")
@@ -518,12 +756,12 @@ def validate_trigger_payload(payload: Mapping[str, Any]) -> Dict[str, Any]:
         normalized["args"] = {"date_from": start, "date_to": end}
         return normalized
 
-    keywords = _validate_text_list(
-        args.get("keywords"),
-        field="keywords",
-        max_count=_MAX_KEYWORDS,
-        max_length=_MAX_KEYWORD_LENGTH,
-    )
+    from utils.trend_request import TrendRequestValidationError, validate_trend_keywords
+
+    try:
+        keywords = validate_trend_keywords(args.get("keywords"))
+    except TrendRequestValidationError as exc:
+        raise TriggerValidationError(str(exc)) from exc
     categories_raw = args.get("categories", [])
     if not isinstance(categories_raw, list) or len(categories_raw) > _MAX_CATEGORIES:
         raise TriggerValidationError("categories must be a bounded list")
@@ -595,28 +833,269 @@ def enqueue_trigger(
     mode: str,
     *,
     retry_of: str | None = None,
+    authorize: Callable[[], Any] | None = None,
     **args: Any,
 ) -> Path:
     """Atomically enqueue one validated worker request and return its path."""
     payload = build_trigger_payload(mode, retry_of=retry_of, **args)
-    queue_dir = trigger_directory(Path(data_dir))
+    if authorize is not None:
+        authorize()
+    return _publish_trigger(trigger_directory(data_dir), payload)
+
+
+def _publish_trigger(queue_dir: Path, payload: Mapping[str, Any]) -> Path:
+    # Apply the worker's byte limit before returning a successful receipt.
+    request_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if len(request_bytes) + 1 > _MAX_REQUEST_BYTES:
+        raise TriggerValidationError("trigger request exceeds size limit")
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     request_path = queue_dir / f"{timestamp}_{payload['request_id']}.json"
     _atomic_write_json(request_path, payload)
     return request_path
 
 
-def read_trigger_payload(request_path: Path) -> Dict[str, Any]:
-    """Load and validate a queued request with a strict size limit."""
+@contextmanager
+def trigger_enqueue_guard(data_dir: Path, mode: str):
+    """Serialize request lookup and publication by producers of this mode."""
+    if mode not in _WORKER_TRIGGER_MODES:
+        raise TriggerValidationError("unsupported mode for queue locking")
+    lock_mode = HISTORY_MAINTENANCE_MODE if mode in HISTORY_MAINTENANCE_MODES else mode
+    queue_dir = trigger_directory(data_dir)
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    with (queue_dir / f".{lock_mode}.enqueue.lock").open("a+") as guard:
+        if fcntl is not None:
+            fcntl.flock(guard.fileno(), fcntl.LOCK_EX)
+        try:
+            yield queue_dir
+        finally:
+            if fcntl is not None:
+                fcntl.flock(guard.fileno(), fcntl.LOCK_UN)
+
+
+def enqueue_rescore_payload(data_dir: Path, payload: Mapping[str, Any]) -> Path:
+    """Publish an exact, caller-serialized rescore request with its reserved ID."""
+    if payload.get("mode") != PAPER_RESCORE_MODE:
+        raise TriggerValidationError("Expected a rescore request")
+    return _publish_trigger(trigger_directory(data_dir), validate_trigger_payload(payload))
+
+
+def enqueue_trigger_once(
+    data_dir: Path,
+    mode: str,
+    *,
+    retry_of: str | None = None,
+    authorize: Callable[[], Any] | None = None,
+    **args: Any,
+) -> tuple[Path, bool]:
+    """Atomically coalesce matching live requests across queue producers."""
+    payload = build_trigger_payload(mode, retry_of=retry_of, **args)
+    with trigger_enqueue_guard(data_dir, mode) as queue_dir:
+        candidate = _matching_live_trigger(queue_dir, payload)
+        if authorize is not None:
+            authorize()
+        if candidate is not None:
+            return candidate, False
+        return _publish_trigger(queue_dir, payload), True
+
+
+def _matching_live_trigger(queue_dir: Path, payload: Mapping[str, Any]) -> Path | None:
+    for suffix in ("json", "running"):
+        for candidate in sorted(queue_dir.glob(f"*.{suffix}")):
+            try:
+                current = read_trigger_payload(candidate)
+            except (OSError, ValueError):
+                continue
+            if (
+                current["mode"] == payload["mode"] and current["args"] == payload["args"]
+                and current["request_id"] != payload.get("retry_of")
+            ):
+                return candidate
+    return None
+
+
+def _zotero_alias_directory(queue_dir: Path) -> Path:
+    return queue_dir / "zotero_submission_aliases"
+
+
+def _rotate_zotero_submission_aliases(queue_dir: Path, *, protected_names: set[str] | None = None) -> None:
+    # Alias receipts are bounded independently so coalescing Zotero calls
+    # cannot evict ordinary task receipts.
+    _rotate_owned_records(
+        _zotero_alias_directory(queue_dir), _STATUS_RECORD_NAME_RE,
+        max_records=TRIGGER_STATUS_MAX_RECORDS, retention_days=TRIGGER_STATUS_RETENTION_DAYS,
+        protected_names=protected_names,
+    )
+
+
+def enqueue_idempotent_trigger(
+    data_dir: Path,
+    mode: str,
+    request_id: str,
+    *,
+    authorize: Callable[[], Any] | None = None,
+    before_submit: Callable[[], Any] | None = None,
+    **args: Any,
+) -> tuple[str, bool]:
+    """Replay a scoped request ID while its queue file or receipt is retained."""
+    request_id = _validate_request_id(request_id)
+    payload = build_trigger_payload(mode, **args)
+    normalized = json.dumps(payload["args"], sort_keys=True).encode("utf-8")
+    fingerprint = hashlib.sha256(normalized).hexdigest()
+    payload.update(request_id=request_id, request_fingerprint=fingerprint)
+    with trigger_enqueue_guard(data_dir, mode) as queue_dir:
+        if authorize is not None:
+            authorize()
+        existing = read_trigger_request_status(data_dir, request_id, mode)
+        alias_path = _zotero_alias_directory(queue_dir) / f"{request_id}.json"
+        if existing is None and mode == "zotero_keyword_sync":
+            try:
+                existing = json.loads(alias_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                pass
+        if existing is not None:
+            if not isinstance(existing, dict) or existing.get("request_fingerprint") != fingerprint:
+                raise TriggerIdempotencyConflict("该请求键已用于其他参数，请为新请求使用新的键。")
+            return _validate_request_id(existing["request_id"]), False
+        if before_submit is not None:
+            before_submit()
+            if authorize is not None:
+                authorize()
+        if mode == "zotero_keyword_sync" and (candidate := _matching_live_trigger(queue_dir, payload)):
+            existing_id = _validate_request_id(candidate.stem.rsplit("_", 1)[-1])
+            _atomic_write_json(alias_path, {"request_id": existing_id, "request_fingerprint": fingerprint})
+            _rotate_zotero_submission_aliases(queue_dir, protected_names={alias_path.name})
+            return existing_id, False
+        _publish_trigger(queue_dir, payload)
+    return request_id, True
+
+
+def _read_trigger_document(request_path: Path) -> Any:
     request_path = Path(request_path)
+    # A running claim can also contain a bounded outcome journal for recovery.
+    journal_bytes = 4 * _STATUS_SUMMARY_MAX_CHARS + 512 if request_path.suffix == ".running" else 0
+    if request_path.stat().st_size > _MAX_REQUEST_BYTES + journal_bytes:
+        raise TriggerValidationError("trigger request exceeds size limit")
     try:
-        if request_path.stat().st_size > _MAX_REQUEST_BYTES:
-            raise TriggerValidationError("trigger request exceeds size limit")
         with request_path.open("r", encoding="utf-8") as handle:
             payload = json.load(handle)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise TriggerValidationError("trigger request is not valid JSON") from exc
-    return validate_trigger_payload(payload)
+    return payload
+
+
+def read_trigger_payload(request_path: Path) -> Dict[str, Any]:
+    """Load and validate a queued request with a strict size limit."""
+    return validate_trigger_payload(_read_trigger_document(request_path))
+
+
+def trigger_daily_run_id(document: Mapping[str, Any]) -> str | None:
+    """Read only a validated daily ledger identifier from a claim or receipt."""
+    run_id = document.get("daily_run_id")
+    if document.get("mode") == "daily_research" and isinstance(run_id, str) and _DAILY_RUN_ID_RE.fullmatch(run_id):
+        return run_id
+    return None
+
+
+def bind_trigger_daily_run(run_id: str) -> None:
+    """Have the executing child attach its exact ledger run to its claim."""
+    claim = os.environ.get(_TRIGGER_CLAIM_ENV)
+    if not claim:
+        return
+    path = Path(claim)
+    try:
+        if path.suffix != ".running" or path.parent.name != TRIGGER_DIRECTORY_NAME:
+            return
+        document = _read_trigger_document(path)
+        if (
+            not isinstance(document, dict) or document.get("_worker_started") is not True
+            or document.get("_worker_outcome") is not None
+            or not path.stem.endswith("_" + _validate_request_id(document.get("request_id")))
+        ):
+            return
+        document["daily_run_id"] = run_id
+        if trigger_daily_run_id(document) is not None:
+            _atomic_write_json(path, document)
+    except (OSError, ValueError) as error:
+        print(f"[webui-trigger] Could not attach daily run: {type(error).__name__}", file=sys.stderr)
+
+
+def _terminal_claim_outcome(document: Mapping[str, Any]) -> tuple[str, dict] | None:
+    outcome = document.get("_worker_outcome")
+    state = outcome.get("state") if isinstance(outcome, dict) else None
+    if document.get("_worker_started") is not True or not isinstance(state, str) or state not in _TERMINAL_TRIGGER_STATES:
+        return None
+    details = {}
+    if type(outcome.get("return_code")) is int:
+        details["return_code"] = outcome["return_code"]
+    if isinstance(started_at := outcome.get("started_at"), str):
+        try:
+            datetime.fromisoformat(started_at)
+            details["started_at"] = started_at
+        except ValueError:
+            pass
+    if isinstance(outcome.get("error_summary"), str):
+        details["error_summary"] = sanitize_task_error_summary(outcome["error_summary"])
+    return state, details
+
+
+def read_trigger_request_status(data_dir: Path, request_id: str, mode: str) -> Dict[str, Any] | None:
+    """Read a known request across its queue claim, outcome journal and receipt."""
+    request_id = _validate_request_id(request_id)
+    pending = None
+    journal = None
+    queue_dir = trigger_directory(data_dir)
+    for suffix, state in (("json", "queued"), ("running", "running")):
+        for path in queue_dir.glob(f"*_{request_id}.{suffix}"):
+            try:
+                document = _read_trigger_document(path)
+                request = validate_trigger_payload(document)
+            except (OSError, ValueError):
+                continue
+            if request["request_id"] == request_id and request["mode"] == mode:
+                pending = {**request, "state": state, "args": _status_receipt_args(request)}
+                if (run_id := trigger_daily_run_id(document)) is not None:
+                    pending["daily_run_id"] = run_id
+                if suffix == "running" and (outcome := _terminal_claim_outcome(document)) is not None:
+                    terminal_state, details = outcome
+                    journal = {**pending, **details, "state": terminal_state}
+                break
+        if pending is not None:
+            break
+
+    status_path = trigger_status_directory(data_dir) / f"{request_id}.json"
+    try:
+        if status_path.stat().st_size > _MAX_REQUEST_BYTES:
+            return journal or pending
+        with status_path.open("r", encoding="utf-8") as handle:
+            status = json.load(handle)
+    except (FileNotFoundError, ValueError):
+        return journal or pending
+    except OSError:
+        if journal is None:
+            raise
+        return journal
+    receipt_state = status.get("state") if isinstance(status, dict) else None
+    if (
+        not isinstance(status, dict) or status.get("mode") != mode
+        or status.get("request_id") != request_id
+        or not isinstance(receipt_state, str)
+        or (receipt_state != "running" and receipt_state not in _TERMINAL_TRIGGER_STATES)
+        or (pending is not None and pending["state"] == "queued")
+    ):
+        return journal or pending
+    if journal is not None and receipt_state == "running":
+        return journal
+    if pending is None and receipt_state == "running":
+        task = "论文重评" if mode == PAPER_RESCORE_MODE else "任务"
+        return {**status, "state": "interrupted", "error_summary": f"工作进程已退出，{task}可以重试。"}
+    if pending is not None and "daily_run_id" in pending and "daily_run_id" not in status:
+        status["daily_run_id"] = pending["daily_run_id"]
+    return status
+
+
+def read_paper_rescore_status(data_dir: Path, request_id: str) -> Dict[str, Any] | None:
+    """Read one rescore task from the shared queue or its retained receipt."""
+    return read_trigger_request_status(data_dir, request_id, PAPER_RESCORE_MODE)
 
 
 def _history_maintenance_schedule_from_runtime_config() -> tuple[str, str, str]:
@@ -685,60 +1164,63 @@ def next_eligible_trigger_request(
     """
     queue_dir = trigger_directory(Path(data_dir))
     try:
-        request_paths = sorted(
-            (path for path in queue_dir.glob("*.json") if path.is_file()),
-            key=lambda path: path.name,
-        )
+        request_paths = sorted(queue_dir.glob("*.json"))
     except OSError:
         return None
-    if not request_paths:
-        return None
 
-    requests: list[tuple[Path, Dict[str, Any]]] = []
+    background: list[tuple[Path, Dict[str, Any]]] = []
     for request_path in request_paths:
         try:
+            if not request_path.is_file():
+                continue
             payload = read_trigger_payload(request_path)
-        except (OSError, TriggerValidationError, ValueError):
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
             return request_path
-        requests.append((request_path, payload))
-
-    # A normal task submitted after a waiting history operation must not be
-    # trapped behind it. Preserve filename order among normal requests.
-    for request_path, payload in requests:
         if payload["mode"] in NORMAL_TRIGGER_MODES:
             return request_path
+        background.append((request_path, payload))
 
-    # All remaining validated requests are historical maintenance. Defer all
-    # of them while any visible worker operation owns a lock, including a
-    # cron-launched keyword maintenance task that is not represented by this
-    # WebUI queue.
-    if _worker_has_active_lock(Path(data_dir)):
+    # Idle work waits for both triggered and scheduled Worker operations.
+    if not background or _worker_has_active_lock(Path(data_dir)):
         return None
 
-    if history_schedule is None:
-        run_mode, window_start, window_end = (
-            _history_maintenance_schedule_from_runtime_config()
-        )
-    else:
-        from utils.history_maintenance import resolve_history_maintenance_schedule
-
-        run_mode, window_start, window_end = resolve_history_maintenance_schedule(
-            *history_schedule
-        )
-    if run_mode == "time_window":
-        from utils.history_maintenance import history_maintenance_window_is_open
-
-        if not history_maintenance_window_is_open(
-            now or datetime.now(), window_start, window_end
-        ):
-            return None
-    return requests[0][0]
+    legacy_schedule = None
+    local_now = now or datetime.now()
+    for request_path, payload in background:
+        if payload["mode"] in IDLE_BACKGROUND_MODES:
+            return request_path
+        if payload["mode"] == HISTORY_MAINTENANCE_MODE:
+            task = payload["args"]
+            if task["run_mode"] == "idle":
+                return request_path
+            window_start, window_end = task["time_window_start"], task["time_window_end"]
+        else:
+            if legacy_schedule is None:
+                legacy_schedule = (
+                    _history_maintenance_schedule_from_runtime_config()
+                    if history_schedule is None
+                    else resolve_history_maintenance_schedule(*history_schedule)
+                )
+            run_mode, window_start, window_end = legacy_schedule
+            if run_mode == "idle":
+                return request_path
+        if history_maintenance_window_is_open(local_now, window_start, window_end):
+            return request_path
+    return None
 
 
 def build_main_command(payload: Mapping[str, Any], project_root: Path) -> list[str]:
     """Build a list-only command; untrusted request text is never shell-expanded."""
     request = validate_trigger_payload(payload)
     command = [sys.executable, str(Path(project_root) / "main.py"), "--mode", request["mode"]]
+    if request["mode"] == HISTORY_MAINTENANCE_MODE:
+        command.extend(["--history-request-json", json.dumps(request)])
+    if request["mode"] == PAPER_RESCORE_MODE:
+        command.extend(["--paper-rescore-request-json", json.dumps(request)])
+    if request["mode"] == "zotero_keyword_sync":
+        command.extend(["--zotero-request-id", request["request_id"]])
     if request["mode"] == "legacy_import":
         if "full_repair" in request["args"]:
             command.append(
@@ -746,12 +1228,19 @@ def build_main_command(payload: Mapping[str, Any], project_root: Path) -> list[s
                 if request["args"]["full_repair"]
                 else "--no-legacy-full-repair"
             )
+    if request["mode"] == "history_html_template_convert":
+        target_version = request["args"].get("target_version", "v2")
+        command.extend(["--target-template-version", target_version])
     if request["mode"] == "backfill_run":
         args = request["args"]
-        if args.get("target_date"):
-            command.extend(["--target-date", args["target_date"]])
+        if args.get("resume_pending"):
+            command.append("--resume-pending")
         else:
-            command.extend(["--date-from", args["date_from"], "--date-to", args["date_to"]])
+            command.extend(["--backfill-request-id", request["request_id"]])
+            if args.get("target_date"):
+                command.extend(["--target-date", args["target_date"]])
+            else:
+                command.extend(["--date-from", args["date_from"], "--date-to", args["date_to"]])
     if request["mode"] == "trend_research":
         args = request["args"]
         command.extend(["--keywords", *args["keywords"]])
@@ -763,31 +1252,64 @@ def build_main_command(payload: Mapping[str, Any], project_root: Path) -> list[s
             command.extend(["--categories", *args["categories"]])
         command.extend(["--sort-order", args["sort_order"], "--max-results", str(args["max_results"])])
         if args.get("analysis_prompt"):
-            command.extend(["--analysis-prompt", args["analysis_prompt"]])
+            command.append(f"--analysis-prompt={args['analysis_prompt']}")
     return command
 
 
 def _status_receipt_args(payload: Mapping[str, Any]) -> Dict[str, Any]:
-    """Keep only retry-safe maintenance options in a durable status receipt.
+    """Keep only retry-safe options in a durable status receipt.
 
     A trigger receipt is readable by the panel for several weeks.  It must
     never become a generic copy of a user request (trend prompts can be long
-    and may contain private research context).  Legacy import's boolean mode
-    switch is the sole option required to make its retry deterministic.
+    and may contain private research context).
     """
-    if payload.get("mode") != "legacy_import":
-        return {}
+    mode = payload.get("mode")
     args = payload.get("args")
-    if not isinstance(args, Mapping) or not isinstance(args.get("full_repair"), bool):
+    if not isinstance(args, Mapping):
         return {}
-    return {"full_repair": args["full_repair"]}
+    if mode == HISTORY_MAINTENANCE_MODE:
+        return normalize_history_maintenance_task(args)
+    if mode == PAPER_RESCORE_MODE:
+        return {"source": args["source"], "paper_id": args["paper_id"]}
+    if mode == "legacy_import" and isinstance(args.get("full_repair"), bool):
+        return {"full_repair": args["full_repair"]}
+    if mode == "history_html_template_convert":
+        target_version = str(args.get("target_version") or "").strip().lower()
+        if target_version in {"v1", "v2"}:
+            return {"target_version": target_version}
+    return {}
 
 
 def _write_status(data_dir: Path, payload: Mapping[str, Any], state: str, **details: Any) -> Path:
     safe_details = dict(details)
+    if payload.get("mode") in {PAPER_RESCORE_MODE, "trend_research"}:
+        safe_details.pop("command", None)
+    if payload.get("mode") == "zotero_keyword_sync":
+        try:
+            from utils.config_io import read_env
+
+            zotero_key = str(read_env().get("ZOTERO_API_KEY") or "").strip()
+        except Exception:
+            zotero_key = ""
+        if zotero_key:
+            for key in ("error", "error_summary", "result_summary"):
+                if key in safe_details:
+                    safe_details[key] = str(safe_details[key] or "").replace(
+                        zotero_key, "<凭据已隐藏>"
+                    )
     for key in ("error", "error_summary"):
         if key in safe_details:
             safe_details[key] = sanitize_task_error_summary(safe_details[key])
+    status_path = trigger_status_directory(data_dir) / f"{payload['request_id']}.json"
+    if payload.get("mode") == "zotero_keyword_sync" and "progress" not in safe_details:
+        try:
+            previous = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            previous = None
+        if isinstance(previous, dict) and isinstance(previous.get("progress"), dict):
+            safe_details["progress"] = previous["progress"]
+            if not safe_details.get("result_summary"):
+                safe_details["result_summary"] = previous.get("result_summary", "")
     status_payload: Dict[str, Any] = {
         "request_id": payload["request_id"],
         "mode": payload["mode"],
@@ -799,12 +1321,84 @@ def _write_status(data_dir: Path, payload: Mapping[str, Any], state: str, **deta
     }
     if payload.get("retry_of"):
         status_payload["retry_of"] = payload["retry_of"]
-    status_path = trigger_status_directory(data_dir) / f"{payload['request_id']}.json"
+    if payload.get("request_fingerprint"):
+        status_payload["request_fingerprint"] = payload["request_fingerprint"]
+    if (daily_run_id := trigger_daily_run_id(payload)) is not None:
+        status_payload["daily_run_id"] = daily_run_id
     _atomic_write_json(status_path, status_payload)
     # Rotation follows the atomic replacement so the current receipt is never
     # lost even if filesystem timestamps on older records are skewed.
     rotate_trigger_statuses(data_dir, protected_names={status_path.name})
     return status_path
+
+
+def safe_zotero_progress(
+    data_dir: Path,
+    request_id: str,
+    *,
+    phase: str,
+    collections: int = 0,
+    papers_total: int = 0,
+    papers_reextracted: int = 0,
+    papers_reused: int = 0,
+    terms_total: int = 0,
+    result_summary: str = "",
+    error_summary: str = "",
+) -> bool:
+    """Update the safe progress fields for an active Zotero task receipt."""
+    if not re.fullmatch(r"[0-9a-f]{32}", str(request_id or "")):
+        return False
+    if phase not in {"connect", "extract", "completed", "failed", "interrupted"}:
+        return False
+    counts = (collections, papers_total, papers_reextracted, papers_reused, terms_total)
+    if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in counts):
+        return False
+    if collections > 50 or papers_total > 2000 or papers_reextracted > 2000 or papers_reused > 2000 or terms_total > 200_000:
+        return False
+    status_path = trigger_status_directory(Path(data_dir)) / f"{request_id}.json"
+    try:
+        previous = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    if not isinstance(previous, dict) or previous.get("mode") != "zotero_keyword_sync":
+        return False
+    prior_progress = previous.get("progress") if isinstance(previous.get("progress"), dict) else {}
+    if phase in {"failed", "interrupted"} and not any(counts):
+        collections = int(prior_progress.get("collections") or 0)
+        papers_total = int(prior_progress.get("papers_total") or 0)
+        papers_reextracted = int(prior_progress.get("papers_reextracted") or 0)
+        papers_reused = int(prior_progress.get("papers_reused") or 0)
+        terms_total = int(prior_progress.get("terms_total") or 0)
+    progress = {
+        "phase": phase,
+        "collections": collections,
+        "papers_total": papers_total,
+        "papers_reextracted": papers_reextracted,
+        "papers_reused": papers_reused,
+        "terms_total": terms_total,
+    }
+    safe_summary = sanitize_task_error_summary(result_summary, max_chars=300)
+    safe_error = sanitize_task_error_summary(error_summary)
+    payload = {
+        "request_id": request_id,
+        "mode": "zotero_keyword_sync",
+        "args": {},
+        "created_at": str(previous.get("created_at") or ""),
+        "state": "running" if phase not in {"completed", "failed", "interrupted"} else phase,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "started_at": str(previous.get("started_at") or ""),
+        "progress": progress,
+        "result_summary": safe_summary,
+    }
+    if payload["state"] == "running" and type(previous.get("worker_pid")) is int:
+        payload["worker_pid"] = previous["worker_pid"]
+    fingerprint = previous.get("request_fingerprint")
+    if isinstance(fingerprint, str) and _REQUEST_FINGERPRINT_RE.fullmatch(fingerprint):
+        payload["request_fingerprint"] = fingerprint
+    if safe_error:
+        payload["error_summary"] = safe_error
+    _atomic_write_json(status_path, payload)
+    return True
 
 
 def _write_pid_file(pid_file: Path, pid: int) -> None:
@@ -836,19 +1430,29 @@ def _remove_own_pid_file(pid_file: Optional[Path], pid: Optional[int]) -> None:
 
 def stop_request_directory(data_dir: Path) -> Path:
     """Stop requests are small JSON files under ``<data>/run/stop_requests``."""
-    directory = Path(data_dir) / "run" / "stop_requests"
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory
+    return Path(data_dir) / "run" / "stop_requests"
 
 
-def request_stop(data_dir: Path, pid: int) -> Path:
-    """Atomically ask the worker to stop the run owning ``pid`` (best effort)."""
-    target = stop_request_directory(data_dir) / f"stop_{int(pid)}.json"
+def _rotate_stop_requests(data_dir: Path) -> list[str]:
+    return _rotate_owned_records(
+        stop_request_directory(data_dir), _STOP_REQUEST_NAME_RE,
+        max_records=0, retention_days=_STOP_REQUEST_RETENTION_DAYS,
+    )
+
+
+def request_stop(data_dir: Path, pid: int, *, request_id: str, started_at: str) -> Path:
+    """Atomically request a graceful stop for one Worker execution."""
+    request_id = _validate_request_id(request_id)
+    if type(pid) is not int or pid <= 0 or not isinstance(started_at, str) or not started_at:
+        raise TriggerValidationError("stop request requires a Worker PID and start time")
+    target = stop_request_directory(data_dir) / f"stop_{request_id}.json"
     _atomic_write_json(
         target,
         {
-            "schema_version": 1,
-            "pid": int(pid),
+            "schema_version": _STOP_REQUEST_SCHEMA_VERSION,
+            "pid": pid,
+            "request_id": request_id,
+            "started_at": started_at,
             "created_at": datetime.now(timezone.utc).isoformat(),
         },
     )
@@ -858,25 +1462,27 @@ def request_stop(data_dir: Path, pid: int) -> Path:
 def _monitor_stop_requests(
     child: subprocess.Popen,
     data_dir: Path,
+    request_id: str,
+    started_at: str,
     *,
     poll_seconds: float = 2.0,
 ) -> None:
-    """Watch the shared stop-request directory and SIGTERM the child on match.
-
-    Runs as a daemon thread next to ``child.wait()``.  ``main.py`` maps
-    SIGTERM to its interrupt path, so the pipeline records an interrupted
-    state and its durable queue keeps already-completed stages.  The consumed
-    request is removed; requests for other PIDs are left for their owners.
-    """
-    directory = stop_request_directory(data_dir)
+    """Send SIGTERM when a stop request identifies this exact child run."""
+    try:
+        _rotate_stop_requests(data_dir)
+    except OSError:
+        pass
+    request = stop_request_directory(data_dir) / f"stop_{request_id}.json"
     while child.poll() is None:
         try:
-            for request in directory.glob("stop_*.json"):
-                try:
-                    payload = json.loads(request.read_text(encoding="utf-8"))
-                except (OSError, ValueError, json.JSONDecodeError):
-                    continue
-                if payload.get("pid") == child.pid:
+            if time.time() - request.stat().st_mtime < _STOP_REQUEST_RETENTION_DAYS * 86400:
+                payload = _read_trigger_document(request)
+                if isinstance(payload, dict) and (
+                    payload.get("schema_version") == _STOP_REQUEST_SCHEMA_VERSION
+                    and payload.get("pid") == child.pid
+                    and payload.get("request_id") == request_id
+                    and payload.get("started_at") == started_at
+                ):
                     request.unlink(missing_ok=True)
                     print(
                         f"[webui-trigger] Stop requested for PID {child.pid}; sending SIGTERM",
@@ -884,9 +1490,62 @@ def _monitor_stop_requests(
                     )
                     child.send_signal(signal.SIGTERM)
                     return
-        except OSError:
+        except (OSError, ValueError):
             pass
         time.sleep(poll_seconds)
+
+
+def _reconcile_trigger_claim(path: Path, data_dir: Path, payload: dict, document: dict) -> bool:
+    if _has_terminal_receipt(data_dir, payload):
+        _remove_trigger_claim(path)
+        return True
+    outcome = _terminal_claim_outcome(document)
+    if outcome is not None:
+        state, details = outcome
+        _publish_trigger_outcome(path, data_dir, payload, state, details)
+        return True
+    if document.get("_worker_started") is True:
+        # The child may have completed before the outcome could be written.
+        # An operator can check the results before explicitly retrying it.
+        _publish_trigger_outcome(path, data_dir, payload, "interrupted", {
+            "error_summary": "Worker 中断，未能确认任务结果。请检查现有结果后再重试。",
+        })
+        return True
+    return False
+
+
+def _remove_trigger_claim(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        print(f"[webui-trigger] Could not clear task claim: {type(error).__name__}", file=sys.stderr)
+
+
+def _publish_trigger_outcome(
+    path: Path, data_dir: Path, payload: Mapping[str, Any], state: str, details: Mapping[str, Any]
+) -> None:
+    # The queue and the UI status are independent files. Keeping the outcome
+    # beside the claim means startup can republish it without running the task.
+    if payload["mode"] == "daily_research":
+        try:
+            document = _read_trigger_document(path)
+            if isinstance(document, dict) and (run_id := trigger_daily_run_id(document)) is not None:
+                payload = {**payload, "daily_run_id": run_id}
+        except (OSError, ValueError):
+            pass
+    try:
+        journal = {name: value for name, value in details.items() if name != "command"}
+        _atomic_write_json(path, {
+            **payload, "_worker_started": True, "_worker_outcome": {"state": state, **journal},
+        })
+    except OSError as error:
+        print(f"[webui-trigger] Could not journal task outcome: {type(error).__name__}", file=sys.stderr)
+    try:
+        _write_status(data_dir, payload, state, **details)
+    except OSError as error:
+        print(f"[webui-trigger] Could not publish task outcome: {type(error).__name__}", file=sys.stderr)
+        return
+    _remove_trigger_claim(path)
 
 
 def execute_trigger_request(
@@ -910,7 +1569,10 @@ def execute_trigger_request(
     output_tail: list[str] = []
 
     try:
-        payload = read_trigger_payload(request_path)
+        document = _read_trigger_document(request_path)
+        payload = validate_trigger_payload(document)
+        if _reconcile_trigger_claim(request_path, data_dir, payload, document):
+            return 0
         main_path = root / "main.py"
         if not main_path.is_file():
             raise RuntimeError(f"worker entrypoint is unavailable: {main_path}")
@@ -924,9 +1586,14 @@ def execute_trigger_request(
             command=command,
             started_at=started_at,
         )
+        _atomic_write_json(request_path, {**payload, "_worker_started": True})
+        child_env = None
+        if payload["mode"] == "daily_research":
+            child_env = {**os.environ, _TRIGGER_CLAIM_ENV: str(request_path.resolve())}
         child = subprocess.Popen(
             command,
             cwd=str(root),
+            env=child_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -936,17 +1603,33 @@ def execute_trigger_request(
         )
         stop_monitor = threading.Thread(
             target=_monitor_stop_requests,
-            args=(child, data_dir),
+            args=(child, data_dir, payload["request_id"], started_at),
             daemon=True,
             name=f"stop-monitor-{child.pid}",
         )
         stop_monitor.start()
-        if pid_file is not None:
-            _write_pid_file(Path(pid_file), child.pid)
+        # Only a live child with an active stop monitor can consume a panel
+        # stop request. Publish that ownership after spawn so cron locks are
+        # never mistaken for WebUI-triggered processes.
+        try:
+            if pid_file is not None:
+                _write_pid_file(Path(pid_file), child.pid)
+            _write_status(
+                data_dir, payload, "running",
+                command=command, started_at=started_at, worker_pid=child.pid,
+            )
+        except OSError as error:
+            print(f"[webui-trigger] Could not publish worker PID: {type(error).__name__}", file=sys.stderr)
         output_tail = _forward_child_output(child)
         return_code = child.wait()
         if return_code == 0:
             state = "succeeded"
+        elif return_code == HISTORY_MAINTENANCE_PARTIAL_EXIT_CODE and payload["mode"] in {
+            HISTORY_MAINTENANCE_MODE, "history_omission_scan",
+        }:
+            state = "partial"
+        elif return_code == 69 and payload["mode"] in {"backfill_run", "daily_research"}:
+            state = "deferred"
         elif return_code == 130:
             # main.py maps SIGTERM to its interrupt path; distinguish it from
             # a genuine failure so the UI can explain what happened.
@@ -967,7 +1650,14 @@ def execute_trigger_request(
             )
         elif state == "interrupted":
             details["error_summary"] = "任务已中断；未完成工作已保留供后续重试"
-        _write_status(data_dir, payload, state, **details)
+        elif state == "deferred":
+            details["error_summary"] = (
+                "日报待重试，冷却结束后自动续跑" if payload["mode"] == "daily_research"
+                else "数据来源冷却中，未完成日期已保留；冷却结束后继续待处理队列"
+            )
+        elif state == "partial" and payload["mode"] == "history_omission_scan":
+            details["result_summary"] = "有遗漏论文日期待补，获取有效日期后可继续生成补充报告"
+        _publish_trigger_outcome(request_path, data_dir, payload, state, details)
         return return_code
     except KeyboardInterrupt:
         if child is not None and child.poll() is None:
@@ -978,15 +1668,15 @@ def execute_trigger_request(
                 child.kill()
                 child.wait()
         if payload is not None:
-            _write_status(data_dir, payload, "interrupted", return_code=130)
+            _publish_trigger_outcome(
+                request_path, data_dir, payload, "interrupted", {"return_code": 130},
+            )
         return 130
     except Exception as exc:
         if payload is not None:
-            _write_status(
-                data_dir,
-                payload,
-                "rejected",
-                error_summary=sanitize_task_error_summary(str(exc)),
+            _publish_trigger_outcome(
+                request_path, data_dir, payload, "rejected",
+                {"error_summary": sanitize_task_error_summary(str(exc))},
             )
         else:
             # A malformed request has no trustworthy request_id.  Keep a small
@@ -1004,11 +1694,11 @@ def execute_trigger_request(
                 },
             )
             rotate_trigger_statuses(data_dir, protected_names={error_path.name})
+            request_path.unlink(missing_ok=True)
         print(f"[webui-trigger] Request failed: {exc}", file=sys.stderr)
         return 1
     finally:
         _remove_own_pid_file(Path(pid_file) if pid_file is not None else None, child.pid if child else None)
-        request_path.unlink(missing_ok=True)
 
 
 def _parse_cli(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -1020,16 +1710,21 @@ def _parse_cli(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Claimed .running request file",
     )
     parser.add_argument("--pid-file", type=Path, default=None, help="Shared current worker PID file")
-    parser.add_argument(
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument(
         "--maintain-trigger-files",
         action="store_true",
         help="Rotate bounded trigger status and restart-marker audit files",
     )
-    parser.add_argument(
+    operation.add_argument(
         "--next-eligible-request",
         action="store_true",
         help="Print the next request currently eligible for the worker watcher",
     )
+    operation.add_argument("--recover-worker-state", action="store_true",
+                           help="Reconcile interrupted runs and recover claimed requests at startup")
+    parser.add_argument("--wait-for-activity", action="store_true",
+                        help="Wait until startup recovery can exclusively use the history database")
     parser.add_argument(
         "--data-dir",
         type=Path,
@@ -1041,10 +1736,32 @@ def _parse_cli(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _parse_cli(argv)
-    if args.maintain_trigger_files and args.next_eligible_request:
-        raise SystemExit(
-            "--maintain-trigger-files and --next-eligible-request cannot be combined"
-        )
+    if args.recover_worker_state:
+        if args.request_path is not None or args.data_dir is None:
+            raise SystemExit("--recover-worker-state requires --data-dir and no request path")
+        from config import settings
+        from utils.run_lock import DatabaseRestoreBusyError
+
+        try:
+            try:
+                interrupted, requeued = recover_worker_state(
+                    args.data_dir, settings.DATA_DIR, settings.DAILY_RESEARCH_DB_PATH,
+                    reports_dir=settings.REPORTS_DIR,
+                )
+            except DatabaseRestoreBusyError:
+                if not args.wait_for_activity:
+                    raise
+                print("[trigger-watcher] Waiting to recover interrupted tasks.", flush=True)
+                interrupted, requeued = recover_worker_state(
+                    args.data_dir, settings.DATA_DIR, settings.DAILY_RESEARCH_DB_PATH,
+                    reports_dir=settings.REPORTS_DIR, wait_for_activity=True,
+                )
+        except DatabaseRestoreBusyError:
+            print("[trigger-watcher] Startup recovery deferred while another worker or restore is active.")
+            return 1
+        if interrupted or requeued:
+            print(f"[trigger-watcher] Reconciled {interrupted} interrupted runs, requeued {requeued} requests.")
+        return 0
     if args.maintain_trigger_files:
         if args.request_path is not None or args.data_dir is None:
             raise SystemExit(

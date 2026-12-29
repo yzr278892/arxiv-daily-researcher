@@ -13,6 +13,7 @@ from collections import deque
 from typing import Any
 
 from config import settings
+from utils.llm_request_budget import client_for_budgeted_request
 
 logger = logging.getLogger(__name__)
 
@@ -53,12 +54,18 @@ class LLMRequestPool:
 
     def call_chat_completion(self, client: Any, **kwargs):
         """Call ``client.chat.completions.create`` after acquiring a rate slot."""
+        client = client_for_budgeted_request(client)
         self._wait_for_slot()
+        if getattr(client, "subscription_provider", None):
+            return client.generate_chat(**kwargs)
         return client.chat.completions.create(**kwargs)
 
     def call_responses(self, client: Any, **kwargs):
         """Call an optional Responses API through the same global limiter."""
+        client = client_for_budgeted_request(client)
         self._wait_for_slot()
+        if getattr(client, "subscription_provider", None):
+            return client.generate_responses(**kwargs)
         return client.responses.create(**kwargs)
 
 

@@ -38,6 +38,7 @@ class ProcessExitCodeTests(unittest.TestCase):
         fake_settings = SimpleNamespace(
             ensure_directories=lambda: None,
             AUTO_UPDATE_ENABLED=False,
+            DAILY_RESEARCH_DB_PATH=Path("missing-daily.db"),
         )
         with patch("main.settings", fake_settings), patch(
             "main.setup_run_log", return_value=None

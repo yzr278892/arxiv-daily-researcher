@@ -1,34 +1,32 @@
 import json
 import logging
-import hashlib
 import math
 import re
-import threading
 import unicodedata
-import requests
 import fitz  # pymupdf
-from typing import Callable, Optional, Dict, Any, List, Mapping, Union
-from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import BinaryIO, Callable, Optional, Dict, Any, List, Mapping, Union
 from pydantic import BaseModel, Field, ValidationError
 from tenacity import retry, stop_after_attempt, wait_exponential, before_sleep_log
 
 from config import settings
 from parsers.mineru_parser import MineruParser
+from utils.llm_request_budget import llm_request_budget, request_budget_exhausted
 from utils.llm_request_pool import call_chat_completion, call_responses
+from utils.llm_model_identity import freeze_task_models
 from utils.llm_resilience import (
-    LLMEndpointCapabilityError,
     build_llm_client,
     is_retryable_llm_error,
     llm_retry,
 )
-from utils.llm_endpoint_capabilities import (
-    endpoint_is_known_unsupported,
-    is_unsupported_endpoint_error,
-    record_endpoint_capability,
+from utils.llm_protocol import (
+    LLMResponseError, LLMEndpointUnsupportedError, call_llm_with_fallback,
+    extract_chat_text, extract_responses_text,
 )
-from utils.llm_health import LLMHealthRecorder
+from utils.llm_health import LLMHealthRecorder, record_llm_health
 from utils.llm_usage import record_token_usage as record_llm_token_usage
-from utils.safe_download import download_external_bytes
+from utils.request_identity import PROJECT_USER_AGENT
+from utils.safe_download import download_external_file, public_get
 from utils.text_language import has_chinese_text
 from utils.deep_analysis_contract import (
     ANALYSIS_META_KEY,
@@ -43,6 +41,7 @@ from scoring_policy import (
     LEARNED_PREFERENCE_V1,
     WEIGHTED_KEYWORD_WITH_PENALTIES_V1,
     compute_learned_adjustment,
+    compute_zotero_ranking_adjustment,
 )
 
 logger = logging.getLogger(__name__)
@@ -57,47 +56,40 @@ class ScoreValidationError(ValueError):
     """
 
 
-class LLMResponseError(RuntimeError):
-    """Raised when an LLM provider returned no usable response text."""
+class FullTextInputLimitError(ValueError):
+    """A complete document does not fit the provider's input capacity."""
+
+    status_code = 400  # Repeating the same complete input cannot fix its size.
 
 
-class LLMEndpointUnsupportedError(LLMResponseError, LLMEndpointCapabilityError):
-    """Raised when a compatible gateway exposes neither usable request route."""
-
-
-def _safe_llm_failure_detail(exc: Optional[BaseException]) -> str:
-    """Return useful nested provider diagnostics without exposing credentials.
-
-    Compatible OpenAI clients often wrap a socket/DNS failure in a terse
-    ``APIConnectionError('Connection error.')``.  The useful reason sits on
-    its chained exception, which used to be discarded when we raised the
-    generic empty-response error.  Retain that context for retry records and
-    the WebUI, but redact credentials before it leaves the exception chain.
-    """
+def _is_input_capacity_error(exc: BaseException) -> bool:
+    """Recognize context limits through the protocol's preserved error chain."""
     details = []
     seen = set()
-    current = exc
-    while current is not None and id(current) not in seen and len(details) < 4:
+    status = None
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
         seen.add(id(current))
-        detail = str(current).strip()
-        if detail and detail not in details:
-            details.append(detail)
+        current_status = getattr(current, "status_code", None)
+        if status is None and isinstance(current_status, int):
+            status = current_status
+        details.extend((str(current), str(getattr(current, "code", ""))))
+        body = getattr(current, "body", None)
+        if isinstance(body, Mapping):
+            error = body.get("error", body)
+            if isinstance(error, Mapping):
+                details.extend(str(error.get(key, "")) for key in ("code", "message"))
         current = current.__cause__ or current.__context__
-
-    rendered = " -> ".join(details)
-    if not rendered:
-        return ""
-    # Avoid persisting a key if a proxy/client included it in an error URL or
-    # header.  The patterns intentionally cover common OpenAI-style keys and
-    # key=value/header wording without trying to reinterpret arbitrary text.
-    rendered = re.sub(
-        r"(?i)(api[_-]?key|authorization|token|password)\\s*([:=])\\s*[^,;\\s]+",
-        r"\\1\\2***",
-        rendered,
-    )
-    rendered = re.sub(r"(?i)sk-[A-Za-z0-9_-]+", "sk-***", rendered)
-    rendered = re.sub(r"(https?://)[^/@\\s]+@", r"\\1***@", rendered)
-    return rendered[:600]
+    if status == 413:
+        return True
+    if status not in {None, 400, 422}:
+        return False
+    detail = " ".join(details).casefold()
+    return any(marker in detail for marker in (
+        "context_length_exceeded", "context_window_exceeded", "maximum context",
+        "context length", "context window", "prompt is too long", "input is too long",
+        "too many input tokens", "input tokens exceed",
+    ))
 
 
 def _normalized_person_name(value: Any) -> str:
@@ -122,6 +114,16 @@ def _finite_number(value: Any, field_name: str) -> float:
     if not math.isfinite(number):
         raise ScoreValidationError(f"{field_name} 必须是有限数字")
     return number
+
+
+def _validate_keyword_score_values(scores: Mapping[str, Any], max_score: float) -> Dict[str, float]:
+    validated = {}
+    for keyword, raw in scores.items():
+        score = _finite_number(raw, f"关键词 {keyword!r} 的相关度")
+        if score < 0 or score > max_score:
+            raise ScoreValidationError(f"关键词 {keyword!r} 的相关度必须在 0-{max_score:g} 之间")
+        validated[keyword] = score
+    return validated
 
 
 # ======================================================================
@@ -177,6 +179,10 @@ class WeightedScoreResponse(BaseModel):
     learned_adjustment: Optional[float] = None
     learned_keywords_matched: List[str] = Field(default_factory=list)
     learned_authors_matched: List[str] = Field(default_factory=list)
+    # Zotero is deliberately isolated from the qualification calculation.
+    zotero_ranking_adjustment: float = 0.0
+    zotero_keywords_matched: List[str] = Field(default_factory=list)
+    zotero_authors_matched: List[str] = Field(default_factory=list)
     # A penalty-mode score keeps positive and negative evidence distinct.
     # Defaults preserve hydration of all historical score rows.
     negative_keyword_scores: Dict[str, float] = Field(default_factory=dict)
@@ -288,12 +294,16 @@ class AnalysisAgent:
     """
 
     def __init__(self, health_recorder: Optional[LLMHealthRecorder] = None):
+        # Freeze provider, parameters and subscription registration together.
+        self.model_configs = freeze_task_models(settings.CHEAP_LLM, settings.SMART_LLM)
         # 初始化两个不同性能LLM客户端
         self.cheap_client = build_llm_client(
-            settings.CHEAP_LLM.api_key, settings.CHEAP_LLM.base_url
+            self.cheap_model_config.api_key, self.cheap_model_config.base_url,
+            model_config=self.cheap_model_config,
         )
         self.smart_client = build_llm_client(
-            settings.SMART_LLM.api_key, settings.SMART_LLM.base_url
+            self.smart_model_config.api_key, self.smart_model_config.base_url,
+            model_config=self.smart_model_config,
         )
 
         # 初始化 MinerU PDF 解析器
@@ -307,16 +317,27 @@ class AnalysisAgent:
         # health observation from ever becoming a dependency of analysis.
         self._health_recorder = health_recorder
 
+    @property
+    def cheap_model_config(self):
+        return getattr(self, "model_configs", {}).get("cheap", settings.CHEAP_LLM)
+
+    @property
+    def smart_model_config(self):
+        return getattr(self, "model_configs", {}).get("smart", settings.SMART_LLM)
+
     def _record_llm_health(
         self,
         role: str,
-        model: str,
+        model_config,
         success: bool,
         error: Optional[BaseException] = None,
     ) -> None:
         recorder = getattr(self, "_health_recorder", None)
         if recorder is not None:
-            recorder(role, model, success, error)
+            record_llm_health(
+                recorder, role, model_config.model_name, success, error,
+                model_config=model_config, client=self.cheap_client if role == "cheap" else self.smart_client,
+            )
 
     def set_health_recorder(self, health_recorder: Optional[LLMHealthRecorder]) -> None:
         """Attach optional passive observability after agent construction."""
@@ -326,70 +347,8 @@ class AnalysisAgent:
     # 带重试的 LLM / HTTP 调用封装
     # ======================================================================
 
-    @staticmethod
-    def _text_from_parts(value: Any) -> Optional[str]:
-        """Extract text from SDK strings, content arrays, or typed objects."""
-        if isinstance(value, str):
-            text = value.strip()
-            return text or None
-        if isinstance(value, dict):
-            candidate = value.get("text")
-            return candidate.strip() if isinstance(candidate, str) and candidate.strip() else None
-        if not isinstance(value, (list, tuple)):
-            return None
-
-        parts = []
-        for part in value:
-            if isinstance(part, dict):
-                candidate = part.get("text")
-            else:
-                candidate = getattr(part, "text", None)
-            if isinstance(candidate, str) and candidate.strip():
-                parts.append(candidate.strip())
-        return "\n".join(parts).strip() or None
-
-    @classmethod
-    def _extract_chat_text(cls, response: Any) -> Optional[str]:
-        """Extract final text from a chat-completions response."""
-        choices = response.get("choices") if isinstance(response, dict) else getattr(response, "choices", None)
-        if not isinstance(choices, (list, tuple)) or not choices:
-            return None
-        message = choices[0].get("message") if isinstance(choices[0], dict) else getattr(choices[0], "message", None)
-        if message is None and isinstance(choices[0], dict):
-            message = choices[0].get("message")
-        if isinstance(message, dict):
-            content = message.get("content")
-            reasoning = message.get("reasoning_content")
-        else:
-            content = getattr(message, "content", None)
-            reasoning = getattr(message, "reasoning_content", None)
-
-        text = cls._text_from_parts(content)
-        if text:
-            return text
-        # A few reasoning-model gateways expose the only generated text under
-        # reasoning_content.  It is still validated by the caller (JSON/schema
-        # parsing), so it cannot silently become a successful fake result.
-        return cls._text_from_parts(reasoning)
-
-    @classmethod
-    def _extract_responses_text(cls, response: Any) -> Optional[str]:
-        """Extract text from the OpenAI Responses API and compatible gateways."""
-        output_text = response.get("output_text") if isinstance(response, dict) else getattr(response, "output_text", None)
-        text = cls._text_from_parts(output_text)
-        if text:
-            return text
-
-        output = response.get("output") if isinstance(response, dict) else getattr(response, "output", None)
-        if not isinstance(output, (list, tuple)):
-            return None
-        parts = []
-        for item in output:
-            content = item.get("content") if isinstance(item, dict) else getattr(item, "content", None)
-            item_text = cls._text_from_parts(content)
-            if item_text:
-                parts.append(item_text)
-        return "\n".join(parts).strip() or None
+    _extract_chat_text = staticmethod(extract_chat_text)
+    _extract_responses_text = staticmethod(extract_responses_text)
 
     @staticmethod
     def _usage_value(usage: Any, *names: str) -> Optional[int]:
@@ -421,177 +380,20 @@ class AnalysisAgent:
         )
 
     def _call_llm_with_fallback(
-        self,
-        client: Any,
-        model: str,
-        prompt: str,
-        temperature: Optional[float],
-        response_format: Optional[Dict[str, str]] = None,
-        system_prompt: Optional[str] = None,
+        self, client: Any, model: str, prompt: str,
+        temperature: Optional[float], response_format=None, system_prompt=None,
     ) -> tuple[str, Any]:
-        """Call the provider's supported endpoint without blind route fallback.
-
-        Chat Completions remains the portable first choice.  A Responses call
-        is attempted only after a *successful but empty* chat response or an
-        explicitly unsupported Chat route, and a 404/405/501 is cached by
-        base URL.  That turns an OpenAI-SDK attribute check into actual
-        endpoint detection: gateways such as qnaigc that expose no Responses
-        API stop receiving the same failing fallback for every paper/retry.
-        """
-        last_error: Optional[BaseException] = None
-        chat_returned_empty = False
-        messages = []
-        if isinstance(system_prompt, str) and system_prompt.strip():
-            messages.append({"role": "system", "content": system_prompt.strip()})
-        messages.append({"role": "user", "content": prompt})
-        chat_kwargs = {
-            "model": model,
-            "messages": messages,
-        }
-        if temperature is not None:
-            chat_kwargs["temperature"] = temperature
-        if response_format is not None:
-            chat_kwargs["response_format"] = response_format
-
-        # ``client.base_url`` is an httpx URL in newer SDKs; preserve the
-        # configured string as the stable compatibility key.
-        configured_base_url = str(
-            getattr(client, "base_url", None) or ""
+        model_config = (self.cheap_model_config if client is getattr(self, "cheap_client", None)
+                        else self.smart_model_config if client is getattr(self, "smart_client", None)
+                        else None)
+        return call_llm_with_fallback(
+            client, model, prompt, temperature, response_format, system_prompt,
+            base_url=str(getattr(model_config, "base_url", "") or getattr(client, "base_url", "") or ""),
+            parameter_mode=getattr(model_config, "parameter_mode", "auto"),
+            reasoning_effort=getattr(model_config, "reasoning_effort", "medium"),
+            call_chat_completion=call_chat_completion,
+            call_responses=call_responses,
         )
-        if not configured_base_url:
-            configured_base_url = ""
-
-        # The caller supplies one concrete client/model pair. Infer its base
-        # URL from identity only as a last resort; AnalysisAgent always builds
-        # clients from these two settings, while unit-test doubles need no URL.
-        if client is getattr(self, "cheap_client", None):
-            base_url = settings.CHEAP_LLM.base_url
-        elif client is getattr(self, "smart_client", None):
-            base_url = settings.SMART_LLM.base_url
-        else:
-            base_url = configured_base_url
-        chat_is_unavailable = endpoint_is_known_unsupported(base_url, "chat_completions")
-
-        if not chat_is_unavailable:
-            try:
-                response = call_chat_completion(client, **chat_kwargs)
-                text = self._extract_chat_text(response)
-                if text:
-                    record_endpoint_capability(base_url, "chat_completions", "supported")
-                    return text, self._response_usage(response)
-                # A 2xx response with no usable text can legitimately be a
-                # Responses-only gateway, so it is the one safe fallback case.
-                last_error = LLMResponseError("chat.completions 返回空正文")
-                chat_returned_empty = True
-            except Exception as exc:
-                if is_unsupported_endpoint_error(exc):
-                    record_endpoint_capability(
-                        base_url, "chat_completions", "unsupported", reason=exc
-                    )
-                    chat_is_unavailable = True
-                    last_error = exc
-                else:
-                    # Authentication, schema, rate-limit and network failures
-                    # belong to the original route. Trying another endpoint
-                    # would duplicate work or mask the real diagnosis.
-                    detail = _safe_llm_failure_detail(exc)
-                    message = "Chat Completions 调用失败"
-                    if detail:
-                        message += f"（{detail}）"
-                    raise LLMResponseError(message) from exc
-
-        responses = getattr(client, "responses", None)
-        responses_is_unavailable = endpoint_is_known_unsupported(base_url, "responses")
-        if (
-            not responses_is_unavailable
-            and responses is not None
-            and callable(getattr(responses, "create", None))
-        ):
-            # ``instructions`` is the native Responses API system-instruction
-            # field. Keep ``input`` as a portable string: some compatible
-            # gateways accept Responses but do not accept Chat's message-item
-            # shape here.
-            response_kwargs = {"model": model, "input": prompt}
-            if isinstance(system_prompt, str) and system_prompt.strip():
-                response_kwargs["instructions"] = system_prompt.strip()
-            if temperature is not None:
-                response_kwargs["temperature"] = temperature
-            if response_format is not None:
-                # Responses API names the equivalent of chat.com's
-                # ``response_format`` as ``text.format``.
-                response_kwargs["text"] = {"format": response_format}
-            try:
-                response = call_responses(client, **response_kwargs)
-                text = self._extract_responses_text(response)
-                if text:
-                    record_endpoint_capability(base_url, "responses", "supported")
-                    return text, self._response_usage(response)
-                last_error = LLMResponseError("Responses API 返回空正文")
-            except TypeError as exc:
-                # Some compatible gateways accept the endpoint but reject
-                # optional OpenAI parameters. Retry once with only the
-                # portable model/input shape; a real empty response remains a
-                # failure for the outer retry policy.
-                last_error = exc
-                minimal_response_kwargs = {
-                    key: value
-                    for key, value in response_kwargs.items()
-                    if key not in {"temperature", "text", "instructions"}
-                }
-                if isinstance(system_prompt, str) and system_prompt.strip():
-                    # A Responses-compatible gateway that rejects
-                    # ``instructions`` still receives the original task
-                    # semantics through the universally accepted text input.
-                    minimal_response_kwargs["input"] = (
-                        f"{system_prompt.strip()}\n\n{prompt}"
-                    )
-                if minimal_response_kwargs != response_kwargs:
-                    try:
-                        response = call_responses(client, **minimal_response_kwargs)
-                        text = self._extract_responses_text(response)
-                        if text:
-                            record_endpoint_capability(base_url, "responses", "supported")
-                            return text, self._response_usage(response)
-                        last_error = LLMResponseError("Responses API 返回空正文")
-                    except Exception as retry_exc:
-                        if is_unsupported_endpoint_error(retry_exc):
-                            record_endpoint_capability(
-                                base_url, "responses", "unsupported", reason=retry_exc
-                            )
-                        last_error = retry_exc
-            except Exception as exc:
-                if is_unsupported_endpoint_error(exc):
-                    record_endpoint_capability(
-                        base_url, "responses", "unsupported", reason=exc
-                    )
-                last_error = exc
-
-        # A provider that has already rejected Responses and has just returned
-        # no usable Chat text has no viable route for this request. Mark it
-        # fatal so tenacity does not spend several exponential-backoff cycles
-        # reissuing the same Chat request without any possible fallback.
-        if chat_returned_empty and endpoint_is_known_unsupported(base_url, "responses"):
-            detail = _safe_llm_failure_detail(last_error)
-            message = "Chat Completions 未返回可用正文，且 Responses API 已确认不受此服务支持"
-            if detail:
-                message += f"（{detail}）"
-            raise LLMEndpointUnsupportedError(message) from last_error
-
-        if chat_is_unavailable and (
-            responses_is_unavailable
-            or endpoint_is_known_unsupported(base_url, "responses")
-        ):
-            detail = _safe_llm_failure_detail(last_error)
-            message = "LLM 服务未提供可用的 Chat Completions 或 Responses 端点"
-            if detail:
-                message += f"（最后错误：{detail}）"
-            raise LLMEndpointUnsupportedError(message) from last_error
-
-        detail = _safe_llm_failure_detail(last_error)
-        message = "LLM 未返回可用正文"
-        if detail:
-            message += f"（最后错误：{detail}）"
-        raise LLMResponseError(message) from last_error
 
     def _call_cheap_llm(
         self, prompt: str, *, system_prompt: Optional[str] = None
@@ -604,9 +406,9 @@ class AnalysisAgent:
             try:
                 content, usage = self._call_llm_with_fallback(
                     self.cheap_client,
-                    settings.CHEAP_LLM.model_name,
+                    self.cheap_model_config.model_name,
                     prompt,
-                    settings.CHEAP_LLM.temperature,
+                    self.cheap_model_config.temperature,
                     {"type": "json_object"},
                     system_prompt,
                 )
@@ -614,19 +416,19 @@ class AnalysisAgent:
                 if settings.TOKEN_TRACKING_ENABLED:
                     from utils.token_counter import token_counter
 
-                    token_counter.add(settings.CHEAP_LLM.model_name, estimated_prompt_tokens, 0)
+                    token_counter.add(self.cheap_model_config.model_name, estimated_prompt_tokens, 0)
                 raise
             self._record_token_usage(
-                settings.CHEAP_LLM.model_name, estimated_prompt_tokens, usage
+                self.cheap_model_config.model_name, estimated_prompt_tokens, usage
             )
             return content
 
         try:
             result = _do_call()
         except Exception as exc:
-            self._record_llm_health("cheap", settings.CHEAP_LLM.model_name, False, exc)
+            self._record_llm_health("cheap", self.cheap_model_config, False, exc)
             raise
-        self._record_llm_health("cheap", settings.CHEAP_LLM.model_name, True)
+        self._record_llm_health("cheap", self.cheap_model_config, True)
         return result
 
     def _call_cheap_llm_plain(
@@ -640,7 +442,7 @@ class AnalysisAgent:
             try:
                 content, usage = self._call_llm_with_fallback(
                     self.cheap_client,
-                    settings.CHEAP_LLM.model_name,
+                    self.cheap_model_config.model_name,
                     prompt,
                     0.3,
                     system_prompt=system_prompt,
@@ -649,19 +451,19 @@ class AnalysisAgent:
                 if settings.TOKEN_TRACKING_ENABLED:
                     from utils.token_counter import token_counter
 
-                    token_counter.add(settings.CHEAP_LLM.model_name, estimated_prompt_tokens, 0)
+                    token_counter.add(self.cheap_model_config.model_name, estimated_prompt_tokens, 0)
                 raise
             self._record_token_usage(
-                settings.CHEAP_LLM.model_name, estimated_prompt_tokens, usage
+                self.cheap_model_config.model_name, estimated_prompt_tokens, usage
             )
             return content.strip()
 
         try:
             result = _do_call()
         except Exception as exc:
-            self._record_llm_health("cheap", settings.CHEAP_LLM.model_name, False, exc)
+            self._record_llm_health("cheap", self.cheap_model_config, False, exc)
             raise
-        self._record_llm_health("cheap", settings.CHEAP_LLM.model_name, True)
+        self._record_llm_health("cheap", self.cheap_model_config, True)
         return result
 
     def _call_smart_llm(
@@ -675,9 +477,9 @@ class AnalysisAgent:
             try:
                 content, usage = self._call_llm_with_fallback(
                     self.smart_client,
-                    settings.SMART_LLM.model_name,
+                    self.smart_model_config.model_name,
                     prompt,
-                    settings.SMART_LLM.temperature,
+                    self.smart_model_config.temperature,
                     {"type": "json_object"},
                     system_prompt,
                 )
@@ -685,23 +487,23 @@ class AnalysisAgent:
                 if settings.TOKEN_TRACKING_ENABLED:
                     from utils.token_counter import token_counter
 
-                    token_counter.add(settings.SMART_LLM.model_name, estimated_prompt_tokens, 0)
+                    token_counter.add(self.smart_model_config.model_name, estimated_prompt_tokens, 0)
                 raise
             self._record_token_usage(
-                settings.SMART_LLM.model_name, estimated_prompt_tokens, usage
+                self.smart_model_config.model_name, estimated_prompt_tokens, usage
             )
             return content
 
         try:
             result = _do_call()
         except Exception as exc:
-            self._record_llm_health("smart", settings.SMART_LLM.model_name, False, exc)
+            self._record_llm_health("smart", self.smart_model_config, False, exc)
             raise
-        self._record_llm_health("smart", settings.SMART_LLM.model_name, True)
+        self._record_llm_health("smart", self.smart_model_config, True)
         return result
 
-    def _download_pdf_bytes(self, pdf_url: str) -> bytes:
-        """Download a bounded, redirect-validated PDF with retries."""
+    def _download_pdf_file(self, pdf_url: str, destination: BinaryIO) -> None:
+        """Stream a bounded, redirect-validated PDF to a temporary file with retries."""
 
         @retry(
             stop=stop_after_attempt(settings.RETRY_MAX_ATTEMPTS),
@@ -709,21 +511,22 @@ class AnalysisAgent:
             before_sleep=before_sleep_log(logger, logging.WARNING),
             reraise=True,
         )
-        def _do_download():
-            headers = {
-                "User-Agent": "ArxivDailyResearcher/2.0 (https://github.com/yzr278892/arxiv-daily-researcher; yzr278892@gmail.com)"
-            }
-            return download_external_bytes(
+        def _do_download() -> None:
+            destination.seek(0)
+            destination.truncate()
+            download_external_file(
                 pdf_url,
-                requests.get,
+                public_get,
+                destination,
                 max_bytes=max(1, int(settings.PDF_DOWNLOAD_MAX_BYTES)),
-                request_kwargs={"headers": headers, "timeout": 30},
+                request_kwargs={"headers": {"User-Agent": PROJECT_USER_AGENT}, "timeout": 30},
                 # A PDF header can be preceded by a small binary comment, so
                 # inspect its initial KiB rather than requiring offset zero.
                 required_magic=b"%PDF-",
             )
+            destination.flush()
 
-        return _do_download()
+        _do_download()
 
     def _clean_json_string(self, json_str: str) -> str:
         """清理LLM响应中的Markdown代码块标记和非法转义字符。"""
@@ -754,8 +557,12 @@ class AnalysisAgent:
                         if next_char in ['"', "\\", "/", "b", "f", "n", "r", "t"]:
                             result += content[i : i + 2]
                             i += 2
-                        # Unicode转义
-                        elif next_char == "u" and i + 5 < len(content):
+                        # 仅保留合法的 \uXXXX（4位十六进制），避免误放行 \underline / \uparrow 等 LaTeX
+                        elif (
+                            next_char == "u"
+                            and i + 5 < len(content)
+                            and all(ch in "0123456789abcdefABCDEF" for ch in content[i + 2 : i + 6])
+                        ):
                             result += content[i : i + 6]
                             i += 6
                         # 非法转义，转义反斜杠本身
@@ -779,6 +586,45 @@ class AnalysisAgent:
     # 评分策略：旧加权兼容模式与核心相关性 V2
     # ======================================================================
 
+    def _read_scoring_json(self, content: str) -> Dict[str, Any]:
+        try:
+            data = json.loads(self._clean_json_string(content))
+        except json.JSONDecodeError as exc:
+            raise ScoreValidationError(
+                f"评分模型返回无效的 JSON（第 {exc.lineno} 行，第 {exc.colno} 列）"
+            ) from exc
+        if not isinstance(data, dict):
+            raise ScoreValidationError("评分模型返回的 JSON 顶层必须是对象")
+        return data
+
+    def _score_missing_keywords(
+        self, prompt: str, missing_keywords: List[str], max_score: float,
+    ) -> Dict[str, float]:
+        keywords_by_number = {
+            str(number): keyword for number, keyword in enumerate(missing_keywords, start=1)
+        }
+        keyword_list = json.dumps(keywords_by_number, ensure_ascii=False)
+        output_shape = json.dumps({"keyword_scores": dict.fromkeys(keywords_by_number)})
+        instructions = f"""请阅读论文信息，评估下列关键词与论文的相关度。
+关键词与编号：
+{keyword_list}
+按编号填写分数，将每个 null 替换为实际评分。保留全部编号，不添加字段。只返回 JSON 对象：
+{output_shape}
+评分范围 0-{max_score:g}。0 分表示完全无关，{max_score / 2:g} 分表示有一定关联，
+{max_score:g} 分表示高度相关且为论文核心内容。"""
+        with llm_request_budget(1, cap_nested=True):
+            response = self._read_scoring_json(self._call_cheap_llm(prompt, system_prompt=instructions))
+        scores = response.get("keyword_scores")
+        if (
+            response.keys() != {"keyword_scores"}
+            or not isinstance(scores, dict)
+            or scores.keys() != keywords_by_number.keys()
+        ):
+            raise ScoreValidationError("补评的 keyword_scores 必须且只能包含给定编号")
+        return _validate_keyword_score_values(
+            {keyword: scores[number] for number, keyword in keywords_by_number.items()}, max_score,
+        )
+
     def score_paper_with_keywords(
         self,
         title: str,
@@ -786,6 +632,12 @@ class AnalysisAgent:
         abstract: str,
         keywords_dict: Dict[str, float],
         learned_terms: Optional[Dict[str, Dict[str, float]]] = None,
+        primary_keywords_override: Optional[List[str]] = None,
+        zotero_ranking_terms: Optional[List[Dict[str, Any]]] = None,
+        zotero_time_weight_half_life_days: float = 365.0,
+        zotero_ranking_dampening: float = 0.25,
+        zotero_term_weight_cap: float = 2.0,
+        zotero_adjustment_cap: float = 2.0,
     ) -> WeightedScoreResponse:
         """
         使用已配置的关键词策略对论文进行评分。
@@ -807,6 +659,9 @@ class AnalysisAgent:
             keywords_dict (Dict[str, float]): 关键词-权重字典
             learned_terms (Optional[Dict[str, Dict[str, float]]]): 学习库
                 {"keyword": {词: 权重}, "author": {作者: 权重}}，仅学习模式使用。
+            primary_keywords_override: 本次 V2 资格判断使用的有效手填/参考关键词；
+                None 表示沿用既有 PRIMARY_KEYWORDS 配置。
+            zotero_ranking_terms: Zotero 关键词库，单独用于排序，不参与及格计算。
 
         返回:
             WeightedScoreResponse: 包含详细评分信息的响应对象
@@ -868,14 +723,38 @@ class AnalysisAgent:
         # qualify.  Some existing installations use reference extraction
         # without primaries, so retain a visible, conservative all-keyword
         # fallback rather than making their daily pipeline unusable.
-        configured_primary = {
-            keyword.strip()
-            for keyword in settings.PRIMARY_KEYWORDS
-            if isinstance(keyword, str) and keyword.strip()
-        }
-        primary_keywords = [
-            keyword for keyword in normalized_keywords if keyword in configured_primary
-        ]
+        if primary_keywords_override is None:
+            configured_primary = {
+                keyword.strip()
+                for keyword in settings.PRIMARY_KEYWORDS
+                if isinstance(keyword, str) and keyword.strip()
+            }
+            primary_keywords = [
+                keyword for keyword in normalized_keywords if keyword in configured_primary
+            ]
+        else:
+            if not isinstance(primary_keywords_override, list) or not all(
+                isinstance(keyword, str) and keyword.strip()
+                for keyword in primary_keywords_override
+            ):
+                raise ScoreValidationError("本次核心关键词来源必须是非空字符串列表。")
+            override_keys = {
+                re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", keyword).casefold())
+                for keyword in primary_keywords_override
+            }
+            available = {
+                re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", keyword).casefold()): keyword
+                for keyword in normalized_keywords
+            }
+            missing = override_keys.difference(available)
+            if missing:
+                raise ScoreValidationError("本次核心关键词来源包含未加入评分输入的词。")
+            primary_keywords = [
+                keyword for keyword in normalized_keywords
+                if re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", keyword).casefold()) in override_keys
+            ]
+            if not primary_keywords:
+                raise ScoreValidationError("本次至少需要启用一个手填或参考关键词来源。")
         used_primary_fallback = False
         if strategy_id == CORE_RELEVANCE_V2 and not primary_keywords:
             primary_keywords = list(normalized_keywords)
@@ -1007,6 +886,17 @@ class AnalysisAgent:
                     "（历史收藏与 v1 及格信号学得的关键词/作者），模型无需考虑。\n"
                 )
 
+        required_keywords = (*normalized_keywords, *negative_weights)
+        output_shape = json.dumps(
+            {
+                "keyword_scores": dict.fromkeys(required_keywords),
+                "reasoning": "",
+                "tldr": "",
+                "extracted_keywords": [],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
         system_prompt = f"""你是一名学术论文评审专家。请基于以下关键词对论文进行相关性评分，并提取论文信息。
 
 研究背景:
@@ -1032,16 +922,10 @@ class AnalysisAgent:
 {scoring_policy_text}
 每个关键词最高相关度: {max_score:g} 分
 
-输出格式: JSON对象，包含以下字段:
-{{
-  "keyword_scores": {{"关键词1": 8.0, "关键词2": 5.0, ...}},
-  "reasoning": "详细的评分理由和分析",
-  "tldr": "一句话总结论文研究的核心问题和主要结果",
-  "extracted_keywords": ["keyword1", "keyword2", "keyword3", ...]
-}}
+输出 JSON 对象，保留下列所有字段与关键词键名，并将占位值替换为实际结果：
+{output_shape}
 
 要求:
-- keyword_scores 必须包含所有给定的关键词
 - keyword_scores 必须且只能包含给定的所有关键词，键名必须逐字一致
 - 每个关键词的评分范围: 0-{max_score:g}
 - reasoning 应简明扼要地说明论文与关键词的相关性
@@ -1055,48 +939,56 @@ class AnalysisAgent:
 """
 
         try:
-            content = self._call_cheap_llm(prompt, system_prompt=system_prompt)
-            content = self._clean_json_string(content)
+            with llm_request_budget(settings.LLM_RETRY_MAX_ATTEMPTS):
+                data = self._read_scoring_json(self._call_cheap_llm(prompt, system_prompt=system_prompt))
+                raw_keyword_scores = data.get("keyword_scores")
+                if not isinstance(raw_keyword_scores, dict):
+                    raise ScoreValidationError("keyword_scores 必须是对象")
 
-            try:
-                data = json.loads(content)
-            except json.JSONDecodeError as json_err:
-                logger.error(f"JSON解析失败: {json_err}")
-                logger.error(f"原始内容（前500字符）: {content[:500]}")
-                raise
+                # Keep exact matches and re-score any missing configured keywords.
+                configured_scores = {
+                    keyword: raw_keyword_scores[keyword]
+                    for keyword in required_keywords
+                    if keyword in raw_keyword_scores
+                }
+                missing_keywords = [keyword for keyword in required_keywords if keyword not in configured_scores]
+                unexpected_count = len(raw_keyword_scores) - len(configured_scores)
+                if missing_keywords or unexpected_count:
+                    details = []
+                    if missing_keywords:
+                        details.append("缺少关键词: " + ", ".join(missing_keywords))
+                    if unexpected_count:
+                        details.append(f"包含 {unexpected_count} 个未配置关键词")
+                    key_error = "keyword_scores 键集合无效（" + "；".join(details) + "）"
+                    if not missing_keywords or not configured_scores or request_budget_exhausted():
+                        raise ScoreValidationError(key_error)
+                scored_keywords = _validate_keyword_score_values(configured_scores, max_score)
 
-            if not isinstance(data, dict):
-                raise ScoreValidationError("评分模型返回的 JSON 顶层必须是对象")
+                reasoning = data.get("reasoning")
+                if not isinstance(reasoning, str) or not reasoning.strip():
+                    raise ScoreValidationError("reasoning 必须是非空字符串")
+                reasoning = reasoning.strip()
 
-            # Do not substitute defaults here.  A missing TLDR/reasoning used
-            # to become a seemingly successful, permanently cached score and
-            # was the primary source of lost report content after a restart.
-            raw_keyword_scores = data.get("keyword_scores")
-            if not isinstance(raw_keyword_scores, dict):
-                raise ScoreValidationError("keyword_scores 必须是对象")
+                tldr = data.get("tldr")
+                if not isinstance(tldr, str) or not tldr.strip():
+                    raise ScoreValidationError("tldr 必须是非空字符串")
+                tldr = tldr.strip()
 
-            expected_keywords = set(normalized_keywords) | set(negative_weights)
-            returned_keywords = set(raw_keyword_scores)
-            missing_keywords = expected_keywords.difference(returned_keywords)
-            unexpected_keywords = returned_keywords.difference(expected_keywords)
-            if missing_keywords or unexpected_keywords:
-                details = []
+                extracted_keywords = data.get("extracted_keywords", [])
+                if not isinstance(extracted_keywords, list) or not all(
+                    isinstance(keyword, str) and keyword.strip() for keyword in extracted_keywords
+                ):
+                    raise ScoreValidationError("extracted_keywords 必须是非空字符串列表")
+                extracted_keywords = [keyword.strip() for keyword in extracted_keywords]
+
                 if missing_keywords:
-                    details.append("缺少关键词: " + ", ".join(sorted(missing_keywords)))
-                if unexpected_keywords:
-                    details.append("包含未配置关键词: " + ", ".join(sorted(unexpected_keywords)))
-                raise ScoreValidationError("keyword_scores 键集合无效（" + "；".join(details) + "）")
+                    try:
+                        scored_keywords.update(self._score_missing_keywords(prompt, missing_keywords, max_score))
+                    except Exception as exc:
+                        reason = str(exc) if isinstance(exc, ScoreValidationError) else type(exc).__name__
+                        raise ScoreValidationError(f"{key_error}，关键词补评失败（{reason}）") from exc
+                    logger.info("评分已补齐 %s 个缺失关键词的相关度", len(missing_keywords))
 
-            scored_keywords: Dict[str, float] = {}
-            for keyword in (*normalized_keywords, *negative_weights):
-                score = _finite_number(
-                    raw_keyword_scores[keyword], f"关键词 {keyword!r} 的相关度"
-                )
-                if score < 0 or score > max_score:
-                    raise ScoreValidationError(
-                        f"关键词 {keyword!r} 的相关度必须在 0-{max_score:g} 之间"
-                    )
-                scored_keywords[keyword] = score
             keyword_scores = {
                 keyword: scored_keywords[keyword] for keyword in normalized_keywords
             }
@@ -1104,26 +996,10 @@ class AnalysisAgent:
                 keyword: scored_keywords[keyword] for keyword in negative_weights
             }
 
-            reasoning = data.get("reasoning")
-            if not isinstance(reasoning, str) or not reasoning.strip():
-                raise ScoreValidationError("reasoning 必须是非空字符串")
-            reasoning = reasoning.strip()
-
-            tldr = data.get("tldr")
-            if not isinstance(tldr, str) or not tldr.strip():
-                raise ScoreValidationError("tldr 必须是非空字符串")
-            tldr = tldr.strip()
             if not has_chinese_text(tldr):
                 # A valid score need not be repeated just because the model
                 # ignored the output language. Translate only this field.
                 tldr = self.translate_tldr(tldr)
-
-            extracted_keywords = data.get("extracted_keywords", [])
-            if not isinstance(extracted_keywords, list) or not all(
-                isinstance(keyword, str) and keyword.strip() for keyword in extracted_keywords
-            ):
-                raise ScoreValidationError("extracted_keywords 必须是非空字符串列表")
-            extracted_keywords = [keyword.strip() for keyword in extracted_keywords]
 
             # Expert-author evidence generated by an LLM is intentionally not
             # authoritative.  Restrict bonuses to the exact intersection of
@@ -1296,6 +1172,28 @@ class AnalysisAgent:
                     f"论文评分完成 [{title[:50]}]: 总分={total_score:.1f}, 及格分={passing_score:.1f}, {'✅及格' if is_qualified else '❌未及格'}"
                 )
 
+            zotero_ranking_adjustment = 0.0
+            zotero_keywords_matched: List[str] = []
+            zotero_authors_matched: List[str] = []
+            if zotero_ranking_terms:
+                zotero = compute_zotero_ranking_adjustment(
+                    extracted_keywords=extracted_keywords,
+                    author_names=author_names,
+                    zotero_terms=zotero_ranking_terms,
+                    configured_keywords=normalized_keywords.keys(),
+                    time_weight_half_life_days=zotero_time_weight_half_life_days,
+                    dampening=zotero_ranking_dampening,
+                    term_weight_cap=zotero_term_weight_cap,
+                    adjustment_cap=zotero_adjustment_cap,
+                )
+                zotero_ranking_adjustment = zotero["adjustment"]
+                zotero_keywords_matched = zotero["keywords"]
+                zotero_authors_matched = zotero["authors"]
+                # Keep total_score and is_qualified tied to the existing
+                # strategy. Zotero only changes the order in which papers are
+                # presented.
+                ranking_score = float(ranking_score or 0.0) + zotero_ranking_adjustment
+
             return WeightedScoreResponse(
                 total_score=total_score,
                 keyword_scores=keyword_scores,
@@ -1321,6 +1219,9 @@ class AnalysisAgent:
                 learned_adjustment=learned_adjustment,
                 learned_keywords_matched=learned_keywords_matched,
                 learned_authors_matched=learned_authors_matched,
+                zotero_ranking_adjustment=zotero_ranking_adjustment,
+                zotero_keywords_matched=zotero_keywords_matched,
+                zotero_authors_matched=zotero_authors_matched,
                 negative_keyword_scores=negative_keyword_scores,
                 negative_keyword_weights=negative_weights,
                 negative_keyword_penalty=negative_keyword_penalty
@@ -1455,7 +1356,10 @@ class AnalysisAgent:
                 复用它可避免每轮重新下载。
 
         返回:
-            Optional[Dict]: 分析结果字典，失败时返回None
+            Optional[Dict]: 分析结果字典；仅在全文不可用且禁止摘要降级时返回 None。
+
+        异常:
+            模型调用、输入容量和输出校验错误向上传递，由流水线按共享预算处理重试。
         """
         # 来源标记必须由本地代码写入，不能相信模型自行声明的
         # ``content_source``；它决定全文 TL;DR 是否能出现在日报中。
@@ -1579,10 +1483,16 @@ class AnalysisAgent:
             str(prompts_config.get("field_output_format", "使用JSON格式输出。")).strip()
         )
         system_prompt = "\n\n".join(part for part in stable_parts if part)
+        parsed_characters = len(pdf_text) if content_source == CONTENT_SOURCE_PDF else 0
+        submitted_characters = len(pdf_text)
+        logger.info(
+            "深度分析输入覆盖: PDF解析 %s 字符，发送正文 %s 字符",
+            parsed_characters, submitted_characters,
+        )
         prompt = f"""论文标题: {title}
 
 论文内容:
-{pdf_text[:15000]}"""
+{pdf_text}"""
 
         try:
             content = self._call_smart_llm(prompt, system_prompt=system_prompt)
@@ -1591,27 +1501,35 @@ class AnalysisAgent:
             try:
                 result = json.loads(content)
             except json.JSONDecodeError as json_err:
-                logger.error(f"JSON解析失败: {json_err}")
-                logger.error(f"原始内容（前500字符）: {content[:500]}")
+                logger.error("JSON解析失败: %s（模型返回正文 %s 字符）", json_err, len(content))
                 raise
 
             result = validate_deep_analysis_payload(result, self.deep_template)
             # Override any provider-supplied metadata after validation. This
             # is a provenance assertion about locally observed PDF parsing,
             # not an LLM claim.
-            result[ANALYSIS_META_KEY] = {CONTENT_SOURCE_KEY: content_source}
+            result[ANALYSIS_META_KEY] = {
+                CONTENT_SOURCE_KEY: content_source,
+                "parsed_text_characters": parsed_characters,
+                "submitted_text_characters": submitted_characters,
+                "content_truncated": False,
+            }
 
             logger.info(f"深度分析完成 [{title[:50]}]")
             return result
 
         except Exception as e:
+            if _is_input_capacity_error(e):
+                error = FullTextInputLimitError(
+                    f"论文分析输入（正文 {submitted_characters:,} 字符）超过当前模型或网关的输入容量。"
+                    "请使用支持更长上下文的模型，或调整网关请求上限后重试。"
+                )
+                logger.error("深度分析失败 [%s]: %s", title[:50], error)
+                raise error from e
             logger.error(f"深度分析失败 [{title[:50]}]: {e}")
-            # Auth, permission and schema errors repeat identically on every
-            # attempt.  Reporting them as ``None`` made callers retry the whole
-            # paper (including its download) instead of failing fast.
-            if not is_retryable_llm_error(e):
-                raise
-            return None
+            # The stage owns the shared retry budget. Preserve the actual
+            # provider or validation error for its final failure summary.
+            raise
 
     def _download_and_parse_pdf(self, pdf_url: str) -> Optional[str]:
         """
@@ -1669,32 +1587,19 @@ class AnalysisAgent:
             Optional[str]: 提取的文本内容，失败时返回None
         """
         try:
-            # 下载PDF（带自动重试）
-            pdf_bytes = self._download_pdf_bytes(pdf_url)
-
-            # 保存到临时文件
             settings.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-            temp_pdf = (
-                settings.DOWNLOAD_DIR
-                / f"temp_{hashlib.md5(pdf_url.encode()).hexdigest()[:16]}_{threading.get_ident()}.pdf"
-            )
-            with open(temp_pdf, "wb") as f:
-                f.write(pdf_bytes)
+            with NamedTemporaryFile(
+                dir=settings.DOWNLOAD_DIR, prefix="temp_", suffix=".pdf", delete_on_close=False,
+            ) as temp_pdf:
+                self._download_pdf_file(pdf_url, temp_pdf)
+                temp_pdf.close()
 
-            # 解析PDF（前20页），使用 try/finally 确保资源释放和临时文件清理
-            try:
-                with fitz.open(temp_pdf) as doc:
-                    text = ""
-                    for i, page in enumerate(doc):
-                        if i >= 20:  # 只读前20页
-                            break
-                        text += page.get_text()
-            finally:
-                # 无论解析成功与否均清理临时文件
-                if temp_pdf.exists():
-                    temp_pdf.unlink()
+                # Join all pages once so long papers retain their conclusions.
+                with fitz.open(temp_pdf.name) as doc:
+                    page_count = len(doc)
+                    text = "\n".join(page.get_text() for page in doc).strip()
 
-            logger.info(f"PyMuPDF 解析成功，提取 {len(text)} 字符")
+            logger.info("PyMuPDF 解析成功，读取 %s 页，提取 %s 字符", page_count, len(text))
             return text
 
         except Exception as e:

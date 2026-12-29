@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from config import settings
 from utils.llm_request_pool import call_chat_completion
-from utils.llm_health import LLMHealthRecorder
+from utils.llm_health import LLMHealthRecorder, record_llm_health
 from utils.llm_usage import record_token_usage as record_llm_token_usage
 
 logger = logging.getLogger(__name__)
@@ -59,8 +59,10 @@ class KeywordNormalizer:
         self.client = build_llm_client(
             llm_config.api_key,
             llm_config.base_url,
+            model_config=llm_config,
         )
         self.model = llm_config.model_name
+        self.model_config = llm_config
         self._health_recorder = health_recorder
 
     def _record_llm_health(
@@ -68,7 +70,10 @@ class KeywordNormalizer:
     ) -> None:
         recorder = getattr(self, "_health_recorder", None)
         if recorder is not None:
-            recorder(self.role, self.model, success, error)
+            record_llm_health(
+                recorder, self.role, self.model, success, error,
+                model_config=self.model_config, client=self.client,
+            )
 
     def set_health_recorder(self, health_recorder: Optional[LLMHealthRecorder]) -> None:
         """Attach optional passive observability after construction."""

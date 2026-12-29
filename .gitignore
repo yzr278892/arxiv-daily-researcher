@@ -20,7 +20,7 @@ __pycache__/
 
 # Environment variables
 .env
-.env.local
+.env.*
 !.env.example
 
 # Runtime configuration (contains local settings; .gitkeep creates a

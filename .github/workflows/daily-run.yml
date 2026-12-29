@@ -1,15 +1,20 @@
 name: ArXiv Daily Research
 
 on:
-  # ⚠️  定时触发默认关闭，防止 Fork 后未配置 Secrets 就自动运行报错。
-  # 完成 Secrets 配置后，取消下方注释即可开启每日自动运行。
+  # 定时触发默认关闭。设置 DAILY_RESEARCH_KEYWORDS 仓库变量和所需 Secrets 后，
+  # 取消下方注释即可开启每日自动运行。
   #
   # schedule:
   #   # 每天 UTC 00:00 运行 (= 北京时间 08:00)
   #   - cron: '0 0 * * *'
 
-  # 支持手动触发。v4.2 固定回看最近 3 天；更早日期请使用过去日报队列。
+  # 日报固定回看最近 3 天，更早日期请使用过去日报队列。
   workflow_dispatch:
+    inputs:
+      keywords:
+        description: '日报关键词，用空格分隔。词组用引号包裹，如 "reduction map" entanglement。留空使用 DAILY_RESEARCH_KEYWORDS 仓库变量。'
+        required: false
+        type: string
 
 # GitHub Actions 的 SQLite 状态缓存是同一个逻辑数据源；日常与趋势任务不能
 # 并发恢复和保存它，否则可能各自基于不同快照运行。
@@ -20,6 +25,11 @@ concurrency:
 jobs:
   research:
     runs-on: ubuntu-latest
+    # Optional shared collector; values enter the process environment without
+    # being interpolated into a shell script or written into the dotenv file.
+    env:
+      ARXIV_COLLECTOR_URL: ${{ vars.ARXIV_COLLECTOR_URL || secrets.ARXIV_COLLECTOR_URL }}
+      ARXIV_COLLECTOR_TOKEN: ${{ secrets.ARXIV_COLLECTOR_TOKEN }}
     # A complete time-window scan can legitimately take longer when upstream
     # services rate-limit requests.  Do not turn this into a paper-count cap.
     timeout-minutes: 360
@@ -38,42 +48,14 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements-core.txt
 
-      - name: Create .env from secrets
-        run: |
-          cat > .env << 'ENVEOF'
-          CHEAP_LLM__API_KEY=${{ secrets.CHEAP_LLM_API_KEY }}
-          CHEAP_LLM__BASE_URL=${{ secrets.CHEAP_LLM_BASE_URL }}
-          CHEAP_LLM__MODEL_NAME=${{ secrets.CHEAP_LLM_MODEL_NAME }}
-          CHEAP_LLM__TEMPERATURE=${{ secrets.CHEAP_LLM_TEMPERATURE }}
-          SMART_LLM__API_KEY=${{ secrets.SMART_LLM_API_KEY }}
-          SMART_LLM__BASE_URL=${{ secrets.SMART_LLM_BASE_URL }}
-          SMART_LLM__MODEL_NAME=${{ secrets.SMART_LLM_MODEL_NAME }}
-          SMART_LLM__TEMPERATURE=${{ secrets.SMART_LLM_TEMPERATURE }}
-          OPENALEX_API_KEY=${{ secrets.OPENALEX_API_KEY }}
-          SEMANTIC_SCHOLAR_API_KEY=${{ secrets.SEMANTIC_SCHOLAR_API_KEY }}
-          ENABLE_NOTIFICATIONS=${{ secrets.ENABLE_NOTIFICATIONS }}
-          SMTP_HOST=${{ secrets.SMTP_HOST }}
-          SMTP_PORT=${{ secrets.SMTP_PORT }}
-          SMTP_USER=${{ secrets.SMTP_USER }}
-          SMTP_PASSWORD=${{ secrets.SMTP_PASSWORD }}
-          SMTP_FROM=${{ secrets.SMTP_FROM }}
-          SMTP_TO=${{ secrets.SMTP_TO }}
-          WECHAT_WEBHOOK_URL=${{ secrets.WECHAT_WEBHOOK_URL }}
-          DINGTALK_WEBHOOK_URL=${{ secrets.DINGTALK_WEBHOOK_URL }}
-          DINGTALK_SECRET=${{ secrets.DINGTALK_SECRET }}
-          TELEGRAM_BOT_TOKEN=${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID=${{ secrets.TELEGRAM_CHAT_ID }}
-          SLACK_WEBHOOK_URL=${{ secrets.SLACK_WEBHOOK_URL }}
-          GENERIC_WEBHOOK_URL=${{ secrets.GENERIC_WEBHOOK_URL }}
-          ENVEOF
-
       - name: Restore previous data
         uses: actions/cache/restore@v4
         with:
           path: |
             data/keywords/
             data/daily_research/
-          key: research-state-${{ github.run_id }}
+            data/arxiv/
+          key: research-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             research-state-
 
@@ -85,13 +67,77 @@ jobs:
                    data/reports/trend_research/html \
                    data/reports/keyword_trend/markdown \
                    data/reports/keyword_trend/html \
-                   data/keywords data/daily_research data/run \
+                   data/keywords data/daily_research data/arxiv data/run \
                    data/reference_pdfs data/downloaded_pdfs logs
 
       - name: Run research pipeline
-        run: python main.py
+        run: |
+          python - <<'PYEOF'
+          import json
+          import os
+          import shlex
+          import sys
+          from pathlib import Path
+
+          source = (
+              os.environ["INPUT_KEYWORDS"].strip()
+              or os.environ["DAILY_RESEARCH_KEYWORDS"].strip()
+          )
+          if source:
+              try:
+                  keywords = [keyword.strip() for keyword in shlex.split(source)]
+              except ValueError:
+                  raise SystemExit("日报关键词的引号未正确闭合。") from None
+              if not keywords or any(not keyword or "\n" in keyword or "\r" in keyword for keyword in keywords):
+                  raise SystemExit("日报关键词须为单行非空词语或词组。")
+              if len({keyword.casefold() for keyword in keywords}) != len(keywords):
+                  raise SystemExit("日报关键词不能重复。")
+              os.environ["PRIMARY_KEYWORDS"] = json.dumps(keywords)
+          elif not os.environ.get("PRIMARY_KEYWORDS") and not any(
+              Path(path).is_file() for path in ("runtime/config.json", "configs/config.json")
+          ):
+              raise SystemExit("请填写 keywords 手动输入，或设置 DAILY_RESEARCH_KEYWORDS 仓库变量。")
+
+          # An unset Actions Secret is an empty string. Preserve the app's
+          # defaults for optional fields where an empty string is invalid.
+          for name in (
+              "CHEAP_LLM__BASE_URL", "CHEAP_LLM__MODEL_NAME", "CHEAP_LLM__TEMPERATURE",
+              "SMART_LLM__BASE_URL", "SMART_LLM__MODEL_NAME", "SMART_LLM__TEMPERATURE",
+              "ENABLE_NOTIFICATIONS", "SMTP_PORT",
+          ):
+              if os.environ.get(name) == "":
+                  del os.environ[name]
+
+          os.execv(sys.executable, [sys.executable, "main.py"])
+          PYEOF
         env:
           PYTHONUNBUFFERED: "1"
+          INPUT_KEYWORDS: ${{ inputs.keywords }}
+          DAILY_RESEARCH_KEYWORDS: ${{ vars.DAILY_RESEARCH_KEYWORDS }}
+          CHEAP_LLM__API_KEY: ${{ secrets.CHEAP_LLM_API_KEY }}
+          CHEAP_LLM__BASE_URL: ${{ secrets.CHEAP_LLM_BASE_URL }}
+          CHEAP_LLM__MODEL_NAME: ${{ secrets.CHEAP_LLM_MODEL_NAME }}
+          CHEAP_LLM__TEMPERATURE: ${{ secrets.CHEAP_LLM_TEMPERATURE }}
+          SMART_LLM__API_KEY: ${{ secrets.SMART_LLM_API_KEY }}
+          SMART_LLM__BASE_URL: ${{ secrets.SMART_LLM_BASE_URL }}
+          SMART_LLM__MODEL_NAME: ${{ secrets.SMART_LLM_MODEL_NAME }}
+          SMART_LLM__TEMPERATURE: ${{ secrets.SMART_LLM_TEMPERATURE }}
+          OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
+          SEMANTIC_SCHOLAR_API_KEY: ${{ secrets.SEMANTIC_SCHOLAR_API_KEY }}
+          ENABLE_NOTIFICATIONS: ${{ secrets.ENABLE_NOTIFICATIONS }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          SMTP_TO: ${{ secrets.SMTP_TO }}
+          WECHAT_WEBHOOK_URL: ${{ secrets.WECHAT_WEBHOOK_URL }}
+          DINGTALK_WEBHOOK_URL: ${{ secrets.DINGTALK_WEBHOOK_URL }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
 
       - name: Upload reports as artifacts
         if: always()
@@ -110,4 +156,5 @@ jobs:
           path: |
             data/keywords/
             data/daily_research/
-          key: research-state-${{ github.run_id }}
+            data/arxiv/
+          key: research-state-${{ github.run_id }}-${{ github.run_attempt }}

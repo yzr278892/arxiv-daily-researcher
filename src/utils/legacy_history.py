@@ -22,7 +22,9 @@ import json
 import logging
 import re
 import sqlite3
+from dataclasses import dataclass, field
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -47,6 +49,7 @@ _TITLE_ANCHOR_RE = re.compile(
 )
 _BARE_TITLE_RE = re.compile(r'<div class="card-title">(?P<title>.*?)</div>', re.DOTALL)
 _TITLE_INDEX_RE = re.compile(r"^\s*\d+\.\s*")
+_PREVIEW_TITLE_INDEX_RE = re.compile(r"^[0-9]+\.\s+")
 _BADGE_RE = re.compile(r'<span class="badge (?:pass|fail)">')
 _SCORE_V1_RE = re.compile(
     r'Score:</span> <span class="score">(?P<total>-?[\d.]+)</span> / (?P<passing>[\d.]+)'
@@ -61,12 +64,40 @@ _FIELD_RE = re.compile(
     r"(?P<value>.*?)</div>",
     re.DOTALL,
 )
+_V2_META_FIELD_RE = re.compile(
+    r'<span\b[^>]*\bdata-meta-field="(?P<label>[^"]+)"[^>]*>.*?</strong>\s*'
+    r"(?P<value>.*?)</span>",
+    re.DOTALL,
+)
+_V2_SCORE_ROW_RE = re.compile(
+    r'<div\b[^>]*\bclass="[^"]*\bnr-score-row\b[^"]*"[^>]*>',
+    re.IGNORECASE,
+)
 _SS_TLDR_RE = re.compile(
     r'<div class="tldr"><strong>Semantic Scholar TL;DR:</strong> (?P<text>.*?)</div>',
     re.DOTALL,
 )
+_V2_SS_TLDR_RE = re.compile(
+    r'<div class="tldr is-ss">\s*<div class="nr-tldr-head">[^<]*</div>\s*'
+    r'<div class="nr-tldr-body">(?P<text>.*?)</div>\s*</div>',
+    re.DOTALL,
+)
 _TLDR_RE = re.compile(
     r'<div class="tldr"><strong>TL;DR:</strong> (?P<text>.*?)</div>', re.DOTALL
+)
+_V2_TLDR_RE = re.compile(
+    r'<div class="tldr is-llm">\s*<div class="nr-tldr-head">TL;DR</div>\s*'
+    r'<div class="nr-tldr-body">(?P<text>.*?)</div>\s*</div>',
+    re.DOTALL,
+)
+_V2_KW_CHIP_RE = re.compile(
+    r'<span\b[^>]*\bclass="nr-kw-chip"[^>]*>(?P<kw>.*?)</span>',
+    re.DOTALL,
+)
+_V2_DEEP_ITEM_RE = re.compile(
+    r'<div class="nr-deep-item">\s*<div class="nr-deep-label">(?P<label>.*?)</div>\s*'
+    r"(?P<body>.*?)</div>",
+    re.DOTALL,
 )
 _DETAILS_RE = re.compile(
     r"<details[^>]*><summary>(?P<summary>[^<]*)</summary>\s*"
@@ -342,6 +373,25 @@ def _parse_analysis_sections(content: str) -> Dict[str, Any]:
         key = label_map.get(label.strip()) or label_map.get(label.strip().lower())
         analysis[key or label.strip()] = value
 
+    if "nr-deep-item" in content:
+        for item_match in _V2_DEEP_ITEM_RE.finditer(content):
+            label = html_module.unescape(item_match.group("label")).strip()
+            body = item_match.group("body").strip()
+            list_match = _ANALYSIS_LIST_RE.search(body)
+            if list_match:
+                items = [
+                    _clean_text(li.group("item"))
+                    for li in _LIST_ITEM_RE.finditer(list_match.group("items"))
+                ]
+                items = [item for item in items if item]
+                assign(label, items or None)
+            else:
+                text_value = _clean_text(body)
+                if text_value:
+                    assign(label, text_value)
+        if analysis:
+            return analysis
+
     pos = 0
     while True:
         match = _ANALYSIS_PARAGRAPH_RE.search(content, pos)
@@ -496,12 +546,7 @@ def parse_legacy_report_file(
     *,
     source: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Parse one saved daily report for display-time card actions.
-
-    This lightweight helper is shared by the WebUI and the full import. It
-    deliberately does not need the worker's source clients, so the thin WebUI
-    image can restore 👍/👎 controls for historical reports after an upgrade.
-    """
+    """Reconstruct legacy history records from one saved daily report."""
     report_path = Path(path)
     source_name = str(source or "").strip().lower()
     if not source_name:
@@ -517,6 +562,145 @@ def parse_legacy_report_file(
             logger.warning("[LegacyImport] 无法读取报告时间 %s: %s", report_path, exc)
             return []
     return _parse_report_file(report_path, source_name, stamp)
+
+
+@dataclass
+class _ReportPreviewCard:
+    start: int
+    end: int
+    title: list[str] = field(default_factory=list)
+    anchor: list[str] = field(default_factory=list)
+    url: str | None = None
+    has_card_title: bool = False
+
+
+class _ReportPreviewParser(HTMLParser):
+    """Locate paper cards and title links in the same order as the preview."""
+
+    _VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
+    _HIDDEN = frozenset({"head", "script", "style", "template", "textarea", "title", "iframe", "frame", "frameset", "object"})
+
+    def __init__(self, document: str) -> None:
+        super().__init__()
+        self.cards: list[_ReportPreviewCard] = []
+        self._document_length = len(document)
+        self._line_offsets = [0, *(match.end() for match in re.finditer("\n", document))]
+        self._tags: list[str] = []
+        self._card_depth: int | None = None
+        self._heading_depth: int | None = None
+        self._anchor_depth: int | None = None
+        self._hidden_depth: int | None = None
+        self.feed(document)
+        self.close()
+
+    def _offset(self) -> int:
+        line, column = self.getpos()
+        return self._line_offsets[line - 1] + column
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._VOID:
+            return
+        self._tags.append(tag)
+        depth = len(self._tags)
+        if self._hidden_depth is not None:
+            return
+        if tag in self._HIDDEN:
+            self._hidden_depth = depth
+            return
+        attributes = dict(reversed(attrs))
+        classes = set(re.split(r"[\t\n\f\r ]+", attributes.get("class") or ""))
+        if "card" in classes and classes.intersection({"pass", "fail"}):
+            start = self._offset()
+            if self._card_depth is not None:
+                self.cards[-1].end = start
+            self.cards.append(_ReportPreviewCard(start, self._document_length))
+            self._card_depth = depth
+            self._heading_depth = self._anchor_depth = None
+        if self._card_depth is None:
+            return
+        card = self.cards[-1]
+        if self._heading_depth is None and not card.has_card_title:
+            if "card-title" in classes:
+                card.has_card_title = True
+                card.title.clear()
+                card.anchor.clear()
+                card.url = None
+                self._heading_depth = depth
+            elif tag in {"h3", "h4"} and not card.title:
+                self._heading_depth = depth
+        if self._heading_depth is not None:
+            if classes.intersection({"badge", "revision-label"}):
+                self._hidden_depth = depth
+            elif tag == "a" and "href" in attributes and card.url is None:
+                card.url = (attributes["href"] or "").strip()
+                self._anchor_depth = depth
+
+    def handle_endtag(self, tag: str) -> None:
+        for index in range(len(self._tags) - 1, -1, -1):
+            if self._tags[index] == tag:
+                del self._tags[index:]
+                break
+        else:
+            return
+        depth = len(self._tags)
+        if self._hidden_depth is not None and self._hidden_depth > depth:
+            self._hidden_depth = None
+        if self._anchor_depth is not None and self._anchor_depth > depth:
+            self._anchor_depth = None
+        if self._heading_depth is not None and self._heading_depth > depth:
+            self._heading_depth = None
+        if self._card_depth is not None and self._card_depth > depth:
+            self.cards[-1].end = self._offset()
+            self._card_depth = None
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag not in self._VOID:
+            super().handle_startendtag(tag, attrs)
+
+    def handle_data(self, data: str) -> None:
+        if self._heading_depth is not None and self._hidden_depth is None:
+            card = self.cards[-1]
+            card.title.append(data)
+            if self._anchor_depth is not None:
+                card.anchor.append(data)
+
+
+def _report_meta_fields(chunk: str) -> Dict[str, str]:
+    fields: Dict[str, str] = {}
+    for field_match in _FIELD_RE.finditer(chunk):
+        label = html_module.unescape(field_match.group("label")).strip()
+        fields[label] = _clean_text(field_match.group("value"))
+    for field_match in _V2_META_FIELD_RE.finditer(chunk):
+        label = html_module.unescape(field_match.group("label")).strip()
+        fields.setdefault(label, _clean_text(field_match.group("value")))
+    return fields
+
+
+def parse_report_preview_cards(document: str) -> list[dict[str, Any]]:
+    """Read card slots and paper metadata independently of historical scores."""
+    rows = []
+    for index, card in enumerate(_ReportPreviewParser(document).cards):
+        title = _PREVIEW_TITLE_INDEX_RE.sub("", _collapse_ws("".join(card.anchor if card.url is not None else card.title)))
+        if not title:
+            continue
+        chunk = document[card.start : card.end]
+        fields = _report_meta_fields(chunk)
+        version = re.search(r"v(\d{1,9})\b", fields.get("Version", ""))
+        abstract = next(
+            (details.group("content") for details in _DETAILS_RE.finditer(chunk) if details.group("summary").strip() == "Abstract"),
+            "",
+        )
+        rows.append({
+            "card_index": index,
+            "title": title,
+            "url": card.url or "",
+            "authors": [value.strip() for value in (fields.get("Authors") or fields.get("作者", "")).split(",") if value.strip()],
+            "categories": [value.strip() for value in (fields.get("Categories") or fields.get("分类", "")).split(",") if value.strip()],
+            "published": fields.get("Published") or fields.get("日期", ""),
+            "version": int(version.group(1)) if version else None,
+            "abstract": _clean_text(re.sub(r"</?p>", " ", abstract)),
+        })
+    return rows
 
 
 def _parse_card(chunk: str, source: str, stamp: datetime, path: Path) -> Optional[Dict[str, Any]]:
@@ -544,10 +728,7 @@ def _parse_card(chunk: str, source: str, stamp: datetime, path: Path) -> Optiona
 
     is_qualified = '<span class="badge pass">' in chunk
 
-    fields: Dict[str, str] = {}
-    for field_match in _FIELD_RE.finditer(chunk):
-        label = html_module.unescape(field_match.group("label")).strip()
-        fields[label] = _clean_text(field_match.group("value"))
+    fields = _report_meta_fields(chunk)
 
     published: Optional[datetime] = None
     published_text = fields.get("Published")
@@ -578,26 +759,34 @@ def _parse_card(chunk: str, source: str, stamp: datetime, path: Path) -> Optiona
         elif summary == "评分详情":
             score_details_raw = content
         elif summary == "关键词":
-            extracted_keywords = [
-                item.strip()
-                for item in _clean_text(content).split(",")
-                if item.strip()
+            chip_terms = [
+                _clean_text(chip.group("kw"))
+                for chip in _V2_KW_CHIP_RE.finditer(content)
             ]
+            if chip_terms:
+                extracted_keywords = [item for item in chip_terms if item]
+            else:
+                extracted_keywords = [
+                    item.strip()
+                    for item in _clean_text(content).split(",")
+                    if item.strip()
+                ]
         elif _ANALYSIS_SECTION_RE.match(summary):
             analysis = _parse_analysis_sections(content)
 
     ss_tldr = ""
-    ss_match = _SS_TLDR_RE.search(chunk)
+    ss_match = _SS_TLDR_RE.search(chunk) or _V2_SS_TLDR_RE.search(chunk)
     if ss_match:
         ss_tldr = _clean_text(ss_match.group("text"))
     tldr = ""
-    tldr_match = _TLDR_RE.search(chunk)
+    tldr_match = _TLDR_RE.search(chunk) or _V2_TLDR_RE.search(chunk)
     if tldr_match:
         tldr = _clean_text(tldr_match.group("text"))
 
     score_payload: Dict[str, Any] = {}
     v2_match = _SCORE_V2_RE.search(chunk)
     v1_match = _SCORE_V1_RE.search(chunk)
+    v2_row_match = _V2_SCORE_ROW_RE.search(chunk)
     if v2_match:
         threshold = float(v2_match.group("threshold"))
         ranking = float(v2_match.group("ranking") or v2_match.group("relevance"))
@@ -616,6 +805,39 @@ def _parse_card(chunk: str, source: str, stamp: datetime, path: Path) -> Optiona
             "passing_score": float(v1_match.group("passing")),
             "is_qualified": is_qualified,
         }
+    elif v2_row_match:
+        tag = v2_row_match.group(0)
+
+        def _row_attr(name: str) -> str:
+            m_attr = re.search(rf'\b{name}="([^"]*)"', tag)
+            return html_module.unescape(m_attr.group(1)).strip() if m_attr else ""
+
+        strategy = _row_attr("data-score-strategy")
+        if strategy == "v2":
+            rel_s = _row_attr("data-relevance")
+            thr_s = _row_attr("data-threshold")
+            rnk_s = _row_attr("data-ranking") or rel_s
+            if rel_s and thr_s:
+                threshold = float(thr_s)
+                ranking = float(rnk_s)
+                score_payload = {
+                    "strategy_id": "core_relevance_v2",
+                    "total_score": ranking,
+                    "ranking_score": ranking,
+                    "relevance_score": float(rel_s),
+                    "qualification_threshold": threshold,
+                    "passing_score": threshold,
+                    "is_qualified": is_qualified,
+                }
+        elif strategy == "v1":
+            tot_s = _row_attr("data-total-score")
+            pas_s = _row_attr("data-passing-score")
+            if tot_s and pas_s:
+                score_payload = {
+                    "total_score": float(tot_s),
+                    "passing_score": float(pas_s),
+                    "is_qualified": is_qualified,
+                }
     if score_payload:
         details = _parse_score_details(score_details_raw)
         if details["negative_keyword_scores"] and not v2_match:

@@ -13,7 +13,14 @@ class SafeUrlTests(unittest.TestCase):
             safe_http_url(" https://arxiv.org/abs/2501.12345v1 "),
             "https://arxiv.org/abs/2501.12345v1",
         )
-        self.assertEqual(safe_http_url("HTTP://example.test/paper"), "HTTP://example.test/paper")
+        self.assertEqual(
+            safe_http_url("HTTP://example.test/paper"),
+            "HTTP://example.test/paper",
+        )
+        self.assertEqual(
+            safe_http_url("http://notarxiv.org/abs/2501.12345v1"),
+            "http://notarxiv.org/abs/2501.12345v1",
+        )
         for unsafe in (
             "javascript:alert(1)",
             "data:text/html,<script>alert(1)</script>",
@@ -24,6 +31,32 @@ class SafeUrlTests(unittest.TestCase):
         ):
             with self.subTest(unsafe=unsafe):
                 self.assertEqual(safe_http_url(unsafe), "")
+                self.assertEqual(safe_http_url(unsafe, prefer_https=True), "")
+
+    def test_rendered_links_upgrade_every_absolute_http_url(self):
+        self.assertEqual(
+            safe_http_url("http://arxiv.org/abs/2501.12345v1", prefer_https=True),
+            "https://arxiv.org/abs/2501.12345v1",
+        )
+        self.assertEqual(
+            safe_http_url(
+                "http://EXPORT.ARXIV.ORG/pdf/2501.12345v1.pdf", prefer_https=True
+            ),
+            "https://EXPORT.ARXIV.ORG/pdf/2501.12345v1.pdf",
+        )
+        self.assertEqual(
+            safe_http_url("http://example.test/paper", prefer_https=True),
+            "https://example.test/paper",
+        )
+        self.assertEqual(
+            safe_http_url("HTTP://example.test/paper", prefer_https=True),
+            "https://example.test/paper",
+        )
+        # Download and service paths keep the explicit scheme.
+        self.assertEqual(
+            safe_http_url("http://example.test/paper"),
+            "http://example.test/paper",
+        )
 
     def test_configured_service_urls_allow_local_hosts_but_not_embedded_secrets(self):
         self.assertEqual(
@@ -45,6 +78,14 @@ class SafeUrlTests(unittest.TestCase):
                     safe_configured_http_url(unsafe, allow_query=False), ""
                 )
 
+
+    def test_backslashes_are_rejected(self):
+        for unsafe in (
+            "https://example.test\\@127.0.0.1/paper",
+            "https://example.test/\\secret",
+        ):
+            with self.subTest(unsafe=unsafe):
+                self.assertEqual(safe_http_url(unsafe), "")
 
 if __name__ == "__main__":
     unittest.main()

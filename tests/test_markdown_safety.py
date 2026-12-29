@@ -12,7 +12,7 @@ from notifications.notifier import NotifierAgent, RunResult  # noqa: E402
 from report.daily.reporter import Reporter  # noqa: E402
 from report.trend.reporter import TrendReporter  # noqa: E402
 from sources.base_source import PaperMetadata  # noqa: E402
-from utils.safe_markdown import markdown_link, markdown_text  # noqa: E402
+from utils.safe_markdown import markdown_link, markdown_math_text, markdown_text  # noqa: E402
 
 
 class MarkdownSafetyTests(unittest.TestCase):
@@ -39,6 +39,36 @@ class MarkdownSafetyTests(unittest.TestCase):
             markdown_link("paper](x)", "https://example.test/a)b?q=hello world"),
             "[paper\\]\\(x\\)](https://example.test/a%29b?q=hello%20world)",
         )
+
+    def test_math_preserves_tex_commands_and_escapes_surrounding_text(self):
+        rendered = markdown_math_text(
+            r"密度矩阵\\(\rho_{AB}\\)满足 \(x<y\)，本征值为 $\lambda_{\min}$。"
+            "\n"
+            r"\[\begin{matrix} a & b \\ c & d \end{matrix}\]"
+            "\n# 标题 **强调**"
+        )
+
+        self.assertIn(r"密度矩阵$\rho_{AB}$满足 $x<y$，本征值为 $\lambda_{\min}$。", rendered)
+        self.assertIn(
+            "$$\n" + r"\begin{matrix} a & b \\ c & d \end{matrix}" + "\n$$",
+            rendered,
+        )
+        self.assertIn(r"\# 标题 \*\*强调\*\*", rendered)
+
+    def test_adjacent_tex_expressions_render_as_separate_inline_formulas(self):
+        rendered = markdown_math_text(r"\(\rho\)\\(\sigma\\)")
+        self.assertEqual(rendered, r"$\rho$ $\sigma$")
+
+    def test_math_escapes_unpaired_delimiters_currency_and_non_math_markup(self):
+        rendered = markdown_math_text(
+            r"未闭合 \(，有效式 \(x\)。价格为 $19 或 $21。"
+            "\n"
+            r"\(<img src=x>\) $[link](javascript:alert(1))$"
+        )
+
+        self.assertIn(r"未闭合 \\\(，有效式 $x$。价格为 &#36;19 或 &#36;21。", rendered)
+        self.assertIn(r"&lt;img src=x&gt;", rendered)
+        self.assertIn(r"&#36;\[link\]\(javascript:alert\(1\)\)&#36;", rendered)
 
     def test_daily_markdown_escapes_llm_content_and_rejects_unsafe_paper_links(self):
         paper = PaperMetadata(

@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<!--
+  HTML 邮件通知模板 — 研究趋势分析失败
+  可用变量（使用 {变量名} 引用）：
+    {timestamp}           — 运行时间戳
+    {keywords}            — 搜索关键词
+    {date_range}          — 时间范围
+    {error_message}       — 错误信息
+    {token_usage_html}    — Token 消耗行（HTML <tr> 片段）
+
+  修改此文件即可自定义研究趋势分析失败邮件通知的样式和内容。
+-->
+<html lang="zh-CN">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ArXiv Trend Research — 分析失败</title>
+</head>
+
+<body
+  style="margin:0;padding:0;background-color:#f0f4f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f0f4f8;">
+    <tr>
+      <td align="center" style="padding:32px 16px;">
+        <table width="600" cellpadding="0" cellspacing="0" border="0"
+          style="max-width:600px;width:100%;background-color:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 4px 24px rgba(0,0,0,0.08);">
+
+          <!-- Header -->
+          <tr>
+            <td style="background:linear-gradient(135deg,#3b1520 0%,#6e1d2f 100%);padding:32px 32px 28px;">
+              <table width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td>
+                    <p
+                      style="margin:0 0 6px;font-size:12px;color:#e8a8b5;letter-spacing:1.5px;text-transform:uppercase;">
+                      ArXiv Trend Research</p>
+                    <h1 style="margin:0;font-size:24px;font-weight:700;color:#ffffff;letter-spacing:-0.3px;">研究趋势分析失败
+                    </h1>
+                  </td>
+                  <td align="right" valign="top">
+                    <span
+                      style="display:inline-block;background-color:#e74c3c;color:#ffffff;font-size:13px;font-weight:700;padding:6px 14px;border-radius:20px;letter-spacing:0.5px;">&#10007;
+                      分析失败</span>
+                  </td>
+                </tr>
+                <tr>
+                  <td colspan="2" style="padding-top:16px;">
+                    <p style="margin:0;font-size:13px;color:#e8a8b5;">
+                      <span>&#9201;</span>&nbsp;{timestamp}
+                    </p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Keywords & Date Range -->
+          <tr>
+            <td style="background-color:#fdf6f7;padding:18px 32px;border-bottom:1px solid #f5dde0;">
+              <table width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td width="50%">
+                    <p
+                      style="margin:0 0 4px;font-size:11px;color:#6b7280;text-transform:uppercase;letter-spacing:0.8px;">
+                      搜索关键词</p>
+                    <p style="margin:0;font-size:14px;font-weight:600;color:#1a1f36;">{keywords}</p>
+                  </td>
+                  <td width="50%">
+                    <p
+                      style="margin:0 0 4px;font-size:11px;color:#6b7280;text-transform:uppercase;letter-spacing:0.8px;">
+                      时间范围</p>
+                    <p style="margin:0;font-size:14px;font-weight:600;color:#1a1f36;">{date_range}</p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Error Detail -->
+          <tr>
+            <td style="padding:28px 32px 16px;">
+              <div
+                style="padding:16px 18px;background-color:#fff5f5;border:1px solid #fecaca;border-left:4px solid #dc2626;border-radius:6px;color:#991b1b;font-size:14px;line-height:1.6;word-break:break-word;">
+                <p style="margin:0 0 6px;font-weight:700;">错误摘要</p>
+                <p style="margin:0;">{error_message}</p>
+              </div>
+            </td>
+          </tr>
+
+          {token_usage_html}
+
+          <!-- Footer -->
+          <tr>
+            <td style="padding:16px 32px 28px;">
+              <p
+                style="margin:0;border-top:1px solid #e8ebf0;padding-top:18px;color:#98a3b5;font-size:12px;text-align:center;">
+                ArXiv Daily Researcher · 请查看运行日志获取完整上下文
+              </p>
+            </td>
+          </tr>
+
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+
+</html>

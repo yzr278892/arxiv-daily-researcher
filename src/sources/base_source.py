@@ -16,6 +16,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import List, Dict, Optional, Any
 
+from utils.safe_url import normalize_paper_display_url
+
 logger = logging.getLogger(__name__)
 
 _ARXIV_VERSION_RE = re.compile(r"^(?P<canonical>.+?)(?:v(?P<version>[0-9]+))$")
@@ -103,8 +105,16 @@ class PaperMetadata:
     # 论文在该数据源中出现的日期。多数来源等于发布日期；对于 Hugging
     # Face Papers 等精选日榜，它是日榜日期，用于过去日报和遗漏扫描。
     source_date: Optional[date] = None
+    openalex_work_id: Optional[str] = None
 
     def __post_init__(self):
+        # Landing pages are for readers; newer records should be stored as
+        # HTTPS so exports, notifications and the WebUI stay consistent.
+        # ``pdf_url`` keeps its source scheme because it is also a download
+        # target and some hosts do not serve TLS.
+        self.url = normalize_paper_display_url(self.url)
+        if self.arxiv_url:
+            self.arxiv_url = normalize_paper_display_url(self.arxiv_url)
         if self.source == "arxiv":
             parsed_canonical, parsed_version = split_arxiv_version(self.paper_id)
             self.canonical_id = self.canonical_id or parsed_canonical
@@ -169,6 +179,7 @@ class PaperMetadata:
             "version": self.version,
             "updated_date": self.updated_date.isoformat() if self.updated_date else None,
             "source_date": self.source_date.isoformat() if self.source_date else None,
+            **({"openalex_work_id": self.openalex_work_id} if self.openalex_work_id else {}),
         }
 
     @classmethod
@@ -253,6 +264,7 @@ class PaperMetadata:
             version=version,
             updated_date=parsed_datetime("updated_date"),
             source_date=parsed_date("source_date"),
+            openalex_work_id=optional_text("openalex_work_id"),
         )
 
 

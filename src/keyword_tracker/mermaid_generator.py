@@ -52,12 +52,14 @@ class MermaidGenerator:
         # 构建 Mermaid 代码：使用序号作为X轴标签，避免关键词名称过长导致图表拥挤
         x_axis = ", ".join(f'"{i+1}"' for i in range(len(data)))
         bar_data = ", ".join(str(c) for c in counts)
+        safe_title = self._sanitize_mermaid_label(title)
+        safe_y_label = self._sanitize_mermaid_label(y_label)
 
         chart = f"""```mermaid
 xychart-beta
-    title "{title}"
+    title "{safe_title}"
     x-axis [{x_axis}]
-    y-axis "{y_label}" 0 --> {y_max}
+    y-axis "{safe_y_label}" 0 --> {y_max}
     bar [{bar_data}]
 ```"""
         return chart
@@ -109,23 +111,34 @@ xychart-beta
                 values.append(count)
                 all_values.append(count)
 
-            kw_name = self._truncate_keyword(trend.keyword, 18)
+            kw_name = self._sanitize_mermaid_label(self._truncate_keyword(trend.keyword, 18))
             line_data = ", ".join(str(v) for v in values)
             lines.append(f'    line "{kw_name}" [{line_data}]')
 
         # 计算Y轴范围
         max_val = max(all_values) if all_values else 10
         y_max = self._round_up(max_val)
+        safe_title = self._sanitize_mermaid_label(title)
 
         # 构建 Mermaid 代码
         chart = f"""```mermaid
 xychart-beta
-    title "{title}"
+    title "{safe_title}"
     x-axis [{", ".join(x_labels)}]
     y-axis "Papers" 0 --> {y_max}
 {chr(10).join(lines)}
 ```"""
         return chart
+
+    def _sanitize_mermaid_label(self, value: str) -> str:
+        """Strip newlines, backticks, quotes, and control chars from Mermaid labels."""
+        text = "".join(
+            " " if ch in {"\r", "\n", "\t"} else ch
+            for ch in str(value or "")
+            if ch in {"\r", "\n", "\t"} or ord(ch) >= 0x20
+        )
+        text = text.replace("`", "'").replace('"', "'")
+        return " ".join(text.split())
 
     def _truncate_keyword(self, keyword: str, max_len: int) -> str:
         """截断关键词"""

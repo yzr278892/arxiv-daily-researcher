@@ -255,6 +255,29 @@ class PaperPreferenceTests(unittest.TestCase):
                 urls, {("arxiv", "1"): "https://arxiv.org/abs/2401.00001v2"}
             )
 
+            # A favourites page passes only its own rows; large pages are chunked.
+            statements = []
+            with store._connect() as conn:
+                conn.set_trace_callback(statements.append)
+                page_urls = store.liked_paper_urls(
+                    [("arxiv", "1"), ("arxiv", "3"), ("arxiv", "missing")]
+                )
+                large_page = store.liked_paper_urls(
+                    [("arxiv", "1")] + [("arxiv", f"{index:05d}") for index in range(600)]
+                )
+                conn.set_trace_callback(None)
+            self.assertEqual(
+                page_urls, {("arxiv", "1"): "https://arxiv.org/abs/2401.00001v2"}
+            )
+            self.assertEqual(
+                large_page, {("arxiv", "1"): "https://arxiv.org/abs/2401.00001v2"}
+            )
+            self.assertEqual(
+                sum(statement.lstrip().upper().startswith("SELECT") for statement in statements),
+                3,
+                "601 keys must use two chunked lookups, not one query per key",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

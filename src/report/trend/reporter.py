@@ -6,29 +6,53 @@
 - 无评分系统
 - 按时间排序展示论文
 - 包含 LLM 趋势分析板块（可配置位置：开头或末尾）
-- 报告存储于 trend_research/{markdown|html}/{keyword_slug}/{date_range}.{ext}
+- 报告存储于 trend_research/{markdown|html}/{keyword_slug}/{date_range}_{request}_{run}.{ext}
 """
 
 import html
+import hashlib
 import json
 import logging
+import os
+import re
+import tempfile
+import unicodedata
 from datetime import datetime, date
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+from uuid import uuid4
 
 from config import settings
 from utils.safe_markdown import markdown_link, markdown_table_cell, markdown_text
 from utils.safe_url import safe_http_url
+from utils.trend_request import validate_trend_dates, validate_trend_keywords
+from utils.llm_model_identity import model_cache_identity
 
 logger = logging.getLogger(__name__)
 
 
 def _keyword_slug(keywords: List[str]) -> str:
-    """将关键词列表转为目录名：空格→连字符，逗号分隔，小写"""
-    parts = []
-    for kw in keywords:
-        parts.append(kw.strip().lower().replace(" ", "-"))
-    return "_".join(parts)
+    """Keep a bounded readable prefix and a hash of the complete keywords."""
+    normalized = validate_trend_keywords(keywords)
+    digest = hashlib.sha256(
+        json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    text = unicodedata.normalize("NFKC", "_".join(normalized)).casefold()
+    text = re.sub(r"[^\w-]+", "-", text, flags=re.UNICODE).strip("-_")
+    # Bound filesystem component bytes, rather than Python characters: a
+    # valid Chinese keyword can otherwise exceed NAME_MAX well below 500 chars.
+    prefix = text.encode("utf-8")[:80].decode("utf-8", errors="ignore").rstrip("-_")
+    return f"{prefix or 'research'}-{digest}"
+
+
+def _report_path(root: Path, *parts: str) -> Path:
+    """Reject an existing directory or filename symlink escaping the root."""
+    path = root.joinpath(*parts)
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise ValueError("趋势报告路径必须位于配置的报告目录内") from exc
+    return path
 
 
 class TrendReporter:
@@ -45,6 +69,28 @@ class TrendReporter:
     def __init__(self):
         self.css = settings.load_report_css("html_report.css")
 
+    @staticmethod
+    def _write_text_atomic(filepath: Path, content: str) -> None:
+        """Expose a complete artifact only after its temporary file is durable."""
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=filepath.parent,
+                prefix=f".{filepath.name}.", suffix=".tmp", delete=False,
+            ) as handle:
+                temporary_path = Path(handle.name)
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_path, filepath)
+        except Exception:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("无法清理趋势报告临时文件: %s", temporary_path)
+            raise
+
     def render(
         self,
         papers: list,
@@ -55,6 +101,10 @@ class TrendReporter:
         date_to: date,
         sort_order: str = "ascending",
         token_usage: Optional[Dict[str, Any]] = None,
+        issues: Optional[List[str]] = None,
+        *,
+        categories: Optional[List[str]] = None,
+        max_results: Optional[int] = None,
     ) -> Dict[str, Path]:
         """
         生成报告文件。
@@ -67,15 +117,50 @@ class TrendReporter:
             date_from: 搜索起始日期
             date_to: 搜索截至日期
             sort_order: 排序方向
+            categories: 实际检索的 arXiv 分类
+            max_results: 实际检索的论文数量上限
 
         返回:
             Dict[str, Path]: 报告文件路径 {"markdown": path, "html": path, "metadata": path}
         """
+        keywords = validate_trend_keywords(keywords)
+        validate_trend_dates(date_from, date_to)
         # 创建报告目录（markdown 和 html 分开存放）
         slug = _keyword_slug(keywords)
         date_range_str = f"{date_from}_{date_to}"
-        md_dir = settings.RESEARCH_REPORTS_DIR / "markdown" / slug
-        html_dir = settings.RESEARCH_REPORTS_DIR / "html" / slug
+        generated_at = datetime.now()
+        run_id = uuid4().hex
+        request = {
+            "keywords": keywords,
+            "date_from": str(date_from),
+            "date_to": str(date_to),
+            "categories": list(categories or []),
+            "sort_order": sort_order,
+            "max_results": max_results if max_results is not None else settings.RESEARCH_MAX_RESULTS,
+            "generate_tldr": settings.RESEARCH_GENERATE_TLDR,
+            "analysis_skills": ["comprehensive_analysis"],
+            # A custom prompt can contain private research notes. Keep its
+            # identity, never its text, in the portable report metadata.
+            "analysis_prompt_fingerprint": hashlib.sha256(
+                (getattr(settings, "RESEARCH_ANALYSIS_PROMPT", "") or "").strip().encode("utf-8")
+            ).hexdigest(),
+            "output_formats": list(settings.RESEARCH_OUTPUT_FORMATS),
+            "report_position": settings.RESEARCH_REPORT_POSITION,
+            "model_identity": {
+                "cheap": model_cache_identity(settings.CHEAP_LLM, settings.CHEAP_LLM.temperature),
+                "smart": model_cache_identity(settings.SMART_LLM, settings.SMART_LLM.temperature),
+            },
+        }
+        request_fingerprint = hashlib.sha256(
+            json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        stem = (
+            f"{date_range_str}_{request_fingerprint[:16]}_{run_id}_"
+            f"{generated_at:%Y-%m-%d_%H-%M-%S_%f}"
+        )
+        root = Path(settings.RESEARCH_REPORTS_DIR)
+        md_dir = _report_path(root, "markdown", slug)
+        html_dir = _report_path(root, "html", slug)
         md_dir.mkdir(parents=True, exist_ok=True)
         html_dir.mkdir(parents=True, exist_ok=True)
 
@@ -83,7 +168,7 @@ class TrendReporter:
 
         # 生成 Markdown 报告
         if "markdown" in settings.RESEARCH_OUTPUT_FORMATS:
-            md_path = md_dir / f"{date_range_str}.md"
+            md_path = _report_path(root, "markdown", slug, f"{stem}.md")
             self._generate_markdown(
                 md_path,
                 papers,
@@ -94,13 +179,14 @@ class TrendReporter:
                 date_to,
                 sort_order,
                 token_usage,
+                issues,
             )
             report_paths["markdown"] = md_path
             logger.info(f"Markdown 报告已生成: {md_path}")
 
         # 生成 HTML 报告
         if "html" in settings.RESEARCH_OUTPUT_FORMATS:
-            html_path = html_dir / f"{date_range_str}.html"
+            html_path = _report_path(root, "html", slug, f"{stem}.html")
             self._generate_html(
                 html_path,
                 papers,
@@ -111,19 +197,20 @@ class TrendReporter:
                 date_to,
                 sort_order,
                 token_usage,
+                issues,
             )
             report_paths["html"] = html_path
             logger.info(f"HTML 报告已生成: {html_path}")
 
         # 生成元数据快照（存放在 markdown 目录旁）
-        meta_path = md_dir / f"{date_range_str}_metadata.json"
+        meta_path = _report_path(root, "markdown", slug, f"{stem}_metadata.json")
         self._save_metadata(
             meta_path,
-            keywords,
-            date_from,
-            date_to,
+            request,
             len(papers),
-            sort_order,
+            generated_at=generated_at,
+            run_id=run_id,
+            request_fingerprint=request_fingerprint,
         )
         report_paths["metadata"] = meta_path
 
@@ -142,6 +229,7 @@ class TrendReporter:
         date_to: date,
         sort_order: str,
         token_usage: Optional[Dict[str, Any]] = None,
+        issues: Optional[List[str]] = None,
     ):
         """生成 Markdown 格式报告"""
         lines = []
@@ -157,6 +245,10 @@ class TrendReporter:
         lines.append(f"> 时间范围: {date_range}")
         lines.append(f"> 论文数量: {len(papers)} 篇")
         lines.append(f"> 排序方式: {'旧→新' if sort_order == 'ascending' else '新→旧'}")
+        if issues:
+            lines.append("> 状态：未完成。以下内容仅包含已取得的结果，请处理问题后按相同参数重新运行。")
+            for issue in issues:
+                lines.append(f"> - {markdown_text(issue, multiline=False)}")
         lines.append("")
         lines.append("---")
         lines.append("")
@@ -210,8 +302,7 @@ class TrendReporter:
         lines.append(f"*本报告由 ArXiv Daily Researcher 研究趋势模式生成 | {timestamp}*")
         lines.append("")
 
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
+        self._write_text_atomic(filepath, "\n".join(lines))
 
     def _render_paper_md(self, paper, idx: int, tldrs: Dict[str, str]) -> List[str]:
         """渲染单篇论文 Markdown"""
@@ -231,7 +322,8 @@ class TrendReporter:
         lines.append(f"**发布日期**: {pub_date}")
         if categories:
             lines.append(f"**分类**: {markdown_text(categories, multiline=False)}")
-        link = markdown_link(paper.url, paper.url)
+        link_url = safe_http_url(paper.url, prefer_https=True)
+        link = markdown_link(link_url, link_url)
         if link:
             lines.append(f"**链接**: {link}")
         lines.append("")
@@ -316,6 +408,7 @@ class TrendReporter:
         date_to: date,
         sort_order: str,
         token_usage: Optional[Dict[str, Any]] = None,
+        issues: Optional[List[str]] = None,
     ):
         """生成 HTML 格式报告"""
         h = html.escape
@@ -338,6 +431,11 @@ class TrendReporter:
             f'<p class="meta">生成时间: {h(timestamp)} | 时间范围: {h(date_range)} | '
             f'排序: {"旧→新" if sort_order == "ascending" else "新→旧"}</p>'
         )
+        if issues:
+            parts.append('<section class="task-issues" role="note"><h2>任务未完成</h2>')
+            parts.append('<p>以下内容仅包含已取得的结果，请处理问题后按相同参数重新运行。</p><ul>')
+            parts.extend(f"<li>{h(issue)}</li>" for issue in issues)
+            parts.append("</ul></section>")
 
         # 统计栏
         parts.append('<div class="stats-bar">')
@@ -411,9 +509,15 @@ class TrendReporter:
             f"由 ArXiv Daily Researcher 研究趋势模式生成 | {h(timestamp)}</p>"
         )
         parts.append("</body></html>")
+        html_content = "\n".join(parts)
+        if settings.html_report_template_version() == "v2":
+            from utils.html_report_templates import convert_report_html
 
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write("\n".join(parts))
+            html_content, _, _ = convert_report_html(
+                html_content, "v2", path=filepath
+            )
+
+        self._write_text_atomic(filepath, html_content)
 
     def _render_paper_html(self, paper, idx: int, tldrs: Dict[str, str]) -> str:
         """渲染单篇论文 HTML 卡片"""
@@ -426,7 +530,7 @@ class TrendReporter:
 
         card = f'<div class="card pass">'
         # 标题
-        url = safe_http_url(paper.url)
+        url = safe_http_url(paper.url, prefer_https=True)
         title_html = f"{idx}. {h(paper.title)}"
         if url:
             card += (
@@ -582,24 +686,23 @@ class TrendReporter:
     def _save_metadata(
         self,
         filepath: Path,
-        keywords: List[str],
-        date_from: date,
-        date_to: date,
+        request: Dict[str, Any],
         total_papers: int,
-        sort_order: str,
+        *,
+        generated_at: datetime,
+        run_id: str,
+        request_fingerprint: str,
     ):
         """保存搜索参数快照"""
         metadata = {
-            "generated_at": datetime.now().isoformat(),
-            "keywords": keywords,
-            "date_from": str(date_from),
-            "date_to": str(date_to),
+            **request,
+            "generated_at": generated_at.isoformat(),
+            "run_id": run_id,
+            "request_fingerprint": request_fingerprint,
             "total_papers": total_papers,
-            "sort_order": sort_order,
             "llm_config": {
                 "tldr_model": settings.CHEAP_LLM.model_name,
                 "analysis_model": settings.SMART_LLM.model_name,
             },
         }
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(metadata, f, ensure_ascii=False, indent=2)
+        self._write_text_atomic(filepath, json.dumps(metadata, ensure_ascii=False, indent=2))
